@@ -112,13 +112,14 @@ func (sc *SchedulerCache) NewTaskInfo(pod *v1.Pod) (*schedulingapi.TaskInfo, err
 	// CSI volume attach limits are enforced solely by the upstream NodeVolumeLimits
 	// (CSILimits) predicate, which deduplicates shared volumes by volume handle.
 	// Volcano no longer models them as a per-task scalar resource.
-	draResreq, claimDRAResreq, claimKeys, err := sc.buildTaskDRAInfo(pod)
+	draResreq, claimDRAResreq, claimKeys, draClaimKeys, err := sc.buildTaskDRAInfo(pod)
 	if err != nil {
 		return taskInfo, err
 	}
 	taskInfo.DRAResreq = draResreq
 	taskInfo.ResourceClaimDRAResreq = claimDRAResreq
 	taskInfo.ResourceClaimKeys = claimKeys
+	taskInfo.DRAResourceClaimKeys = draClaimKeys
 	return taskInfo, nil
 }
 
