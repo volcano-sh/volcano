@@ -84,11 +84,6 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 			pod := task.Pod
 			pdbForPodIsViolated := false
 
-			// A pod with no labels will not match any PDB. So, no need to check.
-			if len(pod.Labels) == 0 {
-				continue
-			}
-
 			for i, pdb := range pdbs {
 				if pdb.Namespace != pod.Namespace {
 					continue
@@ -97,8 +92,10 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if err != nil {
 					continue
 				}
-				// A PDB with a nil or empty selector matches nothing.
-				if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+				// Per policy/v1 PDB semantics, a nil selector matches nothing while an
+				// empty ({}) selector matches all pods in the namespace (including pods
+				// without labels), as do DoesNotExist and NotIn expressions.
+				if !selector.Matches(labels.Set(pod.Labels)) {
 					continue
 				}
 
