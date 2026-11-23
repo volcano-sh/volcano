@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="440" viewBox="0 0 900 440" role="img" aria-labelledby="title desc">
   <title id="title">PodGroup and member Pod diagnostics</title>
-  <desc id="desc">PodGroup ns/job sits above Pods A, B and C. Pod A reports its affinity failure and contributes the member node affinity blocker to the PodGroup. Pod B has a rolled-back allocation and Pod C was skipped after gang early exit. Both report waiting for the PodGroup. Pod B trial placements and rollback details go to scheduler logs.</desc>
+  <desc id="desc">PodGroup ns/job sits above Pods A, B and C. Pod A reports its affinity failure and blocks the gang. The PodGroup counts its three Pending members and does not repeat the failure. Pod B has a rolled-back allocation and Pod C was skipped after gang early exit. Both report waiting for the PodGroup. Pod B trial placements and rollback details go to scheduler logs.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#333" stroke-width="1.4"/></marker>
   </defs>
@@ -17,11 +17,11 @@
   <rect x="280" y="24" width="340" height="112" class="box"/>
   <rect x="280" y="24" width="340" height="43" fill="#fbf0e3" stroke="#b58b62"/><text x="450" y="52" class="name" text-anchor="middle">PodGroup ns/job</text>
   <path d="M280 67 H620" class="rule"/>
-  <text x="450" y="91" text-anchor="middle">Gang requirements not satisfied</text>
-  <text x="450" y="115" text-anchor="middle" style="fill:#985927">Blocker: Pod A node affinity</text>
+  <text x="450" y="91" text-anchor="middle">3/3 tasks in gang unschedulable</text>
+  <text x="450" y="115" text-anchor="middle" style="fill:#985927">Member failures stay on the Pods</text>
 
   <path d="M160 230 V178 H335 V136" class="arrow"/>
-  <text x="245" y="165" class="label" text-anchor="middle">contributes blocker</text>
+  <text x="245" y="165" class="label" text-anchor="middle">blocks the gang</text>
   <path d="M450 136 V230" class="arrow"/>
   <text x="464" y="199" class="label">group waiting</text>
   <path d="M565 136 V178 H740 V230" class="arrow"/>

@@ -27,7 +27,7 @@ Volcano currently uses temporary scheduling results to explain why a Pod is Pend
 
 These message and reason changes defeat the existing no-op checks, causing **repeated Pod status and Event API writes**. Successful status writes also generate Pod watch notifications and informer/cache processing. With many Pending Pods, this adds API-server and scheduler work without scheduling progress. Some Pods also inherit the entire PodGroup's failure, so members of the same group can give inconsistent explanations.
 
-This design publishes each Pod's own failure or a stable group-waiting condition, and puts aggregate scheduling failures on the PodGroup. Actions record confirmed Pending-task failures and gang waiting. At session close, the publisher combines these records with live task state to construct conditions and Events. Trial placements and rollback details go to debug logs. Stable diagnostics let existing comparisons skip redundant Pod writes while still reporting a changed blocker or real progress.
+Each Pod reports its own failure or waits for its PodGroup. **The PodGroup condition and Event share one summary** of Pending membership and any HyperNode capacity or placement constraints. When the Pod condition changes, its Event includes the node counts from that attempt. Retrying the same failure with different trial nodes or a longer list of rejected domains leaves the published status stable.
 
 ## Motivation
 
@@ -103,8 +103,8 @@ Problem 4 does not add writes by itself. It spreads each change further: a chang
 ### Goals
 
 - Stop changes caused only by trial nodes, discarded placements or gang early exit from becoming Pod status updates.
-- Keep individual Pod errors attributable and put group failures on PodGroup.
-- Give conditions and Events consistent messages while preserving genuine changes, nomination and useful debug detail.
+- Keep each member's failure on its Pod, and keep the PodGroup message short for a gang of any size.
+- Give conditions and Events consistent messages, with the details of a failure traceable in Events, while preserving genuine changes and nomination.
 
 ## Proposal
 
@@ -112,26 +112,30 @@ Problem 4 does not add writes by itself. It spreads each change further: a chang
 
 Add `PendingTaskDiagnostics` to `JobInfo`. It records a confirmed individual failure or that a member is waiting because its gang attempt failed. A retained Pipeline, retained allocation or successful binding handoff is read from the current task state. The publisher uses these inputs to select the explanation and compare it with the current Pod status.
 
-HyperNode attempts collect group blockers with the affected members and checked domains, and preserve the individual failure evidence needed by a candidate result. After the enclosing decision settles, the action updates the affected Pending-task records. Group blockers go to `GroupDiagnostic` for PodGroup reporting. Trial nodes and rollback operations go to scheduler logs.
+Each HyperNode attempt keeps the member's fit errors separately from aggregate capacity and placement checks. The outer Job decision selects or combines these records after rollback. A Pod can then explain its own failed checks, while the PodGroup reports how many members are Pending and which constraints ruled out whole HyperNodes.
 
 ### Pod and PodGroup Reporting
 
-A Pod reports its own failure or a stable reference to the PodGroup it is waiting for. The PodGroup explains the group failure. Scheduler debug logs record trial placements and rollback details.
-
-For a three-member gang, assume A fails node affinity, B finds a placement that is rolled back, and C is skipped after gang early exit:
+A fails node affinity, B's placement is rolled back, and C is skipped at gang early exit. All three are Pending. The table shows the condition text used as the start of each Event.
 
 | Object | Condition | Event | Message |
 | --- | --- | --- | --- |
 | Pod A | `PodScheduled=False`, reason `Unschedulable` | `Warning / FailedScheduling` | `No eligible node satisfies this Pod's node affinity.` |
 | Pod B | `PodScheduled=False`, reason `Unschedulable` | `Warning / FailedScheduling` | `Waiting for PodGroup ns/job to satisfy gang requirements.` |
 | Pod C | `PodScheduled=False`, reason `Unschedulable` | `Warning / FailedScheduling` | `Waiting for PodGroup ns/job to satisfy gang requirements.` |
-| PodGroup ns/job | `Unschedulable=True`, reason `NotEnoughResources` | `Warning / Unschedulable` | `Gang requirements are not satisfied. Pod ns/A has no node satisfying node affinity.` |
+| PodGroup ns/job | `Unschedulable=True`, reason `NotEnoughResources` | `Warning / Unschedulable` | `3/3 tasks in gang unschedulable.` |
 
-Pod A reports its own affinity failure and contributes the member node affinity blocker to the PodGroup. Pods B and C report that they are waiting for the PodGroup. These explanations stay stable across retries with the same blocker. Scheduler logs record the candidate nodes and rollback operations from each attempt.
+**Only A has node checks to include in its Event.** When A's condition changes, the scheduler attaches the counts from that attempt.
+
+```text
+No eligible node satisfies this Pod's node affinity. Details: 0/400 nodes are unavailable: 400 node(s) didn't match Pod's node affinity/selector.
+```
+
+A retry that checks 401 nodes and finds the same constraint leaves A's condition and Event alone. If the new node lets A fit, the scheduler reports progress through the normal placement path. The PodGroup Event uses the exact text of its condition, even for a gang of hundreds of members.
 
 [Scheduling Reason](scheduling-reason.md#message-reference) lists the message of every Pod and PodGroup state.
 
-![PodGroup above its three member Pods, with Pod A contributing the affinity blocker and Pods B and C waiting for the group](images/stable-scheduling-diagnostics/diagnostic-ownership.svg)
+![PodGroup above its three member Pods, with Pod A blocking the gang and Pods B and C waiting for the group](images/stable-scheduling-diagnostics/diagnostic-ownership.svg)
 
 ### Architecture
 
@@ -177,13 +181,12 @@ const (
 type PendingTaskDiagnostic struct {
     Kind PendingTaskDiagnosticKind
 
-    // Used by PendingTaskFailure.
     Reason  string
-    Failure error
+    Failure error // A partial check supplies only Pod Event details.
 }
 ```
 
-`PendingTaskFailure` carries the condition reason and the confirmed error to format at publication. The recording path retains that error with stable contents until publication finishes. `PendingGangWaiting` uses only `Kind`, from which the publisher generates the group-waiting explanation.
+`PendingTaskFailure` carries the reason and a confirmed error. `PendingGangWaiting` selects the group-waiting message. If the scheduler could check only part of a Pod's permitted nodes, it can attach those fit errors to the waiting record for the Pod Event, as in Case 3.
 
 **The map stores only Pending diagnostics.** The publisher combines these records with live task state. The following examples show what is recorded and what the Pod reports:
 
@@ -197,7 +200,7 @@ type PendingTaskDiagnostic struct {
     }
     ```
 
-    If A is still Pending at publication, the publisher formats the saved `FitErrors` and builds `PodScheduled=False` with reason `Unschedulable`. A's condition and `FailedScheduling` Event both explain its own affinity failure.
+    If A is still Pending at publication, the publisher formats the saved `FitErrors` and builds `PodScheduled=False` with reason `Unschedulable`. A's condition and `FailedScheduling` Event both explain its own affinity failure. The Event also carries the node counts as details.
 
 - **Pods B and C wait for the gang.** B's temporary allocation is rolled back because A failed, and C's evaluation stops at gang early exit. Store the following record under each affected task's UID:
 
@@ -228,52 +231,39 @@ type GroupSchedulingDiagnostic struct {
     Blockers []SchedulingBlocker
 }
 
-type BlockerScope string
-
-const (
-    MemberScope    BlockerScope = "Member"
-    HyperNodeScope BlockerScope = "HyperNode"
-)
-
 type SchedulingBlocker struct {
-    Scope        BlockerScope
-    Reason       string
-    ResourceName v1.ResourceName
-
-    // Identify the affected Pod and the checked HyperNode.
-    TaskID        TaskID
-    HyperNodeName string
+    Reason          string
+    ResourceName    v1.ResourceName
+    HyperNodeName   string
+    PlacementDomain string
 }
 ```
 
-`Scope`, `Reason` and `ResourceName` classify the failure. For example, `Scope=Member, Reason=NodeAffinity` identifies a member constraint. `Scope=HyperNode, Reason=InsufficientResources, ResourceName=nvidia.com/gpu` identifies an aggregate GPU-capacity failure. `ResourceName` is empty for a non-resource blocker.
+A screening rejection records the checked HyperNode in `HyperNodeName`. For example, H1 may lack the minimum GPU capacity for the Job. A SubJob check records the child it screened, such as H1-a. `ResourceName` identifies the resource when known.
 
-**A blocker identifies the affected Pod and the HyperNode where the check failed.** `TaskID` refers to the member in `job.Tasks`. `HyperNodeName` names the domain actually checked: H1 for a Job-level check, or H1-a when a SubJob checks that child HyperNode. A capacity rejection before individual node checks leaves `TaskID` empty. Scheduling without HyperNodes leaves `HyperNodeName` empty.
-
-The publisher resolves the Pod name. `HyperNodeName` keeps failures from different domains apart while candidates are selected and combined, and the published message leaves the candidate names out. Candidate handling retains the Job/SubJob call context with each attempt, and logs record the checked HyperNodes, the parent-child search path, individual trial Nodes and rollback operations. Section 3 shows how the Job selects the records to publish.
+**An established placement can narrow the search.** If running members and the hard topology constraint limit the Job to H1, `PlacementDomain` is H1 even when the scheduler examines several children of H1. Only this established domain can appear in the group summary.
 
 The field has three states. The examples after the table describe each one:
 
 | `GroupDiagnostic` | Meaning | PodGroup explanation |
 | --- | --- | --- |
-| `nil` | No new group conclusion in this session | Keeps the current explanation |
-| Non-empty `Blockers` | The completed attempt established why the group cannot proceed | Formats the recorded blockers |
-| `&GroupSchedulingDiagnostic{}` | A completed evaluation found the previous blockers gone | Uses actual group state: readiness or the remaining unmet gang requirements |
+| `nil` | No new group conclusion in this session | Keeps the published blockers, with the current count |
+| Non-empty `Blockers` | The completed attempt established why the group cannot proceed | The count and the HyperNode-scope blockers |
+| `&GroupSchedulingDiagnostic{}` | A completed evaluation found the previous blockers gone | Uses actual group state: readiness, or the count alone |
 
-- **No new group conclusion:** The session starts with `GroupDiagnostic == nil`. If scheduling is skipped, it remains nil. For a group that is still unready, the publisher uses the current PodGroup explanation. A later action in the same session that skips work leaves any result already recorded by an earlier action in place.
+- **No new group conclusion:** The session starts with `GroupDiagnostic == nil`. If scheduling is skipped, it remains nil. For a group that is still unready, the publisher updates the count and retains the previous HyperNode summary. A legacy message containing a task histogram falls back to the count alone. A later action in the same session that skips work leaves any result already recorded by an earlier action in place.
 
-- **The group cannot proceed:** The completed attempt establishes insufficient HyperNode GPU capacity and a member affinity constraint. The action stores both blockers:
+- **The group cannot proceed.** H1 lacks GPU capacity and H2 rejects A on node affinity. The Job records H1's screening failure here and A's partial check under A's UID.
 
     ```go
     job.GroupDiagnostic = &api.GroupSchedulingDiagnostic{
         Blockers: []api.SchedulingBlocker{
-            {Scope: api.HyperNodeScope, Reason: "InsufficientResources", ResourceName: "nvidia.com/gpu", HyperNodeName: "H1"},
-            {Scope: api.MemberScope, Reason: "NodeAffinity", TaskID: podA.UID, HyperNodeName: "H2"},
+            {Reason: "InsufficientResources", ResourceName: "nvidia.com/gpu", HyperNodeName: "H1"},
         },
     }
     ```
 
-    The publisher generates `Gang requirements are not satisfied. Insufficient HyperNode GPU capacity. Pod ns/A has no node satisfying node affinity within the checked HyperNodes.`. PodGroup condition and Event use that explanation. H1 was rejected before checking A, so this describes A's failure within the HyperNodes that checked it. It gives the user a concrete Pod to inspect without claiming that A failed across all permitted nodes. The logs name H1 and H2.
+    Both the PodGroup condition and Event read `3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity.`
 
 - **The previous blockers are gone:** A completed evaluation establishes that those constraints are satisfied. The action replaces the previous result with an empty diagnostic:
 
@@ -281,7 +271,7 @@ The field has three states. The examples after the table describe each one:
     job.GroupDiagnostic = &api.GroupSchedulingDiagnostic{}
     ```
 
-    This supplies a new conclusion with no recorded blockers. The publisher uses actual group state to report readiness or any remaining unmet gang requirements. A single member making progress is insufficient to clear the whole group's blockers.
+    This supplies a new conclusion with no recorded blockers. The publisher uses actual group state to report readiness, or the count of Pending members alone. A single member making progress is insufficient to clear the whole group's blockers.
 
 **The Job-level decision supplies the group diagnostic.** A SubJob selecting a HyperNode is an intermediate result. Section 3 explains which blockers are retained when the Job accepts a placement, rejects it and retries, or finishes without a usable placement.
 
@@ -303,14 +293,10 @@ The field has three states. The examples after the table describe each one:
         podB.UID: {Kind: api.PendingGangWaiting},
         podC.UID: {Kind: api.PendingGangWaiting},
     }
-    job.GroupDiagnostic = &api.GroupSchedulingDiagnostic{
-        Blockers: []api.SchedulingBlocker{
-            {Scope: api.MemberScope, Reason: "NodeAffinity", TaskID: podA.UID},
-        },
-    }
+    job.GroupDiagnostic = &api.GroupSchedulingDiagnostic{}
     ```
 
-    A's own error supplies its Pod message. B and C receive the standard group-waiting message. The group has one member-affinity blocker. In a nested HyperNode search, these records are applied after the enclosing Job decides its result.
+    A's failure explains why the gang stopped. The group summary reads `3/3 tasks in gang unschedulable.` because the Job passed HyperNode screening.
 
 - **Update:** A later confirmed Pending failure replaces the task's entry. Preempt, reclaim, `gangpreempt` and `gangreclaim` apply the same rule when they establish a new result. Retaining an allocation or Pipeline, or successfully handing a task to binding, removes its Pending entry. A later group conclusion replaces `GroupDiagnostic` as a whole. Skipped work leaves the recorded results as they stand.
 
@@ -364,13 +350,15 @@ type candidateDiagnostics struct {
     trialPlacementTaskIDs []api.TaskID
     gangSkippedTaskIDs    []api.TaskID
     blockers              map[api.SchedulingBlocker]struct{}
+    permittedNodes        map[api.TaskID]map[string][]*api.NodeInfo
 }
 ```
 
 - **`taskFailures`:** The errors found for individual tasks in this HyperNode. Each map value is a `PendingTaskDiagnostic` with `Kind` set to `PendingTaskFailure`.
 - **`trialPlacementTaskIDs`:** Tasks temporarily allocated or Pipelined here. Append the UID when the operation succeeds, so it survives rollback.
 - **`gangSkippedTaskIDs`:** Tasks left unexamined because gang failure stopped scheduling. Account for gate, queue and cache skips when collecting these IDs.
-- **`blockers`:** Reasons this HyperNode could not satisfy the group, with the affected Pod and the HyperNode actually checked. A child result keeps its checked HyperNode name when the parent Job collects it.
+- **`blockers`** records HyperNodes rejected by capacity or placement checks. A child result keeps the checked HyperNode name when the Job collects it.
+- **`permittedNodes`** tracks which nodes each member could use. It includes nodes skipped when a domain lacked capacity, so a partial search can be distinguished from a confirmed Pod failure.
 
 For example, the Job tries HyperNode H1. Pod B receives a temporary allocation. Pod A then fails its node-affinity checks within H1, and gang early exit leaves Pod C unevaluated. Keep the following candidate record, where `podA.UID`, `podB.UID` and `podC.UID` are the member identifiers, and `affinityErrorsInH1` contains A's fit errors from H1:
 
@@ -385,18 +373,11 @@ diagnostics := &candidateDiagnostics{
     },
     trialPlacementTaskIDs: []api.TaskID{podB.UID},
     gangSkippedTaskIDs:    []api.TaskID{podC.UID},
-    blockers: map[api.SchedulingBlocker]struct{}{
-        {
-            Scope:         api.MemberScope,
-            Reason:        "NodeAffinity",
-            TaskID:        podA.UID,
-            HyperNodeName: "H1",
-        }: {},
-    },
+    // ... permitted nodes for this candidate ...
 }
 ```
 
-**The blocker means that Pod A has no node satisfying node affinity within H1.** `Scope` and `Reason` classify the error. `TaskID` identifies A, and `HyperNodeName` identifies the checked domain. A's detailed fit errors stay in `taskFailures`. B's UID survives rollback so the final failed Job result can give B a gang-waiting explanation. C's UID records that gang failure stopped its evaluation. These records belong to the H1 attempt until the Job selects its final result.
+A's fit errors apply to H1. If A fits in another candidate, the scheduler drops the failed trial. B's UID survives rollback, and C's UID records where gang evaluation stopped. Both receive the waiting message if the Job fails.
 
 **Save each usable HyperNode's diagnostic record alongside its statement and worksheet backup.** Add a diagnostic backup keyed by the same HyperNode name. The diff below highlights the proposed diagnostic additions in `allocateForSubJob()`. Filtering, scoring and placement restoration are omitted:
 
@@ -436,8 +417,6 @@ For a failed placement, keep the errors, member IDs and blockers needed to expla
 
 #### Select the Job result
 
-Each `allocateForSubJob()` call tracks the diagnostics of its own HyperNode candidates. `allocateResourcesForTasks()` returns a fresh `candidateDiagnostics` for each attempt. Save that record with the candidate's statement before undoing the trial placement.
-
 **Each SubJob returns its statement and diagnostic result to `allocateForJob()`.** A selected placement returns its matching record. A completed failed search returns the combined failures and affected task IDs from its permitted candidates. Once the SubJob results for a Job candidate are available, `allocateForJob()` combines them into that candidate's diagnostic result and saves it with the Job statement.
 
 The outer Job search then selects a saved placement or combines the completed failed Job candidates. `allocateResourcesForQueues()` applies that result to the two `JobInfo` fields after its commit, Pipeline or rollback decision.
@@ -457,8 +436,8 @@ The table summarizes the final result of each case. The sections below walk thro
 | 1.1 | H1 fails, H2 places A/B/C | `Binding` | `Binding` | `Binding` | Empty |
 | 1.2 | Within H1, S2 fails in H1-a and selects H1-b | `Binding` | `Binding` | `Binding` | Empty |
 | 1.3 | H1 fails in H1-a and H1-b, H2 places A/B/C | `Binding` | `Binding` | `Binding` | Empty |
-| 2 | H1 and H2 both fail. A is checked across all its permitted nodes | `PendingTaskFailure` | `PendingGangWaiting` | `PendingGangWaiting` | A's `NodeAffinity` in H1-a, H1-b, H2-a and H2-b |
-| 3 | H1 fails GPU-capacity screening. A is checked only within H2 | `PendingGangWaiting` | `PendingGangWaiting` | `PendingGangWaiting` | H1 GPU capacity, and A's `NodeAffinity` in H2 |
+| 2 | H1 and H2 both fail. A is checked across all its permitted nodes | `PendingTaskFailure` | `PendingGangWaiting` | `PendingGangWaiting` | Empty |
+| 3 | H1 fails GPU-capacity screening. A is checked only within H2 | `PendingGangWaiting` with H2 fit errors | `PendingGangWaiting` | `PendingGangWaiting` | H1 GPU capacity |
 | 4 | A fails across all its permitted nodes. B satisfies the Job minimum | `PendingTaskFailure` | `Binding` | — | Empty |
 
 #### Case 1: All members reach binding
@@ -515,44 +494,40 @@ PendingTaskDiagnostics:
       Failure: affinity errors covering H1-a, H1-b, H2-a and H2-b}
   B: {Kind: PendingGangWaiting}
   C: {Kind: PendingGangWaiting}
-GroupDiagnostic.Blockers:
-  - Scope: Member, Reason: NodeAffinity, TaskID: podA.UID
-    HyperNodeName: H1-a
-  - Scope: Member, Reason: NodeAffinity, TaskID: podA.UID
-    HyperNodeName: H1-b
-  - Scope: Member, Reason: NodeAffinity, TaskID: podA.UID
-    HyperNodeName: H2-a
-  - Scope: Member, Reason: NodeAffinity, TaskID: podA.UID
-    HyperNodeName: H2-b
+GroupDiagnostic = &GroupSchedulingDiagnostic{}
 ```
 
-A's own condition explains its confirmed affinity failure. B and C refer to the PodGroup. The group message identifies A: `Pod ns/A has no node satisfying node affinity within the checked HyperNodes.`. The four blockers share the Pod, scope, reason and resource, so they produce one sentence. Case 3 shows the different result when one Job candidate is rejected before A's node checks.
-
-The same diagnostic result applies when A is checked directly in H1 and H2 and those checks cover all its permitted nodes. A receives `PendingTaskFailure`, B/C receive `PendingGangWaiting`, and the group blockers use `HyperNodeName=H1` and `HyperNodeName=H2`. The checked domains differ, but the decision to report A's own failure is the same.
+A's condition names node affinity. A's Event includes the combined node counts for the four children. B and C wait for the group. Both the PodGroup condition and Event read `3/3 tasks in gang unschedulable.` The same messages apply if the scheduler checks H1 and H2 directly and covers the same nodes.
 
 #### Case 3: A is checked only within H2
 
 H1 fails the Job's minimum GPU-capacity check before any member is evaluated. In H2, B finds a placement, A fails affinity and C is skipped. H2 is rejected and B is rolled back. The Job has no remaining HyperNode to try.
 
-![Case 3: the group retains H1's GPU shortage and A's affinity failure within H2, while all three Pods wait for the group](images/stable-scheduling-diagnostics/case-3-partial-member-checks.svg)
+![H1 lacks GPU capacity. A's Event records the partial affinity check in H2.](images/stable-scheduling-diagnostics/case-3-partial-member-checks.svg)
 
 ```text
 PendingTaskDiagnostics:
-  A: {Kind: PendingGangWaiting}
+  A: {Kind: PendingGangWaiting, Failure: affinity errors from H2}
   B: {Kind: PendingGangWaiting}
   C: {Kind: PendingGangWaiting}
 GroupDiagnostic.Blockers:
-  - Scope: HyperNode, Reason: InsufficientResources
-    ResourceName: nvidia.com/gpu, HyperNodeName: H1
-  - Scope: Member, Reason: NodeAffinity, TaskID: podA.UID
-    HyperNodeName: H2
+  - Reason: InsufficientResources, ResourceName: nvidia.com/gpu, HyperNodeName: H1
 ```
 
-**The PodGroup identifies A even though A's Pod condition reports gang waiting.** A was checked only in H2. H1's aggregate shortage does not establish whether A can satisfy affinity there. The publisher reports the two blockers:
+**H1 was screened out before A could be checked there.** All three Pods wait for the group. If H2 contains two nodes, A's Event records the failed checks when its condition changes. B and C have no fit errors to append.
 
-> Gang requirements are not satisfied. Insufficient HyperNode GPU capacity. Pod ns/A has no node satisfying node affinity within the checked HyperNodes.
+```text
+PodGroup condition and Event
+3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity.
 
-The user can check HyperNode GPU capacity and A's affinity configuration. The logs show that H1 failed the capacity check and that A was checked within H2.
+Pod A condition
+Waiting for PodGroup ns/job to satisfy gang requirements.
+
+Pod A Event
+Waiting for PodGroup ns/job to satisfy gang requirements. Details: Partial node check. In hyperNode H2: 0/2 nodes are unavailable: 2 node(s) didn't match Pod's node affinity/selector.
+```
+
+Once H1 has capacity, A can be checked there. If A fails affinity across all permitted nodes, its condition changes to the individual failure shown in Case 2.
 
 #### Case 4: B satisfies the Job minimum while A remains Pending
 
@@ -575,37 +550,25 @@ Tasks[B].Status = Binding
 
 #### Build the PodGroup message
 
-Convert completed checks into `SchedulingBlocker` records in `api/unschedule_info.go`. Allocation records the affected Pod and the checked HyperNode:
+Record one `SchedulingBlocker` for each HyperNode screening failure. Use `InsufficientResources` with the resource name for capacity checks and `PlacementRejected` for eligibility checks. Merge the selected SubJob results and the failed Job screenings after the search completes.
 
-- **Member failure:** Use `MemberScope`, the task UID and a category such as `NodeAffinity`, `TaintToleration`, `PodAffinity` or `InsufficientResources`. Record the resource name for a resource failure. Add the blocker when the member's node search in that domain fails.
-- **Job HyperNode rejection:** Use `HyperNodeScope` and `HyperNodeName`. Capacity screening supplies `InsufficientResources` and the resource name. Eligibility checks supply `PlacementRejected`.
-- **SubJob HyperNode rejection:** Set `HyperNodeName` to the child HyperNode that failed the check. Keep the record with its parent candidate during selection. A successful alternative child placement replaces those failed child results.
-- **Unclassified member rejection:** Use `PredicateRejected` with the member and checked scope. The logs retain the detailed failure. A resource error with an unknown dimension has an empty resource name.
+**The prefix counts live Pending members out of all members.** A temporary placement that was rolled back still counts as Pending. A running member only contributes to the denominator. The publisher groups screening failures by reason and resource, sorts the resulting phrases and includes a placement domain only when all checks for that cause share it.
 
-**Deduplicate by `(Scope, Reason, ResourceName, TaskID, HyperNodeName)`.** A's affinity failures in H1 and H2 share a category but describe two checked domains. Repeated failures for A within H2 collapse to one record. A rejected Node followed by a feasible Node creates no member blocker for that domain.
-
-```go
-blockers := make(map[api.SchedulingBlocker]struct{})
-for _, candidate := range failedCandidates {
-    for blocker := range candidate.blockers {
-        blockers[blocker] = struct{}{}
-    }
-}
+```text
+3/3 tasks in gang unschedulable.
+3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity.
+2/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity within HyperNode H1.
 ```
 
-After the Job search fails, include screening rejections and copy the keys into `GroupDiagnostic.Blockers`.
-
-**Publish one sentence for each Pod, scope, reason and resource.** Resolve Pod names and group the blockers without `HyperNodeName`. Put HyperNode-scope sentences first, then member sentences sorted by Pod name, reason and resource. This preserves the difference between A failing and B failing.
-
-The message leaves the candidate HyperNode names out. HyperNode search tries most candidates, so a list of them would grow with the topology and change whenever another domain fails for a reason already reported. A member blocker found during a HyperNode search ends with `within the checked HyperNodes`, and the logs list those domains. When an established placement restricts scheduling to one HyperNode, the message names that HyperNode, because it is the actual scope of the constraint. PodGroup condition and Event share the formatted message.
+Adding another candidate with the same shortage leaves the summary unchanged. A gang with hundreds of different member failures still has a single count. The Pod Events carry each member's own evidence.
 
 #### Retry scheduling
 
-**Publish the completed Job result at session close, after candidate selection and rollback have finished.** When the confirmed member and domain failures are the same, changing trial Nodes, candidate iteration order or rejection counts produces the same deduplicated records and sorted message. In Case 3, H1 still contributes its GPU shortage and H2 still contributes A's affinity failure, regardless of which one was visited first. Another HyperNode failing for a reason already reported adds a record and leaves the message unchanged. After informer convergence, identical selected conditions produce no additional diagnostic status writes or Pod Events.
+**Publish the completed Job result at session close.** Reversing candidate order or checking more nodes with the same failure produces the same sorted messages. Once the informer observes the write, retries with identical status produce no diagnostic writes or Events on this path.
 
-A random search can also find different blocking members or constraints. Those are different recorded results, and their group explanation can change. Sorting does not eliminate this source of variation. The validation must distinguish stable results visited in a different order from different results exposed by early exit. Individual trial Nodes, scores, attempt counts and rollback operations belong in logs.
+Equal scores and early exit can expose a different blocking member. Its Pod condition can change. The PodGroup summary changes when membership, the Pending count or a group constraint changes. Trial nodes, scores and rollback operations remain available in debug logs.
 
-Skipped work leaves the current explanation in place. Selection or recovery errors use their explicit error and preserve the previous group diagnostic. A completed successful evaluation supplies an empty `GroupDiagnostic` and live task state, as in Case 1. A retained Pipeline instead supplies the resource-waiting condition described in section 4.
+Skipped work keeps the published blockers and updates the count. Selection or recovery errors use their explicit error and preserve the previous group diagnostic. A completed successful evaluation supplies an empty `GroupDiagnostic` and live task state, as in Case 1. A retained Pipeline instead supplies the resource-waiting condition described in section 4.
 
 ### 4. Publishing Conditions and Events
 
@@ -619,7 +582,7 @@ For PodGroups, `gang.OnSessionClose()` constructs the condition using gang requi
 
 #### Construct the Pod condition
 
-Replace the transaction-derived reason and whole-job fallback with `taskSchedulingCondition(job, task)` in `cache.RecordJobStatusEvent()`. **Read live state first, then the Pending record, and construct the condition after scheduling actions finish.**
+Replace the transaction-derived reason and whole-job fallback with `job.TaskSchedulingCondition(task)` in `cache.RecordJobStatusEvent()`. **Read live state first, then the Pending record, and construct the condition after scheduling actions finish.**
 
 | Task state | Pending record | Reason | Message |
 | --- | --- | --- | --- |
@@ -634,7 +597,7 @@ Each row with a reason builds `PodScheduled=False`. Scheduling-gated Pods retain
 The Pending branch shows how the proposed internal record becomes a Kubernetes condition. Live-state selection and gate handling precede this excerpt:
 
 ```go
-// Inside taskSchedulingCondition(), for a task still Pending.
+// Inside TaskSchedulingCondition(), for a task still Pending.
 diagnostic, found := job.PendingTaskDiagnostics[task.UID]
 if !found {
     return nil
@@ -647,7 +610,7 @@ condition := &v1.PodCondition{
 switch diagnostic.Kind {
 case api.PendingTaskFailure:
     condition.Reason = diagnostic.Reason
-    condition.Message = formatTaskFailure(diagnostic.Failure)
+    condition.Message = taskFailureMessage(diagnostic.Failure)
 case api.PendingGangWaiting:
     condition.Reason = api.PodReasonUnschedulable
     condition.Message = fmt.Sprintf(
@@ -660,31 +623,32 @@ default:
 return condition
 ```
 
-For Case 2, A's retained affinity error becomes A's condition message, and B/C receive the group-waiting message. For Case 3, A/B/C receive that same waiting message and the scoped failures appear on the PodGroup. If a later action retains a Pipeline for B, live-state selection gives B the resource-waiting condition instead.
+For Case 2, A's retained affinity error becomes A's condition message, and B/C receive the group-waiting message. For Case 3, A/B/C receive that same waiting message, and the PodGroup reports the HyperNode blocker. If a later action retains a Pipeline for B, live-state selection gives B the resource-waiting condition instead.
 
-`formatTaskFailure()` is the proposed formatter for a Pod's own failure. For `FitErrors`, it classifies each node failure with the categories used for member blockers, removes duplicates, sorts them and names the constraints that no node satisfies. An affinity failure produces `No eligible node satisfies this Pod's node affinity.`. Two categories produce `No eligible node satisfies this Pod's GPU request and node affinity.`. An explicit scheduler or admission error uses its own text.
+`taskFailureMessage()` is the proposed formatter for a Pod's own failure. For `FitErrors`, it classifies each node failure with predicate names and resource dimensions, removes duplicates, sorts them and names the constraints that no node satisfies. An affinity failure produces `No eligible node satisfies this Pod's node affinity.`. Two categories produce `No eligible node satisfies this Pod's node affinity and nvidia.com/gpu request.`. An explicit scheduler or admission error uses its own text.
 
-**The message has no node totals, per-reason counts, Node names or HyperNode names.** Adding a node that fails the same constraint leaves the condition unchanged. The logs keep the detailed fit errors.
+**The message has no node totals, per-reason counts, Node names or HyperNode names.** Adding a node that fails the same constraint leaves the condition unchanged. The node totals and per-reason counts accompany the Event as details.
 
 Make `FitErrors.Error()` read-only by calculating its default prefix in a local variable instead of assigning to `f.err`. Logging the detailed error then leaves the retained failure data unchanged. This separation of failure recording and condition construction also appears in kube-scheduler's [`handleSchedulingFailure()`](https://github.com/kubernetes/kubernetes/blob/v1.34.0/pkg/scheduler/schedule_one.go#L1043-L1170). Volcano constructs these conditions at session close.
 
 #### Publish the Pod condition and Event
 
-Change `taskUnschedulable()` into `updateTaskSchedulingStatus()`, accepting the prepared optional condition. Adapt explicit-error callers to prepare a condition using their own reason and error. The updater compares the condition with the Pod status observed through the informer. The following excerpt shows the condition-change branch, with other status fields omitted:
+Pass the selected condition and Pending record to `updateTaskSchedulingStatus()`. **Compare the condition before formatting node counts.** For a Pending Pod whose condition changed, the publisher uses the following path.
 
 ```go
 if condition != nil && podConditionHaveUpdate(&task.Pod.Status, condition) {
     pod := task.Pod.DeepCopy()
     podutil.UpdatePodCondition(&pod.Status, condition)
 
+    details := diagnostic.EventDetails()
     sc.Recorder.Eventf(pod, v1.EventTypeWarning,
-        "FailedScheduling", "%s", condition.Message)
+        "FailedScheduling", "%s", schedulingEventMessage(condition.Message, details))
     _, err := sc.StatusUpdater.UpdatePodStatus(pod)
     // ... handle the write result ...
 }
 ```
 
-**The Event uses the prepared condition's message.** An unchanged condition produces neither a diagnostic status write nor a diagnostic Event. Other status changes, including nomination, are handled by the same updater and use the selected or existing explanation when an Event is emitted.
+The Pod Event starts with the selected message. `EventDetails()` adds a histogram for a fit failure and labels partial checks explicitly. The complete Event is limited to 1024 bytes at a UTF-8 boundary. Changes to the histogram alone trigger no write. A nomination-only update repeats the selected or observed explanation.
 
 Compare `Status`, `Reason` and `Message` using the existing timestamp rules. Leave `LastProbeTime` unset and preserve `LastTransitionTime` while condition status stays the same. In Case 3, choosing a different temporary Node for B produces the same waiting condition. Once the informer observes that condition, another identical attempt is skipped by the comparison.
 
@@ -692,19 +656,19 @@ The Event is recorded before the status write. A failed write or an informer sna
 
 #### Construct the PodGroup condition
 
-In `gang.OnSessionClose()`, replace the trial-derived counts and `FitError()` histogram with actual group readiness, configured gang requirements and `GroupDiagnostic`. Choose the group condition as follows:
+In `gang.OnSessionClose()`, replace the trial-derived counts and `FitError()` histogram with actual group readiness, the count of Pending members and `GroupDiagnostic`. Choose the group condition as follows:
 
 | Group state | `GroupDiagnostic` | Condition and message |
 | --- | --- | --- |
 | Ready | Any | The `Scheduled` condition from current group state, with the stable message `PodGroup satisfies its gang requirements.`. The normal Event uses that message as well |
-| Unready | New diagnostic with blockers | The scoped blockers, formatted as described in section 3 |
-| Unready | New diagnostic with an empty blocker list | The actual unmet gang requirements |
-| Unready | No new diagnostic | The current explanation. On the first report, the actual unmet gang requirements |
+| Unready | New diagnostic with blockers | The count of Pending members and the HyperNode-scope blockers, formatted as described in section 3 |
+| Unready | New diagnostic with an empty blocker list | The count of Pending members |
+| Unready | No new diagnostic | The current count and the published blockers |
 
 For Case 3, the proposed failure construction is:
 
 ```go
-message := formatGroupSchedulingFailure(job, job.GroupDiagnostic)
+message := job.GroupSchedulingMessage()
 condition := &scheduling.PodGroupCondition{
     Type:    scheduling.PodGroupUnschedulableType,
     Status:  v1.ConditionTrue,
@@ -717,33 +681,38 @@ if err := ssn.UpdatePodGroupCondition(job, condition); err != nil {
 }
 ```
 
-`formatGroupSchedulingFailure()` is the proposed formatter for actual gang requirements and the sorted blocker records. Here it produces `Gang requirements are not satisfied. Insufficient HyperNode GPU capacity. Pod ns/A has no node satisfying node affinity within the checked HyperNodes.`. Admission rejections use the explicit condition prepared by the rejecting plugin.
+`GroupSchedulingMessage()` is the proposed formatter for the count of Pending members and the sorted HyperNode-scope blockers. Here it produces `3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity.`. Admission rejections use the explicit condition prepared by the rejecting plugin.
 
 #### Publish the PodGroup condition and Event
 
 After the plugin callbacks finish, `JobUpdater.UpdateAll()` compares the prepared group status and placement annotations with the original session snapshot. Its condition comparison ignores `LastTransitionTime` and `TransitionID`. `SchedulerCache.UpdateJobStatus()` writes the PodGroup when needed, then calls `RecordJobStatusEvent()` after a successful write or when the write is unnecessary. A required write that fails stops this dispatch.
 
-**Use the selected PodGroup condition for the Event message as well.** Replace the separate Pending-count and `FitError()` message construction in `RecordJobStatusEvent()`. The unschedulable branch becomes:
+**A successful PodGroup status update triggers the group Event.** For an unready group, pass the active `Unschedulable` condition's message directly to the recorder. For a ready group, use the `Scheduled` message. A placement annotation update alone skips the group Event.
 
 ```go
-// condition is the selected unschedulable PodGroup condition.
-sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning,
-    string(scheduling.PodGroupUnschedulableType), condition.Message)
+if updatePGStatus && pgUnschedulable {
+    sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning,
+        string(scheduling.PodGroupUnschedulableType), condition.Message)
+}
 ```
 
-The ready branch uses the `Scheduled` condition and the normal Event path. Stable conditions allow the group status comparison to skip repeated writes. PodGroup Event delivery remains separate: the current unschedulable branch calls the Event recorder on each dispatch, whose correlation and aggregation can still issue Event API requests. Verify group Event traffic separately from PodGroup status writes and Pod diagnostic Events.
+Continue checking individual Pods on every dispatch. In Case 2, the blocking member could change from A to C while the PodGroup still reports three Pending members. A and C need fresh conditions even when the PodGroup status stays the same.
 
 ## Risks and Mitigations
 
 ### Different blockers across retries
 
-Equal-score choices and gang early exit can expose different blocking members on successive attempts. Deduplication and sorting stabilize equivalent results. A completed attempt with different blockers can still change the diagnosis. Validate these two situations separately.
+Equal-score choices and gang early exit can expose different blocking members on successive attempts. Deduplication and sorting stabilize equivalent results. A completed attempt with different blockers can still change the diagnosis. A newly confirmed failure changes the affected Pod's condition. With the same Pending count and group constraints, the PodGroup message stays stable.
 
 ### Failure scope
 
-A failure in one HyperNode may apply only to that domain. Preserve the affected Pod and checked HyperNode in the group blocker. Publish the Pod's own fit error only when the completed checks establish failure across its permitted nodes.
+A check in H2 only establishes what happened there. Preserve the fit error on the affected Pod's waiting record and label the Event snapshot as partial. A Pod that fit in another trial and was rolled back receives the waiting message alone.
 
-For a constraint without a structured category, use `PredicateRejected` and retain the detailed error in logs. Add plugin-specific categories where users need a more precise explanation.
+For a constraint without a structured category, use `PredicateRejected`. The Event details retain the detailed error. Add plugin-specific categories where users need a more precise explanation.
+
+### Event details
+
+A Pod Event describes the attempt that changed its condition. If a Pod already has the waiting condition when a partial failure first appears, the new evidence is available in debug logs only. Later checks can produce different node counts while the condition stays stable. Events expire and the 1024-byte limit can truncate details. Debug logs provide the full candidate search for deeper investigation.
 
 ### Retained errors and memory
 
@@ -759,7 +728,7 @@ Saving errors and task IDs also consumes memory. Measure retained heap, allocati
 
 - Start each session with nil diagnostic fields and allocate the task map on its first write. Distinguish an absent group result from an empty blocker set.
 - Cover own failure, gang waiting, absent records and Pod recreation with a new UID. Later failures replace the affected entry, retained progress clears it, and skipped evaluation preserves the current explanation.
-- Check group readiness, skipped evaluation and explicit blocker clearing. One member's progress must not clear another member's group blocker.
+- Check group readiness, skipped evaluation and explicit blocker clearing. A change to one member must preserve unrelated HyperNode constraints.
 
 #### HyperNode selection
 
@@ -771,9 +740,10 @@ Saving errors and task IDs also consumes memory. Measure retained heap, allocati
 #### Conditions and Events
 
 - A live Pipeline replaces an earlier no-fit condition. A confirmed task failure uses its own error. Adding a node that fails the same constraint leaves that message unchanged. A skipped Pending task keeps its observed condition. Allocation and binding errors identify the member that failed.
-- Deduplicate complete blocker keys and sort the result. Reverse candidate order and verify the same message. Fail another HyperNode for a reason already reported and verify that the records keep each Pod's checked domains while the message stays the same. A rejected node followed by a feasible node produces no member blocker for that domain.
-- Use the selected condition message for its Event. Check reasons, transition timestamps and nomination-only updates. After informer convergence, an unchanged Pod diagnostic produces no status or Event request.
-- Exercise API write failures and delayed informer observations. Check PodGroup status comparison separately from Event delivery, which may still issue recorder requests.
+- Reverse candidate order and add a HyperNode with the same capacity failure. Check that the group summary stays stable. Verify that a new resource shortage changes it.
+- Verify that member blockers stay out of the PodGroup message, that its condition and Event report the same Pending count, and that a skipped attempt keeps the published blockers with the current count.
+- Check that PodGroup condition and Event text match exactly. Verify that a partial check appears only in the affected Pod Event and that a change in node counts alone produces no new Event or status update. Cover UTF-8 truncation and nomination-only updates.
+- Exercise failed status writes and delayed informer observations. Verify that unchanged group status still allows an individual Pod update.
 
 ### End-to-End Tests
 
@@ -781,7 +751,7 @@ Saving errors and task IDs also consumes memory. Measure retained heap, allocati
 
 Run repeated Allocate and Pipeline rollback on a real cluster, including the A/B/C example and nested HyperNode searches. Vary equal-score Node choices and candidate order while holding the final blockers constant. After informer convergence, verify stable Pod and PodGroup messages and count diagnostic writes.
 
-In a separate run, let early exit expose a different blocking member. Verify that the completed result updates the diagnosis and that gang-waiting Pods retain their stable group reference.
+In a separate run, let early exit expose a different blocking member. Verify that the member's Pod condition changes, that the PodGroup message stays the same, and that gang-waiting Pods retain their stable group reference.
 
 #### Progress and skipped work
 
