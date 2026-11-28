@@ -66,7 +66,7 @@ Volcano is an incubating project of the [Cloud Native Computing Foundation](http
 
 - [Spark Operator](https://www.kubeflow.org/docs/components/spark-operator/user-guide/volcano-integration/)
 - [Native Spark](https://spark.apache.org/docs/latest/running-on-kubernetes.html#using-volcano-as-customized-scheduler-for-spark-on-kubernetes)
-- [Flink](https://github.com/GoogleCloudPlatform/flink-on-k8s-operator/blob/master/docs/volcano_integration.md)
+- [Flink](https://github.com/apache/flink-kubernetes-operator)
 - [KubeRay](https://docs.ray.io/en/master/cluster/kubernetes/k8s-ecosystem/volcano.html)
 - [Grove](https://github.com/ai-dynamo/grove/blob/main/docs/proposals/376-volcano-scheduler-backend/README.md)
 - [PyTorch](https://github.com/volcano-sh/volcano/blob/master/docs/user-guide/how_to_use_pytorch_plugin.md)
@@ -82,7 +82,7 @@ Volcano is an incubating project of the [Cloud Native Computing Foundation](http
 - [MXNet](https://github.com/volcano-sh/volcano/tree/master/example/integrations/mxnet/train)
 - [Argo](https://github.com/volcano-sh/volcano/tree/master/example/integrations/argo)
 - [KubeGene](https://github.com/volcano-sh/kubegene)
-- [LeaderWorkerSet](https://github.com/kubernetes-sigs/lws/tree/main/docs/examples/sample/gang-scheduling#using-volcano-for-gang-scheduling)
+- [LeaderWorkerSet](https://lws.sigs.k8s.io/docs/concepts/leaderworkerset/volcano-scheduling/)
 - [Kthena](https://github.com/volcano-sh/kthena/tree/main/examples)
 
 ## Use Cases
