@@ -24,6 +24,7 @@ import (
 
 	"gopkg.in/yaml.v2"
 
+	schedcache "volcano.sh/volcano/pkg/agentscheduler/cache"
 	"volcano.sh/volcano/pkg/agentscheduler/framework"
 	"volcano.sh/volcano/pkg/agentscheduler/plugins"
 	"volcano.sh/volcano/pkg/scheduler/conf"
@@ -37,6 +38,33 @@ tiers:
   - name: predicates
   - name: nodeorder
 `
+
+type agentSchedulerConf struct {
+	SchedulingQueue schedcache.SchedulingQueueConfig `yaml:"schedulingQueue"`
+}
+
+func parseSchedulingQueueConfig(confStr string) (schedcache.SchedulingQueueConfig, error) {
+	c := &agentSchedulerConf{}
+	if err := yaml.Unmarshal([]byte(confStr), c); err != nil {
+		return schedcache.SchedulingQueueConfig{}, err
+	}
+	c.SchedulingQueue.SetDefaults()
+	if err := c.SchedulingQueue.Validate(); err != nil {
+		return schedcache.SchedulingQueueConfig{}, err
+	}
+	return c.SchedulingQueue, nil
+}
+
+func readSchedulingQueueConfig(path string) (schedcache.SchedulingQueueConfig, error) {
+	if path == "" {
+		return parseSchedulingQueueConfig("")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return schedcache.SchedulingQueueConfig{}, err
+	}
+	return parseSchedulingQueueConfig(string(data))
+}
 
 func UnmarshalSchedulerConf(confStr string) ([]framework.Action, []conf.Tier, []conf.Configuration, map[string]string, error) {
 	var actions []framework.Action
