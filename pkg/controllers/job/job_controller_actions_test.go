@@ -1631,6 +1631,126 @@ func TestKillPodsPodGroupDeletion(t *testing.T) {
 	}
 }
 
+func TestKillPodsPluginResources(t *testing.T) {
+	namespace := "test"
+
+	testcases := []struct {
+		Name                 string
+		Target               *state.Target
+		ExpectResourcesGone  bool
+		ExpectControlledKeys []string
+	}{
+		{
+			Name:                "full job kill (target=nil) deletes plugin resources",
+			Target:              nil,
+			ExpectResourcesGone: true,
+		},
+		{
+			Name: "targeted pod restart keeps plugin resources",
+			Target: &state.Target{
+				Type:     state.TargetTypePod,
+				TaskName: "task1",
+				PodName:  "pod1",
+			},
+			ExpectResourcesGone:  false,
+			ExpectControlledKeys: []string{"plugin-ssh", "plugin-svc"},
+		},
+		{
+			Name: "targeted task restart keeps plugin resources",
+			Target: &state.Target{
+				Type:     state.TargetTypeTask,
+				TaskName: "task1",
+			},
+			ExpectResourcesGone:  false,
+			ExpectControlledKeys: []string{"plugin-ssh", "plugin-svc"},
+		},
+	}
+
+	for _, testcase := range testcases {
+		t.Run(testcase.Name, func(t *testing.T) {
+			job := &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "job1",
+					Namespace:       namespace,
+					UID:             types.UID("e7f18111-1cec-11ea-b688-fa163ec79501"),
+					ResourceVersion: "100",
+				},
+				Spec: v1alpha1.JobSpec{
+					Plugins: map[string][]string{"ssh": {}, "svc": {}},
+					Tasks:   []v1alpha1.TaskSpec{{Name: "task1", Replicas: 2}},
+				},
+				Status: v1alpha1.JobStatus{
+					State: v1alpha1.JobState{Phase: v1alpha1.Running},
+				},
+			}
+			jobInfo := &apis.JobInfo{
+				Namespace: namespace,
+				Name:      job.Name,
+				Job:       job,
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+						"pod2": buildPod(namespace, "pod2", v1.PodRunning, nil),
+					},
+				},
+			}
+
+			fakeController := newFakeController()
+			if err := fakeController.pluginOnJobAdd(job); err != nil {
+				t.Fatalf("Error running plugin OnJobAdd: %v", err)
+			}
+			for _, pod := range jobInfo.Pods["task1"] {
+				if _, err := fakeController.kubeClient.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
+					t.Fatalf("Error creating pod: %v", err)
+				}
+			}
+			if _, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(context.TODO(), job, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("Error creating job: %v", err)
+			}
+			if err := fakeController.cache.Add(job); err != nil {
+				t.Fatalf("Error adding job to cache: %v", err)
+			}
+
+			if err := fakeController.killPods(jobInfo, state.PodRetainPhaseNone, testcase.Target, nil); err != nil {
+				t.Fatalf("killPods returned unexpected error: %v", err)
+			}
+
+			kubeClient := fakeController.kubeClient
+			_, svcErr := kubeClient.CoreV1().Services(namespace).Get(context.TODO(), "job1", metav1.GetOptions{})
+			_, netpolErr := kubeClient.NetworkingV1().NetworkPolicies(namespace).Get(context.TODO(), "job1", metav1.GetOptions{})
+			_, cmErr := kubeClient.CoreV1().ConfigMaps(namespace).Get(context.TODO(), "job1-svc", metav1.GetOptions{})
+			_, secretErr := kubeClient.CoreV1().Secrets(namespace).Get(context.TODO(), "job1-ssh", metav1.GetOptions{})
+			resources := []struct {
+				name string
+				err  error
+			}{
+				{"Service job1", svcErr},
+				{"NetworkPolicy job1", netpolErr},
+				{"ConfigMap job1-svc", cmErr},
+				{"Secret job1-ssh", secretErr},
+			}
+			for _, r := range resources {
+				if testcase.ExpectResourcesGone && !apierrors.IsNotFound(r.err) {
+					t.Errorf("expected %s to be deleted, got err=%v", r.name, r.err)
+				}
+				if !testcase.ExpectResourcesGone && r.err != nil {
+					t.Errorf("expected %s to be kept, got err=%v", r.name, r.err)
+				}
+			}
+
+			updated, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Get(context.TODO(), job.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Error getting job: %v", err)
+			}
+			for _, key := range testcase.ExpectControlledKeys {
+				if _, found := updated.Status.ControlledResources[key]; !found {
+					t.Errorf("expected ControlledResources to keep %q, got %v", key, updated.Status.ControlledResources)
+				}
+			}
+		})
+	}
+}
+
 func TestGetSubGroupPolicy(t *testing.T) {
 	highestTierAllowed := 1
 
