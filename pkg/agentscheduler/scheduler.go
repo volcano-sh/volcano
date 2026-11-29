@@ -268,6 +268,14 @@ func (sched *Scheduler) loadSchedulerConf() {
 		return
 	}
 
+	newQueueConf, qErr := parseSchedulingQueueConfig(config)
+	switch {
+	case qErr != nil:
+		klog.Warningf("schedulingQueue section in %s is invalid and will be ignored: %v", sched.schedulerConf, qErr)
+	case newQueueConf != sched.queueConf:
+		klog.Warningf("schedulingQueue settings in %s changed (new: %+v, running: %+v); restart the agent scheduler to apply them", sched.schedulerConf, newQueueConf, sched.queueConf)
+	}
+
 	sched.mutex.Lock()
 	sched.actions = actions
 	sched.tiers = tiers
