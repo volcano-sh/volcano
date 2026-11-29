@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -168,6 +169,7 @@ type SchedulerCache struct {
 	NamespaceCollection map[string]*schedulingapi.NamespaceCollection
 
 	errTasks                      workqueue.TypedRateLimitingInterface[string]
+	pendingPodAdds                workqueue.TypedRateLimitingInterface[string] // Pods to add once their ResourceClaims are cached; keys are namespace/name/uid
 	nodeQueue                     workqueue.TypedRateLimitingInterface[schedulercache.QueueObjectWrapper]
 	nodeInitialEventTracker       *schedulercache.InitialEventAsyncHandlerTracker
 	DeletedJobs                   workqueue.TypedRateLimitingInterface[string]
@@ -597,6 +599,10 @@ func newSchedulerCache(config *rest.Config, schedulerNames []string, defaultQueu
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](5*time.Millisecond, 1000*time.Second),
 		&workqueue.TypedBucketRateLimiter[string]{Limiter: rate.NewLimiter(rate.Limit(100), 1000)},
 	)
+	pendingPodAddRateLimiter := workqueue.NewTypedMaxOfRateLimiter[string](
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](5*time.Millisecond, 1000*time.Second),
+		&workqueue.TypedBucketRateLimiter[string]{Limiter: rate.NewLimiter(rate.Limit(100), 1000)},
+	)
 	deletedJobsRateLimiter := workqueue.NewTypedMaxOfRateLimiter[string](
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](5*time.Millisecond, 1000*time.Second),
 		&workqueue.TypedBucketRateLimiter[string]{Limiter: rate.NewLimiter(rate.Limit(100), 1000)},
@@ -608,6 +614,7 @@ func newSchedulerCache(config *rest.Config, schedulerNames []string, defaultQueu
 		Queues:              make(map[schedulingapi.QueueID]*schedulingapi.QueueInfo),
 		PriorityClasses:     make(map[string]*schedulingv1.PriorityClass),
 		errTasks:            workqueue.NewTypedRateLimitingQueue[string](errTaskRateLimiter),
+		pendingPodAdds:      workqueue.NewTypedRateLimitingQueue[string](pendingPodAddRateLimiter),
 		nodeQueue:           workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[schedulercache.QueueObjectWrapper]()),
 		DeletedJobs:         workqueue.NewTypedRateLimitingQueue[string](deletedJobsRateLimiter),
 		hyperNodesQueue:     workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[schedulercache.QueueObjectWrapper]()),
@@ -783,15 +790,7 @@ func (sc *SchedulerCache) addEventHandler() {
 			FilterFunc: func(obj interface{}) bool {
 				switch v := obj.(type) {
 				case *v1.Pod:
-					if !responsibleForPod(v, sc.schedulerNames, sc.schedulerPodName, sc.c) {
-						if len(v.Spec.NodeName) == 0 {
-							return false
-						}
-						if !responsibleForNode(v.Spec.NodeName, sc.schedulerPodName, sc.c) {
-							return false
-						}
-					}
-					return true
+					return sc.handlesPod(v)
 				case cache.DeletedFinalStateUnknown:
 					if _, ok := v.Obj.(*v1.Pod); ok {
 						// The carried object may be stale, always pass to clean up stale obj in event handlers.
@@ -988,6 +987,9 @@ func (sc *SchedulerCache) Run(stopCh <-chan struct{}) {
 
 	// Re-sync error tasks.
 	go wait.Until(sc.processResyncTask, 0, stopCh)
+
+	// Retry Pods whose directly named ResourceClaim was not cached yet.
+	go wait.Until(sc.processPendingPodAdd, 0, stopCh)
 
 	// Cleanup jobs.
 	go wait.Until(sc.processCleanupJob, 0, stopCh)
@@ -1432,6 +1434,89 @@ func (sc *SchedulerCache) processResyncTask() {
 			sc.resyncTask(task)
 		}
 	}
+}
+
+// handlesPod reports whether this scheduler handles pod: it is responsible
+// for the Pod itself, or for the node the Pod is assigned to. The Pod
+// informer only delivers events for such Pods.
+func (sc *SchedulerCache) handlesPod(pod *v1.Pod) bool {
+	if responsibleForPod(pod, sc.schedulerNames, sc.schedulerPodName, sc.c) {
+		return true
+	}
+	return len(pod.Spec.NodeName) != 0 && responsibleForNode(pod.Spec.NodeName, sc.schedulerPodName, sc.c)
+}
+
+// isMissingResourceClaimError reports whether err means a ResourceClaim that a
+// Pod names directly is not in the scheduler's claim cache yet. The claim
+// informer can lag behind the Pod informer, so this is usually transient.
+func isMissingResourceClaimError(err error) bool {
+	return errors.Is(err, assumecache.ErrNotFound)
+}
+
+// retryAddPod queues a Pod whose add failed with a missing ResourceClaim. The
+// Pod stays out of the cache until its DRA requests can be computed, so it is
+// never scheduled or counted against queue capacity without them.
+func (sc *SchedulerCache) retryAddPod(pod *v1.Pod) {
+	if sc.pendingPodAdds == nil {
+		return
+	}
+	sc.pendingPodAdds.AddRateLimited(fmt.Sprintf("%s/%s/%s", pod.Namespace, pod.Name, pod.UID))
+}
+
+func (sc *SchedulerCache) processPendingPodAdd() {
+	key, shutdown := sc.pendingPodAdds.Get()
+	if shutdown {
+		return
+	}
+	defer sc.pendingPodAdds.Done(key)
+
+	if sc.addPendingPod(key) {
+		sc.pendingPodAdds.Forget(key)
+	}
+}
+
+// addPendingPod retries adding the Pod named by key. It returns true when the
+// key needs no more retries: the Pod was added, is already in the cache, no
+// longer exists with the same UID, or failed with a different error. While
+// the claim is still missing, addPod queues the next retry and this returns
+// false so the backoff keeps growing.
+func (sc *SchedulerCache) addPendingPod(key string) bool {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		klog.Errorf("Invalid pending Pod key %q", key)
+		return true
+	}
+	namespace, name, uid := parts[0], parts[1], parts[2]
+
+	// Read the Pod while holding the cache lock. The informer updates its
+	// index before it calls the Pod handlers, which also take this lock, so
+	// a Pod read here is either still current or its delete handler runs
+	// after this add and removes it again.
+	sc.Mutex.Lock()
+	pod, err := sc.podInformer.Lister().Pods(namespace).Get(name)
+	if err != nil || string(pod.UID) != uid {
+		sc.Mutex.Unlock()
+		klog.V(4).Infof("Pod <%s/%s> with UID %s no longer exists, stop retrying its add", namespace, name, uid)
+		return true
+	}
+	// The lister is not filtered like the informer's handlers: skip a Pod
+	// this scheduler no longer handles (its handlers saw that as a delete).
+	if !sc.handlesPod(pod) {
+		sc.Mutex.Unlock()
+		klog.V(4).Infof("Pod <%s/%s> is no longer handled by this scheduler, stop retrying its add", namespace, name)
+		return true
+	}
+	if sc.podInCache(pod) {
+		sc.Mutex.Unlock()
+		return true
+	}
+	err = sc.addPod(pod)
+	sc.Mutex.Unlock()
+	if err != nil {
+		return !isMissingResourceClaimError(err)
+	}
+	sc.podAddedToCache(pod)
+	return true
 }
 
 func (sc *SchedulerCache) runNodeWorker() {
