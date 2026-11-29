@@ -245,9 +245,7 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		Job:       preemptorJob,
 		HyperNode: domain,
 	}
-	valid := utils.FilterVictimBundles(bundles, gp.allowWholeBundle, func(tasks []*api.TaskInfo) []*api.TaskInfo {
-		return ssn.UnifiedEvictable(evictCtx, tasks)
-	})
+	valid := utils.FilterVictimBundles(bundles, gp.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 	utils.SortBundlesForPreempt(valid, jobNeed, gp.victimOrderPolicy, func(l, r *api.JobInfo) bool {
 		return !ssn.JobOrderFn(l, r)
 	})
