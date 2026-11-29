@@ -151,6 +151,8 @@ The design therefore treats nomination (`.status.nominatedNodeName`) as part of 
 
 Both sorting passes use the same comparator family, but on different inputs. The first pass ranks raw bundles before plugin filtering. The second pass ranks plugin-validated bundles after whole-bundle drops and safe-bundle shrinking. Using the same ordering logic in both passes keeps behavior predictable while still adapting to post-filter changes.
 
+Plugin filtering initially evaluates the full candidate list. When dropping a bundle frees allowance, retries use the tier that admitted victims on that list. If every tier returned an empty result, the planner can retry the first tier that voted. This keeps a smaller retry from bypassing PDB protection through a lower tier.
+
 The `victimOrderPolicy` action argument controls the ordering of workloads and bundle types. It accepts two values:
 
 - `safe-first` is the default. Within a victim queue it considers all safe bundles before whole bundles, then prefers lower-priority workloads.

@@ -246,9 +246,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 		Job:       reclaimerJob,
 		HyperNode: domain,
 	}
-	valid := utils.FilterVictimBundles(bundles, gr.allowWholeBundle, func(tasks []*api.TaskInfo) []*api.TaskInfo {
-		return ssn.UnifiedEvictable(evictCtx, tasks)
-	})
+	valid := utils.FilterVictimBundles(bundles, gr.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 	utils.SortBundlesForReclaim(valid, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues)
 	return valid
 }

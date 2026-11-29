@@ -32,6 +32,7 @@ import (
 	"volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/volcano/pkg/controllers/job/helpers"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
@@ -333,9 +334,27 @@ func (ssn *Session) Preemptable(preemptor *api.TaskInfo, preemptees []*api.TaskI
 // UnifiedEvictable invokes UnifiedEvictableFn plugins for gang-aware victim filtering.
 // Tier walking and intersection semantics match Preemptable/Reclaimable.
 func (ssn *Session) UnifiedEvictable(ctx *api.EvictionContext, candidates []*api.TaskInfo) []*api.TaskInfo {
-	var victims []*api.TaskInfo
+	victims, _ := ssn.unifiedEvictable(ctx, candidates, ssn.Tiers)
+	return victims
+}
 
-	for _, tier := range ssn.Tiers {
+// VictimBundleFilter walks all tiers for the initial candidate list. Retries
+// within this plan cannot unlock a fallback tier by dropping candidates.
+func (ssn *Session) VictimBundleFilter(ctx *api.EvictionContext) func([]*api.TaskInfo) []*api.TaskInfo {
+	tiers := ssn.Tiers
+	return func(candidates []*api.TaskInfo) []*api.TaskInfo {
+		victims, retryTier := ssn.unifiedEvictable(ctx, candidates, tiers)
+		if len(tiers) > 1 {
+			tiers = retryTier
+		}
+		return victims
+	}
+}
+
+func (ssn *Session) unifiedEvictable(ctx *api.EvictionContext, candidates []*api.TaskInfo, tiers []conf.Tier) ([]*api.TaskInfo, []conf.Tier) {
+	var victims []*api.TaskInfo
+	var retryTier []conf.Tier
+	for i, tier := range tiers {
 		for _, plugin := range tier.Plugins {
 			fn, found := ssn.unifiedEvictableFns[plugin.Name]
 			if !found {
@@ -344,6 +363,10 @@ func (ssn *Session) UnifiedEvictable(ctx *api.EvictionContext, candidates []*api
 			result, abstain := fn(ctx, candidates)
 			if abstain == 0 {
 				continue
+			}
+			if retryTier == nil {
+				// If all tiers reject, retry only the first tier that voted.
+				retryTier = tiers[i : i+1]
 			}
 			if len(result) == 0 {
 				victims = nil
@@ -364,11 +387,11 @@ func (ssn *Session) UnifiedEvictable(ctx *api.EvictionContext, candidates []*api
 			}
 		}
 		if victims != nil {
-			return victims
+			return victims, tiers[i : i+1]
 		}
 	}
 
-	return victims
+	return nil, retryTier
 }
 
 // Overused invoke overused function of the plugins
