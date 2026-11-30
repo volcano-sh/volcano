@@ -287,16 +287,19 @@ func TestBuildTaskDRAResreq(t *testing.T) {
 			})
 			assert.NoError(t, err, "failed to wait for resource claim cache sync")
 
-			resreq, claimResreq, claimKeys, err := sc.buildTaskDRAInfo(tt.pod)
+			resreq, claimResreq, claimKeys, draClaimKeys, err := sc.buildTaskDRAInfo(tt.pod)
 			if tt.expectErr {
 				assert.Error(t, err)
 				assert.Nil(t, resreq)
 				assert.Nil(t, claimResreq)
 				assert.Nil(t, claimKeys)
+				assert.Nil(t, draClaimKeys)
 				return
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expectedResreq, resreq)
+			assert.Equal(t, len(tt.pod.Spec.ResourceClaims) > 0, len(draClaimKeys) > 0,
+				"DRAResourceClaimKeys mismatch for case %q", tt.name)
 			if tt.expectedResreq == nil {
 				assert.Nil(t, claimResreq)
 				assert.Nil(t, claimKeys)
