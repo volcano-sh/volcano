@@ -80,7 +80,9 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 
 		// (c. range every task to check if it violates the PDB constraints.
 		// If task does not violate the PDB constraints, then add it to victims.
+		var matched []int
 		for _, task := range tasks {
+			matched = matched[:0]
 			pod := task.Pod
 			pdbForPodIsViolated := false
 
@@ -107,16 +109,18 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if _, exist := pdb.Status.DisruptedPods[pod.Name]; exist {
 					continue
 				}
-				// Only decrement the matched pdb when it's not in its <DisruptedPods>;
-				// otherwise we may over-decrement the budget number.
-				pdbsAllowed[i]--
-
-				if pdbsAllowed[i] < 0 {
+				if pdbsAllowed[i] <= 0 {
 					pdbForPodIsViolated = true
+					break
 				}
+				matched = append(matched, i)
 			}
 
 			if !pdbForPodIsViolated {
+				// A rejected pod must not consume any of its other matching budgets.
+				for _, i := range matched {
+					pdbsAllowed[i]--
+				}
 				victims = append(victims, task)
 			} else {
 				klog.V(4).Infof("The pod <%s> of task <%s> violates the pdb constraint, so filter it from the victim list", task.Name, task.Pod.Name)
