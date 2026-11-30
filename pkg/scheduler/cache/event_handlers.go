@@ -301,12 +301,31 @@ func (sc *SchedulerCache) addPod(pod *v1.Pod) error {
 			sc.resyncTask(pi)
 			return nil
 		}
+		// A ResourceClaim the Pod names directly is not in the claim cache
+		// yet. Keep the Pod out of the cache, so it is never scheduled or
+		// counted against queue capacity without its DRA requests, and retry
+		// the add. resyncTask cannot help here: it only finds cached tasks.
+		if isMissingResourceClaimError(err) {
+			klog.V(4).Infof("ResourceClaim for pod <%s/%s> is not in the cache yet, retry adding the pod: %v", pod.Namespace, pod.Name, err)
+			sc.retryAddPod(pod)
+			return err
+		}
 		klog.Errorf("generate taskInfo for pod(%s) failed: %v", pod.Name, err)
 		sc.resyncTask(pi)
 		return err
 	}
 
 	return sc.addTask(pi)
+}
+
+// Assumes that lock is already acquired.
+func (sc *SchedulerCache) podInCache(pod *v1.Pod) bool {
+	pi := schedulingapi.NewTaskInfo(pod)
+	if job, found := sc.Jobs[pi.Job]; found {
+		_, found = job.Tasks[pi.UID]
+		return found
+	}
+	return false
 }
 
 func (sc *SchedulerCache) syncTask(oldTask *schedulingapi.TaskInfo) error {
@@ -567,6 +586,11 @@ func (sc *SchedulerCache) AddPod(obj interface{}) {
 			pod.Namespace, pod.Name, err)
 		return
 	}
+	sc.podAddedToCache(pod)
+}
+
+// podAddedToCache records a Pod that was just added to the cache.
+func (sc *SchedulerCache) podAddedToCache(pod *v1.Pod) {
 	if pod.Spec.NodeName == "" {
 		metrics.UpdateTaskScheduleDuration(metrics.TaskStageWatched, metrics.Duration(pod.CreationTimestamp.Time))
 	}

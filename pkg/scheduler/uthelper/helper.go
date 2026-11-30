@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	vcapisv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -165,6 +166,7 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	// need to immediately run the cache to make sure the resources are added
 	schedulerCache.Run(test.stop)
 	schedulerCache.WaitForCacheSync(test.stop)
+	test.waitForResourceClaims(schedulerCache)
 
 	for _, node := range test.Nodes {
 		schedulerCache.AddOrUpdateNode(node)
@@ -208,6 +210,28 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	schedulerCache.HyperNodesInfo = schedulingapi.NewHyperNodesInfoWithCache(test.HyperNodesMap, test.HyperNodesSetByTier, test.HyperNodes, ready)
 
 	return schedulerCache
+}
+
+// waitForResourceClaims waits until the scheduler's DRA ResourceClaim cache
+// holds every test claim. That cache is filled by an informer event handler,
+// which can still be running after WaitForCacheSync returns; adding a pod
+// before its claim is there makes the test depend on timing.
+func (test *TestCommonStruct) waitForResourceClaims(schedulerCache *cache.SchedulerCache) {
+	draManager := schedulerCache.SharedDRAManager()
+	if draManager == nil || len(test.ResourceClaims) == 0 {
+		return
+	}
+	err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+		for _, rc := range test.ResourceClaims {
+			if _, err := draManager.ResourceClaims().Get(rc.Namespace, rc.Name); err != nil {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		panic(fmt.Sprintf("ResourceClaims of test %q did not reach the scheduler cache: %v", test.Name, err))
+	}
 }
 
 // Run choose to run passed in actions; if no actions provided, will panic
