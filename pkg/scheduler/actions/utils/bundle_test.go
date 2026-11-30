@@ -180,7 +180,7 @@ func TestSortBundlesForReclaim_UsesQueueOrderThenROI(t *testing.T) {
 	lessQueue := func(l, r *api.QueueInfo) bool { return l.Name < r.Name }
 	bundles := []*Bundle{bB, bA}
 
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, lessQueue, queues)
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, lessQueue, queues, nil)
 	assert.Equal(t, api.TaskID("a"), bundles[0].Tasks[0].UID)
 
 	// If queue order ties/absent, ROI should be used.
@@ -201,35 +201,32 @@ func TestSortBundlesForReclaim_UsesQueueOrderThenROI(t *testing.T) {
 		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
 	}
 	bundles = []*Bundle{bC, bD}
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil, queues)
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil, queues, nil)
 	assert.Equal(t, api.TaskID("d"), bundles[0].Tasks[0].UID)
 }
 
-func TestSortBundlesForPreempt_UsesVictimJobOrder(t *testing.T) {
-	jobA := &api.JobInfo{UID: "ja"}
-	jobB := &api.JobInfo{UID: "jb"}
+func TestSameTypeBundlesUseVictimJobOrder(t *testing.T) {
+	low := testBundle(BundleSafe, &api.JobInfo{UID: "low", Priority: 1}, "low", 1000, 0)
+	high := testBundle(BundleSafe, &api.JobInfo{UID: "high", Priority: 10}, "high", 1000, 0)
+	lessVictimJob := func(l, r *api.JobInfo) bool { return l.UID == "high" }
+	need := &api.Resource{MilliCPU: 1000}
+	for _, tc := range []struct {
+		policy VictimOrderPolicy
+		want   *Bundle
+	}{
+		{VictimOrderSafeFirst, high},
+		{VictimOrderPriorityFirst, low},
+	} {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			bundles := []*Bundle{low, high}
+			SortBundlesForPreempt(bundles, need, tc.policy, lessVictimJob)
+			assert.Same(t, tc.want, bundles[0])
 
-	a := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobA,
-		Tasks:     []*api.TaskInfo{{UID: "a", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+			bundles = []*Bundle{low, high}
+			SortBundlesForReclaim(bundles, need, tc.policy, nil, nil, lessVictimJob)
+			assert.Same(t, tc.want, bundles[0])
+		})
 	}
-	b := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobB,
-		Tasks:     []*api.TaskInfo{{UID: "b", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
-	}
-	bundles := []*Bundle{a, b}
-
-	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, func(l, r *api.JobInfo) bool {
-		return l.UID > r.UID
-	})
-
-	assert.Equal(t, api.TaskID("b"), bundles[0].Tasks[0].UID)
 }
 
 func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {
@@ -254,7 +251,7 @@ func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {
 	}
 	bundles := []*Bundle{b, a}
 
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil, queues)
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil, queues, nil)
 	assert.Equal(t, api.TaskID("a"), bundles[0].Tasks[0].UID)
 	assert.Equal(t, api.TaskID("b"), bundles[1].Tasks[0].UID)
 }
@@ -305,11 +302,11 @@ func TestSortBundlesForReclaim_VictimOrderPolicy(t *testing.T) {
 	need := (&api.Resource{MilliCPU: 1000}).Clone()
 
 	safeFirst := []*Bundle{lowWhole, highSafe}
-	SortBundlesForReclaim(safeFirst, need, VictimOrderSafeFirst, nil, queues)
+	SortBundlesForReclaim(safeFirst, need, VictimOrderSafeFirst, nil, queues, nil)
 	assert.Equal(t, api.TaskID("high-safe"), safeFirst[0].Tasks[0].UID)
 
 	priorityFirst := []*Bundle{highSafe, lowWhole}
-	SortBundlesForReclaim(priorityFirst, need, VictimOrderPriorityFirst, nil, queues)
+	SortBundlesForReclaim(priorityFirst, need, VictimOrderPriorityFirst, nil, queues, nil)
 	assert.Equal(t, api.TaskID("low-whole"), priorityFirst[0].Tasks[0].UID)
 }
 
@@ -327,7 +324,7 @@ func TestSortBundlesForReclaim_VictimQueuePrecedesBundlePolicy(t *testing.T) {
 
 	for _, policy := range []VictimOrderPolicy{VictimOrderSafeFirst, VictimOrderPriorityFirst} {
 		bundles := []*Bundle{otherSafe, preferredWhole}
-		SortBundlesForReclaim(bundles, need, policy, lessQueue, queues)
+		SortBundlesForReclaim(bundles, need, policy, lessQueue, queues, nil)
 		assert.Equal(t, api.TaskID("preferred-whole"), bundles[0].Tasks[0].UID)
 	}
 }
@@ -345,7 +342,7 @@ func TestSortBundlesForReclaim_TiedVictimQueuesRemainGrouped(t *testing.T) {
 
 	for _, policy := range []VictimOrderPolicy{VictimOrderSafeFirst, VictimOrderPriorityFirst} {
 		bundles := []*Bundle{queueBSafe, queueAWhole}
-		SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), policy, tiedQueueOrder, queues)
+		SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), policy, tiedQueueOrder, queues, nil)
 		assert.Equal(t, api.TaskID("a-whole"), bundles[0].Tasks[0].UID)
 	}
 }
@@ -377,7 +374,7 @@ func TestSortBundlesForReclaim_PriorityFirstUsesSafeFirstForEqualPriority(t *tes
 	}
 	queues := map[api.QueueID]*api.QueueInfo{"q": {UID: "q", Name: "q"}}
 
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderPriorityFirst, nil, queues)
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderPriorityFirst, nil, queues, nil)
 
 	assert.Equal(t, []api.TaskID{"a-safe", "b-safe", "a-whole", "b-whole"}, bundleTaskIDs(bundles))
 }

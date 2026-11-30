@@ -148,6 +148,9 @@ func TestGangReclaimRetryKeepsPDBTier(t *testing.T) {
 	pending := target.Tasks[api.TaskID(targetPod.UID)]
 	require.NotNil(t, pending)
 	action := New()
+	// Present the protected bundles first so that dropping x triggers a retry of y.
+	ssn.Jobs["ns/x"].Priority, ssn.Jobs["ns/y"].Priority, ssn.Jobs["ns/z"].Priority = 1, 2, 3
+	action.victimOrderPolicy = actionutils.VictimOrderPriorityFirst
 	action.allowWholeBundle = false
 	bundles := action.selectDomainBundles(ssn, nil, target, []*api.TaskInfo{pending}, pending.Resreq, framework.ClusterTopHyperNode)
 	require.Len(t, bundles, 1)
