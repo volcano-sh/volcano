@@ -35,7 +35,7 @@ const LabelName = "volcano.sh/job-name"
 
 func TestPreemptableAndReclaimableFn(t *testing.T) {
 	// 1. init task1 and task2
-	task1 := api.NewTaskInfo(makePod("test-pod1", map[string]string{LabelName: "job-1"}))
+	task1 := api.NewTaskInfo(makePod("test-pod1", map[string]string{LabelName: "job-1", "protected": "true"}))
 	task2 := api.NewTaskInfo(makePod("test-pod2", map[string]string{LabelName: "job-1"}))
 	// 2. init tests
 	// (a. test without pdb
@@ -83,6 +83,22 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 		preemptees:       []*api.TaskInfo{task1, task2},
 		expectVictims:    []*api.TaskInfo{task1},
 		expectVictimsMap: map[*api.TaskInfo]bool{task1: true},
+	}, {
+		name: "rejected pod leaves its shared budget for the next pod",
+		pdbs: []*pdbPolicy.PodDisruptionBudget{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
+				Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelName: "job-1"}}},
+				Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "default"},
+				Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"protected": "true"}}},
+			},
+		},
+		preemptees:       []*api.TaskInfo{task1, task2},
+		expectVictims:    []*api.TaskInfo{task2},
+		expectVictimsMap: map[*api.TaskInfo]bool{task2: true},
 	},
 	}
 
