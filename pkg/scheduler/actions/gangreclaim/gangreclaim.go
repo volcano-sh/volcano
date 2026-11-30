@@ -175,23 +175,20 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 		if len(domainBundles) == 0 {
 			continue
 		}
-		domainIdle := utils.SumIdleAndReleasing(nodes)
+		available := utils.SumIdleAndReleasing(nodes)
 		selectedVictims := make([]*api.TaskInfo, 0)
 		for _, bundle := range domainBundles {
 			selectedVictims = append(selectedVictims, bundle.Tasks...)
-			available := domainIdle.Clone()
-			available.Add(utils.SumResreq(selectedVictims))
+			available.Add(bundle.LocalRes)
 			if !jobNeed.LessEqual(available, api.Zero) {
 				continue
 			}
-
-			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
 
 			jobHN := ssn.HyperNodes[domain]
 			if jobHN == nil {
 				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
 			}
-			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, attemptVictims, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
+			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, selectedVictims, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
 			if !ok {
 				continue
 			}

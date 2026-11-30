@@ -124,8 +124,8 @@ func TestApplyAllowedTasks_WholeAtomicAndSafeShrink(t *testing.T) {
 	job := &api.JobInfo{}
 
 	bundles := []*Bundle{
-		{Type: BundleSafe, Job: job, Tasks: []*api.TaskInfo{t1, t2}, LocalRes: sumTasks([]*api.TaskInfo{t1, t2}), GlobalRes: api.EmptyResource()},
-		{Type: BundleWhole, Job: job, Tasks: []*api.TaskInfo{t3}, LocalRes: sumTasks([]*api.TaskInfo{t3}), GlobalRes: sumTasks([]*api.TaskInfo{t1, t2, t3})},
+		{Type: BundleSafe, Job: job, Tasks: []*api.TaskInfo{t1, t2}, LocalRes: SumResreq([]*api.TaskInfo{t1, t2}), GlobalRes: api.EmptyResource()},
+		{Type: BundleWhole, Job: job, Tasks: []*api.TaskInfo{t3}, LocalRes: SumResreq([]*api.TaskInfo{t3}), GlobalRes: SumResreq([]*api.TaskInfo{t1, t2, t3})},
 	}
 	allowed := map[api.TaskID]struct{}{"t1": {}, "t3x": {}}
 
@@ -134,6 +134,7 @@ func TestApplyAllowedTasks_WholeAtomicAndSafeShrink(t *testing.T) {
 	assert.Equal(t, BundleSafe, valid[0].Type)
 	assert.Len(t, valid[0].Tasks, 1)
 	assert.Equal(t, api.TaskID("t1"), valid[0].Tasks[0].UID)
+	assert.Equal(t, t1.Resreq, valid[0].LocalRes)
 }
 
 func TestSelectBundles_RespectsAllowWhole(t *testing.T) {
