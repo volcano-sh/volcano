@@ -384,6 +384,9 @@ func (ssn *Session) unifiedEvictable(ctx *api.EvictionContext, candidates []*api
 					}
 				}
 				victims = intersection
+				if len(victims) == 0 {
+					break
+				}
 			}
 		}
 		if victims != nil {
