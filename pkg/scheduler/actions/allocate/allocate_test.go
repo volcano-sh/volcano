@@ -27,6 +27,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -2905,6 +2906,9 @@ func TestAllocateWithDRA(t *testing.T) {
 	for i, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
 			test.Plugins = plugins
+			// DRA PreBind calls the API server before the bind request, which can exceed the
+			// default bind timeout on a loaded machine with the race detector enabled.
+			test.BindTimeout = 5 * time.Second
 			ssn := test.RegisterSession(tiers, nil)
 			defer test.Close()
 			if test.expectExtendedResourceClaim {

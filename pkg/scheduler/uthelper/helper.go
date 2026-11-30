@@ -107,6 +107,9 @@ type TestCommonStruct struct {
 	// MinimalBindCheck true will only check both bind num, false by default.
 	MinimalBindCheck bool
 
+	// BindTimeout is how long CheckBind waits for each expected bind request, 300ms by default.
+	BindTimeout time.Duration
+
 	// Shard test configuration (optional). When NodesInShard is non-nil/non-empty,
 	// RegisterSession caller should set options.ServerOpts and ssn.NodesInShard after session is created.
 	ShardingMode string
@@ -264,10 +267,14 @@ func (test *TestCommonStruct) CheckBind(caseIndex int) error {
 	}
 
 	binder := test.binder.(*util.FakeBinder)
+	bindTimeout := test.BindTimeout
+	if bindTimeout == 0 {
+		bindTimeout = 300 * time.Millisecond
+	}
 	for i := 0; i < test.ExpectBindsNum; i++ {
 		select {
 		case <-binder.Channel:
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(bindTimeout):
 			return fmt.Errorf("failed to get Bind request in case %d(%s)", caseIndex, test.Name)
 		}
 	}
