@@ -174,6 +174,20 @@ func TestUnifiedEvictable_TierWalkAndIntersection(t *testing.T) {
 	assert.Equal(t, api.TaskID("b"), result[0].UID)
 }
 
+func TestUnifiedEvictableEmptyIntersectionEndsTier(t *testing.T) {
+	candidates := []*api.TaskInfo{{UID: "x"}, {UID: "y"}}
+	ssn := &Session{
+		Tiers:               []conf.Tier{{Plugins: []conf.PluginOption{{Name: "a"}, {Name: "b"}, {Name: "permit-all"}}}},
+		unifiedEvictableFns: map[string]api.UnifiedEvictableFn{},
+	}
+	for name, allowed := range map[string][]*api.TaskInfo{"a": candidates[:1], "b": candidates[1:], "permit-all": candidates} {
+		ssn.AddUnifiedEvictableFn(name, func(_ *api.EvictionContext, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+			return allowed, 1
+		})
+	}
+	assert.Empty(t, ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangReclaim}, candidates))
+}
+
 func TestUnifiedEvictable_AbstainSkipped(t *testing.T) {
 	taskA := &api.TaskInfo{UID: "a"}
 	ctx := &api.EvictionContext{Kind: api.EvictionKindGangPreempt}
