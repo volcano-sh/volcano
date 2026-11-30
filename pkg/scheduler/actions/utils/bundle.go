@@ -224,53 +224,62 @@ func FlattenBundles(bundles []*Bundle) []*api.TaskInfo {
 	return out
 }
 
+func taskIDs(tasks []*api.TaskInfo) map[api.TaskID]struct{} {
+	ids := make(map[api.TaskID]struct{}, len(tasks))
+	for _, t := range tasks {
+		ids[t.UID] = struct{}{}
+	}
+	return ids
+}
+
+func allApproved(tasks []*api.TaskInfo, vote map[api.TaskID]struct{}) bool {
+	for _, t := range tasks {
+		if _, ok := vote[t.UID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // FilterVictimBundles keeps plugin budgets cumulative at bundle granularity.
 func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.TaskInfo) []*api.TaskInfo) []*Bundle {
 	if len(bundles) == 0 {
 		return nil
 	}
-	approved := func(tasks []*api.TaskInfo) map[api.TaskID]struct{} {
-		ids := make(map[api.TaskID]struct{})
-		for _, t := range filter(tasks) {
-			ids[t.UID] = struct{}{}
-		}
-		return ids
-	}
 	candidates := FlattenBundles(bundles)
-	allowed := approved(candidates)
-	if len(allowed) == len(candidates) {
+	allowed := taskIDs(filter(candidates))
+	if len(allowed) == len(candidates) && allApproved(candidates, allowed) {
 		if !allowWhole {
-			bundles = slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
+			return slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
 		}
 		return bundles
 	}
 	var prefix []*api.TaskInfo
 	var selected []*Bundle
 	retry := false
-	missing := func(t *api.TaskInfo) bool {
-		_, ok := allowed[t.UID]
-		return !ok
-	}
 	for _, b := range bundles {
 		if !allowWhole && b.Type == BundleWhole {
 			retry = true
 			continue
 		}
-		// The current vote already covers the prefix and any fully approved bundle.
-		if slices.ContainsFunc(b.Tasks, missing) {
+		if !allApproved(b.Tasks, allowed) {
+			vote := allowed
 			if retry {
-				allowed = approved(append(prefix, b.Tasks...))
-				if slices.ContainsFunc(prefix, missing) {
+				vote = taskIDs(filter(append(prefix, b.Tasks...)))
+				if !allApproved(prefix, vote) {
 					continue
 				}
 			}
-			kept := ApplyAllowedTasks([]*Bundle{b}, allowed)
+			kept := ApplyAllowedTasks([]*Bundle{b}, vote)
+			retry = true
 			if len(kept) == 0 {
-				retry = true
 				continue
 			}
-			retry = retry || len(kept[0].Tasks) < len(b.Tasks)
 			b = kept[0]
+			// Keep the broader approval unless we actually spend new allowance.
+			if !allApproved(b.Tasks, allowed) {
+				allowed = vote
+			}
 		}
 		selected = append(selected, b)
 		prefix = append(prefix, b.Tasks...)

@@ -67,11 +67,13 @@ func TestGangReclaimOrder_RejectedWholeLeavesAllowanceForSafe(t *testing.T) {
 					pod.Labels = map[string]string{"protected": fmt.Sprint(pod.Name == "low-0" || pod.Name == "low-1")}
 				}
 				enabled := true
-				ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
-					{Name: gang.PluginName, EnabledJobReady: &enabled, EnabledJobPipelined: &enabled},
-					{Name: pdb.PluginName},
-					{Name: capacity.PluginName, EnablePreemptive: &enabled, EnabledAllocatable: &enabled},
-				}}}, nil)
+				ssn := fixture.RegisterSession([]conf.Tier{
+					{Plugins: []conf.PluginOption{
+						{Name: pdb.PluginName},
+						{Name: capacity.PluginName, EnablePreemptive: &enabled, EnabledAllocatable: &enabled},
+					}},
+					{Plugins: []conf.PluginOption{{Name: gang.PluginName, EnabledJobReady: &enabled, EnabledJobPipelined: &enabled}}},
+				}, nil)
 				defer fixture.Close()
 				target, low, higher := ssn.Jobs["ns/target"], ssn.Jobs["ns/low"], ssn.Jobs["ns/higher"]
 				low.Priority, higher.Priority = 1, 2
@@ -96,7 +98,7 @@ func TestGangReclaimOrder_RejectedWholeLeavesAllowanceForSafe(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "low", Namespace: "ns"},
 					Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"protected": "true"}}},
 				}))
-				require.Empty(t, ssn.UnifiedEvictable(ctx, raw), "PDB hides the member approved by capacity")
+				require.Len(t, ssn.UnifiedEvictable(ctx, raw), len(raw), "task-level filtering falls back to gang when PDB and capacity disagree")
 				stmt := framework.NewStatement(ssn)
 				defer stmt.Discard()
 				// The victim queue can spare only one CPU: the low-priority
@@ -114,12 +116,14 @@ func TestGangReclaimOrder_RejectedWholeLeavesAllowanceForSafe(t *testing.T) {
 
 func TestGangReclaimRetryKeepsPDBTier(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		zMinimum int32
-		want     []api.JobID
+		name       string
+		zMinimum   int32
+		protectAll bool
+		want       []api.JobID
 	}{
-		{"unprotected safe", 1, []api.JobID{"ns/z"}},
-		{"unprotected whole disabled", 2, nil},
+		{"unprotected safe", 1, false, []api.JobID{"ns/z"}},
+		{"unprotected whole disabled", 2, false, nil},
+		{"PDB denies all candidates and capacity admits Safe bundles", 1, true, []api.JobID{"ns/x", "ns/y", "ns/z"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options.Default()
@@ -140,7 +144,7 @@ func TestGangReclaimRetryKeepsPDBTier(t *testing.T) {
 				fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup(group, "ns", "victim", minMember, nil, v1beta1.PodGroupRunning))
 				for i := 0; i < 2; i++ {
 					pod := util.BuildPod("ns", fmt.Sprintf("%s-%d", group, i), "n1", v1.PodRunning, one, group, nil, nil)
-					pod.Labels = map[string]string{"protected": fmt.Sprint(group != "z")}
+					pod.Labels = map[string]string{"protected": fmt.Sprint(tc.protectAll || group != "z")}
 					fixture.Pods = append(fixture.Pods, pod)
 				}
 			}
