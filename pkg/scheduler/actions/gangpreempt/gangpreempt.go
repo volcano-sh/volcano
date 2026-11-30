@@ -244,7 +244,5 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		Job:       preemptorJob,
 		HyperNode: domain,
 	}
-	valid := utils.FilterVictimBundles(bundles, gp.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
-	utils.SortBundlesForPreempt(valid, jobNeed, gp.victimOrderPolicy, lessVictimJob)
-	return valid
+	return utils.FilterVictimBundles(bundles, gp.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 }

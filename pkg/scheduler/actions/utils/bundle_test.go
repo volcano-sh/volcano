@@ -79,6 +79,37 @@ func TestFilterVictimBundlesRejectedWholes(t *testing.T) {
 	assert.LessOrEqual(t, examined, 2*len(bundles))
 }
 
+func TestFilterVictimBundlesReusesApprovedSuffix(t *testing.T) {
+	var bundles []*Bundle
+	for i := 0; i < 1000; i++ {
+		bundles = append(bundles, &Bundle{Type: BundleSafe, Tasks: []*api.TaskInfo{{UID: api.TaskID(fmt.Sprint(i))}}})
+	}
+	calls := 0
+	selected := FilterVictimBundles(bundles, true, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		calls++
+		if tasks[0].UID == "0" {
+			return tasks[1:]
+		}
+		return tasks
+	})
+	assert.Equal(t, bundles[1:], selected)
+	assert.Equal(t, 1, calls)
+}
+
+func TestFilterVictimBundlesRetryReplacesInitialVote(t *testing.T) {
+	disabled := testBundle(BundleWhole, nil, "disabled", 1000, 1000)
+	first := testBundle(BundleSafe, nil, "first", 1000, 0)
+	second := testBundle(BundleSafe, nil, "second", 1000, 0)
+	selected := FilterVictimBundles([]*Bundle{disabled, first, second}, false, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		if tasks[0].UID == "disabled" {
+			return second.Tasks
+		}
+		// Once the first Safe can use the freed allowance, the second no longer fits.
+		return first.Tasks
+	})
+	assert.Equal(t, first.Tasks, FlattenBundles(selected))
+}
+
 func TestApplyAllowedTasks_WholeAtomicAndSafeShrink(t *testing.T) {
 	t1 := &api.TaskInfo{UID: "t1", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}
 	t2 := &api.TaskInfo{UID: "t2", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}

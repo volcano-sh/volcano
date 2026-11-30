@@ -113,46 +113,64 @@ func TestGangReclaimOrder_RejectedWholeLeavesAllowanceForSafe(t *testing.T) {
 }
 
 func TestGangReclaimRetryKeepsPDBTier(t *testing.T) {
-	options.Default()
-	one := api.BuildResourceList("1", "0")
-	fixture := &uthelper.TestCommonStruct{
-		Plugins: map[string]framework.PluginBuilder{pdb.PluginName: pdb.New, capacity.PluginName: capacity.New},
-		Nodes:   []*v1.Node{util.BuildNode("n1", api.BuildResourceList("6", "0", api.ScalarResource{Name: "pods", Value: "20"}), nil)},
-		Queues: []*v1beta1.Queue{
-			util.BuildQueueWithResourcesQuantity("victim", one, nil),
-			util.BuildQueueWithResourcesQuantity("target", api.BuildResourceList("5", "0"), nil),
-		},
+	for _, tc := range []struct {
+		name     string
+		zMinimum int32
+		want     []api.JobID
+	}{
+		{"unprotected safe", 1, []api.JobID{"ns/z"}},
+		{"unprotected whole disabled", 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options.Default()
+			one := api.BuildResourceList("1", "0")
+			fixture := &uthelper.TestCommonStruct{
+				Plugins: map[string]framework.PluginBuilder{pdb.PluginName: pdb.New, capacity.PluginName: capacity.New},
+				Nodes:   []*v1.Node{util.BuildNode("n1", api.BuildResourceList("6", "0", api.ScalarResource{Name: "pods", Value: "20"}), nil)},
+				Queues: []*v1beta1.Queue{
+					util.BuildQueueWithResourcesQuantity("victim", one, nil),
+					util.BuildQueueWithResourcesQuantity("target", api.BuildResourceList("5", "0"), nil),
+				},
+			}
+			for _, group := range []string{"x", "y", "z"} {
+				minMember := int32(1)
+				if group == "z" {
+					minMember = tc.zMinimum
+				}
+				fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup(group, "ns", "victim", minMember, nil, v1beta1.PodGroupRunning))
+				for i := 0; i < 2; i++ {
+					pod := util.BuildPod("ns", fmt.Sprintf("%s-%d", group, i), "n1", v1.PodRunning, one, group, nil, nil)
+					pod.Labels = map[string]string{"protected": fmt.Sprint(group != "z")}
+					fixture.Pods = append(fixture.Pods, pod)
+				}
+			}
+			fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup("target", "ns", "target", 1, nil, v1beta1.PodGroupInqueue))
+			targetPod := util.BuildPod("ns", "target", "", v1.PodPending, one, "target", nil, nil)
+			fixture.Pods = append(fixture.Pods, targetPod)
+			ssn := fixture.RegisterSession([]conf.Tier{
+				{Plugins: []conf.PluginOption{{Name: pdb.PluginName}}},
+				{Plugins: []conf.PluginOption{{Name: capacity.PluginName}}},
+			}, nil)
+			defer fixture.Close()
+			require.NoError(t, ssn.InformerFactory().Policy().V1().PodDisruptionBudgets().Informer().GetStore().Add(&policyv1.PodDisruptionBudget{
+				ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "ns"},
+				Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"protected": "true"}}},
+			}))
+			ssn.RealNodesList[framework.ClusterTopHyperNode] = []*api.NodeInfo{ssn.Nodes["n1"]}
+			target := ssn.Jobs["ns/target"]
+			pending := target.Tasks[api.TaskID(targetPod.UID)]
+			require.NotNil(t, pending)
+			action := New()
+			// Present the protected bundles first so that dropping x triggers a retry of y.
+			ssn.Jobs["ns/x"].Priority, ssn.Jobs["ns/y"].Priority, ssn.Jobs["ns/z"].Priority = 1, 2, 3
+			action.victimOrderPolicy = actionutils.VictimOrderPriorityFirst
+			action.allowWholeBundle = false
+			bundles := action.selectDomainBundles(ssn, nil, target, []*api.TaskInfo{pending}, pending.Resreq, framework.ClusterTopHyperNode)
+			var got []api.JobID
+			for _, b := range bundles {
+				got = append(got, b.Job.UID)
+			}
+			assert.Equal(t, tc.want, got)
+		})
 	}
-	for _, group := range []string{"x", "y", "z"} {
-		fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup(group, "ns", "victim", 1, nil, v1beta1.PodGroupRunning))
-		for i := 0; i < 2; i++ {
-			pod := util.BuildPod("ns", fmt.Sprintf("%s-%d", group, i), "n1", v1.PodRunning, one, group, nil, nil)
-			pod.Labels = map[string]string{"protected": fmt.Sprint(group != "z")}
-			fixture.Pods = append(fixture.Pods, pod)
-		}
-	}
-	fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup("target", "ns", "target", 1, nil, v1beta1.PodGroupInqueue))
-	targetPod := util.BuildPod("ns", "target", "", v1.PodPending, one, "target", nil, nil)
-	fixture.Pods = append(fixture.Pods, targetPod)
-	ssn := fixture.RegisterSession([]conf.Tier{
-		{Plugins: []conf.PluginOption{{Name: pdb.PluginName}}},
-		{Plugins: []conf.PluginOption{{Name: capacity.PluginName}}},
-	}, nil)
-	defer fixture.Close()
-	require.NoError(t, ssn.InformerFactory().Policy().V1().PodDisruptionBudgets().Informer().GetStore().Add(&policyv1.PodDisruptionBudget{
-		ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "ns"},
-		Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"protected": "true"}}},
-	}))
-	ssn.RealNodesList[framework.ClusterTopHyperNode] = []*api.NodeInfo{ssn.Nodes["n1"]}
-	target := ssn.Jobs["ns/target"]
-	pending := target.Tasks[api.TaskID(targetPod.UID)]
-	require.NotNil(t, pending)
-	action := New()
-	// Present the protected bundles first so that dropping x triggers a retry of y.
-	ssn.Jobs["ns/x"].Priority, ssn.Jobs["ns/y"].Priority, ssn.Jobs["ns/z"].Priority = 1, 2, 3
-	action.victimOrderPolicy = actionutils.VictimOrderPriorityFirst
-	action.allowWholeBundle = false
-	bundles := action.selectDomainBundles(ssn, nil, target, []*api.TaskInfo{pending}, pending.Resreq, framework.ClusterTopHyperNode)
-	require.Len(t, bundles, 1)
-	assert.Equal(t, api.JobID("ns/z"), bundles[0].Job.UID)
 }
