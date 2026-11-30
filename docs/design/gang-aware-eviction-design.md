@@ -113,19 +113,15 @@ A bundle is the smallest eviction selection unit in this action: once selected, 
 
 Note that a task in a candidate job is either in its safe bundle or its whole bundle. This split gives the action an explicit disruption model. Safe bundles are low-cost opportunities. Their relative order depends on the configured policy within the victim queue.
 
-Bundle ordering is performed in two passes for each HyperNode.
+The scheduler ranks bundles once per HyperNode. The first plugin call evaluates the full ordered candidate list, including Whole bundles when their eviction is disabled. This preserves plugin tier selection. The planner then omits disabled Whole bundles, drops partially approved Whole bundles and shrinks Safe bundles to their approved members.
 
-In the first pass, the scheduler sorts raw bundles, omits disabled Whole bundles, and calls UnifiedEvictable on the ordered tasks. After the first rejected or reduced bundle, each subsequent check tests the retained tasks with the next bundle. Each call includes the retained prefix so cumulative PDB and quota checks see the entire proposed set. Placement still consumes approved Safe tasks as a bundle, even if the target needs only one of them.
+After a drop or reduction, the planner can reclaim unused allowance by testing the retained prefix together with the next bundle that lacks full approval. It reuses a single vote while that vote covers both the prefix and the next bundle. Placement consumes each selected Safe bundle as a unit, even if the target needs only one of its tasks.
 
-After plugins return allowed tasks, the action rebuilds valid bundles with integrity rules: a whole bundle is kept only if all of its tasks remain allowed, while a safe bundle can be shrunk to its allowed subset.
-
-In the second pass, the scheduler re-sorts the rebuilt bundle list before final selection. This second sort is required because plugin filtering can remove or shrink bundles, which changes their effective value and relative priority.
-
-After second-pass sorting, victim bundles are selected incrementally in order. The action adds bundles one by one and tracks cumulative resources to be released. When `(HyperNode currently available resources + cumulative released resources)` is enough to cover the preemptor job's total resource request, the action runs placement simulation with the current victim set.
+The action adds bundles one by one and tracks cumulative resources to be released. When `(HyperNode currently available resources + cumulative released resources)` is enough to cover the preemptor job's total resource request, the action runs placement simulation with the current victim set.
 
 If simulation succeeds, the action determines placement nodes for the preemptor tasks in that HyperNode, then executes eviction and nomination in one transaction and returns success. If simulation fails, the action keeps selecting the next bundle and retries. If all bundles are exhausted without a successful simulation, the current HyperNode is considered invalid for eviction and the action moves to the next HyperNode.
 
-For faster iteration in the first rollout, victim selection can run in Job-level mode, where each candidate job is treated as a single whole bundle and the same two-pass sorting, plugin filtering, simulation, and nomination flow is reused without the safe/whole split step. This reduces implementation complexity and rollout risk while keeping behavior deterministic. A per-job configuration can also be provided to opt out of bundle splitting so the selected job is always treated as one whole bundle. A later phase can enable full bundle splitting by default to improve disruption efficiency once the core path is stable.
+For faster iteration in the first rollout, victim selection can run in Job-level mode, where each candidate job is treated as a single whole bundle and the same sorting, plugin filtering, simulation, and nomination flow is reused without the safe/whole split step. This reduces implementation complexity and rollout risk while keeping behavior deterministic. A per-job configuration can also be provided to opt out of bundle splitting so the selected job is always treated as one whole bundle. A later phase can enable full bundle splitting by default to improve disruption efficiency once the core path is stable.
 
 ```mermaid
 flowchart TB
@@ -133,7 +129,7 @@ flowchart TB
     H --> L{Next HyperNode}
     L --> B[Build and rank bundles]
     B --> F[Cumulative plugin filtering]
-    F --> R[Rebuild bundles and second-pass sort]
+    F --> R[Keep approved bundles in order]
     R --> P{Select bundles + simulate placement}
     P -- Success --> C[Evict + nominate transaction]
     C --> OK([Return success])
@@ -149,8 +145,6 @@ The design therefore treats nomination (`.status.nominatedNodeName`) as part of 
 
 ## Scoring and Ordering Strategy
 
-Both sorting passes use the same comparator family, but on different inputs. The first pass ranks raw bundles before plugin filtering. The second pass ranks plugin-validated bundles after whole-bundle drops and safe-bundle shrinking. Using the same ordering logic in both passes keeps behavior predictable while still adapting to post-filter changes.
-
 Plugin filtering initially evaluates the full candidate list. When dropping a bundle frees allowance, retries use the tier that admitted victims on that list. If every tier returned an empty result, the planner can retry the first tier that voted. This keeps a smaller retry from bypassing PDB protection through a lower tier.
 
 The `victimOrderPolicy` action argument controls the ordering of workloads and bundle types. It accepts two values:
@@ -160,21 +154,7 @@ The `victimOrderPolicy` action argument controls the ordering of workloads and b
 
 The argument is configured independently on `gangpreempt` and `gangreclaim`. An invalid value emits a warning and falls back to `safe-first`.
 
-For `gangreclaim`, victim queue ordering is always the outermost key. `victimOrderPolicy` only changes ordering among workloads inside the same victim queue, so queue-level fairness cannot be bypassed by workload priority or bundle type. Tied victim queues are grouped by queue UID. For `gangpreempt`, the policy applies inside the relevant preemption queue context. Remaining ties use reverse scheduler job order, an efficiency metric that compares local gain in the chosen HyperNode against global disruption of the victim job, and finally deterministic identifiers.
-
-A practical way to read the efficiency metric is "how much local relief do we get per unit of global disruption."
-
-For each resource dimension the preemptor actually requests (for example CPU, memory, or GPU), the scheduler compares two quantities from the candidate bundle. `Local` is what the bundle frees inside the current HyperNode, which is the immediate gain for this eviction attempt. `Global` is the total disruption cost of selecting that bundle at cluster scope. For a safe bundle, `Global` is usually the sum of the resources of the evicted tasks. For a whole bundle, `Global` includes the full gang-level disruption implied by breaking that victim job.
-
-The score is then computed in three steps:
-
-- `localGain`: add up `min(Local_i, Need_i) / Need_i` across requested dimensions.
-- `globalCost`: add up `Global_i / Need_i` across the same requested dimensions.
-- `Efficiency = localGain / globalCost`.
-
-Dimensions not requested by the preemptor are skipped in the base score, which keeps the metric preemptor-centric and avoids divide-by-zero cases.
-
-Future work includes two follow-ups. First, in addition to skipping unrequested dimensions in the base score, a later extension can add explicit penalties for evicting bundles that destroy large amounts of unrequested resources. Second, bundle ordering can be extracted as a plugin callback so users can configure comparator precedence, such as whether efficiency is applied before or after priority.
+For `gangreclaim`, victim queue ordering is always the outermost key. `victimOrderPolicy` only changes ordering among workloads inside the same victim queue, so queue-level fairness cannot be bypassed by workload priority or bundle type. Tied victim queues are grouped by queue UID. For `gangpreempt`, the policy applies inside the relevant preemption queue context. Reverse scheduler job order resolves ties in policy keys. Filtering can shrink a Safe bundle, but its queue, job and type keep the same rank.
 
 ```python
 # Pseudo code: SelectGangVictimsInHyperNode
@@ -195,8 +175,7 @@ def select_gang_victims_in_hypernode(preemptor, hypernode, candidates, ssn):
     bundles = sort_bundles(bundles, preemptor, victim_order_policy)
     valid = filter_victim_bundles(bundles, allow_whole_bundle, unified_evictable)
 
-    # Phase 3: second-pass sort, then incremental select + simulate.
-    valid = sort_bundles(valid, preemptor, victim_order_policy)
+    # Try placement in the original bundle order.
     chosen = []
     released = zero_resource()
     for b in valid:
@@ -213,9 +192,9 @@ def select_gang_victims_in_hypernode(preemptor, hypernode, candidates, ssn):
 
 The two new actions share the same core mechanism but use different comparator orders for bundle sorting.
 
-`gangPreempt` chooses victims in the relevant queue context. With `safe-first`, disruption class precedes the configured job order. With `priority-first`, workload priority precedes disruption class and efficiency cannot override either key.
+`gangPreempt` chooses victims in the relevant queue context. With `safe-first`, disruption class precedes the configured job order. With `priority-first`, workload priority precedes disruption class.
 
-`gangReclaim` is fairness-driven. It recovers resources from overused queues for under-served queues, with `VictimQueueOrderFn` and reclaimability checks taking precedence. The configured victim policy, efficiency, and deterministic workload ordering are applied only after the victim queue has been selected.
+`gangReclaim` is fairness-driven. It recovers resources from overused queues for under-served queues, with `VictimQueueOrderFn` and reclaimability checks taking precedence. The configured victim policy and workload ordering are applied only after the victim queue has been selected.
 
 This separation keeps existing scheduling semantics clear while letting both actions benefit from the same HyperNode and bundle mechanics.
 
@@ -227,7 +206,7 @@ Phase 1 implements the core gang-aware eviction path end to end.
 - Update `network-topology-aware` to honor purpose-specific ordering: keep allocation-oriented behavior for `PurposeAllocate`, and use eviction-oriented ordering for `PurposeEvict`.
 - Add dedicated `gangPreempt` and `gangReclaim` actions, and wire them into action configuration and execution.
 - Extract reusable placement logic from `allocate` so post-eviction simulation in gang-aware actions uses the same placement semantics.
-- Add bundle utilities for splitting, first-pass sorting, flattening for plugin calls, shrinking/rebuilding after plugin filtering, second-pass sorting, and final selection bookkeeping, and update `gang` plugin `PreemptableFn` and `ReclaimableFn` so whole-bundle eviction can intentionally break a gang when required.
+- Add bundle utilities for splitting, sorting, flattening for plugin calls, shrinking/rebuilding after plugin filtering, and final selection bookkeeping, and update `gang` plugin `PreemptableFn` and `ReclaimableFn` so whole-bundle eviction can intentionally break a gang when required.
 
 ## Future Work
 

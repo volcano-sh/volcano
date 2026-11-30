@@ -226,9 +226,6 @@ func FlattenBundles(bundles []*Bundle) []*api.TaskInfo {
 
 // FilterVictimBundles keeps plugin budgets cumulative at bundle granularity.
 func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.TaskInfo) []*api.TaskInfo) []*Bundle {
-	if !allowWhole {
-		bundles = slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
-	}
 	if len(bundles) == 0 {
 		return nil
 	}
@@ -242,27 +239,41 @@ func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.
 	candidates := FlattenBundles(bundles)
 	allowed := approved(candidates)
 	if len(allowed) == len(candidates) {
+		if !allowWhole {
+			bundles = slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
+		}
 		return bundles
 	}
 	var prefix []*api.TaskInfo
 	var selected []*Bundle
 	retry := false
+	missing := func(t *api.TaskInfo) bool {
+		_, ok := allowed[t.UID]
+		return !ok
+	}
 	for _, b := range bundles {
-		if retry {
-			allowed = approved(append(prefix, b.Tasks...))
-			if slices.ContainsFunc(prefix, func(t *api.TaskInfo) bool { _, ok := allowed[t.UID]; return !ok }) {
+		if !allowWhole && b.Type == BundleWhole {
+			retry = true
+			continue
+		}
+		// The current vote already covers the prefix and any fully approved bundle.
+		if slices.ContainsFunc(b.Tasks, missing) {
+			if retry {
+				allowed = approved(append(prefix, b.Tasks...))
+				if slices.ContainsFunc(prefix, missing) {
+					continue
+				}
+			}
+			kept := ApplyAllowedTasks([]*Bundle{b}, allowed)
+			if len(kept) == 0 {
+				retry = true
 				continue
 			}
+			retry = retry || len(kept[0].Tasks) < len(b.Tasks)
+			b = kept[0]
 		}
-		kept := ApplyAllowedTasks([]*Bundle{b}, allowed)
-		if len(kept) == 0 || len(kept[0].Tasks) != len(b.Tasks) {
-			// A discarded task may have consumed another plugin's allowance.
-			retry = true
-		}
-		if len(kept) != 0 {
-			selected = append(selected, kept[0])
-			prefix = append(prefix, kept[0].Tasks...)
-		}
+		selected = append(selected, b)
+		prefix = append(prefix, b.Tasks...)
 	}
 	return selected
 }
@@ -315,16 +326,7 @@ func SelectBundles(bundles []*Bundle, need *api.Resource, allowWhole bool) []*Bu
 
 func SortBundlesForPreempt(bundles []*Bundle, need *api.Resource, policy VictimOrderPolicy, lessVictimJobFn func(l, r *api.JobInfo) bool) {
 	sort.SliceStable(bundles, func(i, j int) bool {
-		l, r := bundles[i], bundles[j]
-		if cmp := compareBundlePolicy(l, r, policy, lessVictimJobFn); cmp != 0 {
-			return cmp < 0
-		}
-		iroi := bundleROI(l, need)
-		jroi := bundleROI(r, need)
-		if iroi != jroi {
-			return iroi > jroi
-		}
-		return stableBundleLess(l, r)
+		return bundleLess(bundles[i], bundles[j], need, policy, lessVictimJobFn)
 	})
 }
 
@@ -334,16 +336,19 @@ func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, policy VictimO
 		if cmp := compareVictimQueues(l, r, lessQueueFn, queues); cmp != 0 {
 			return cmp < 0
 		}
-		if cmp := compareBundlePolicy(l, r, policy, lessVictimJobFn); cmp != 0 {
-			return cmp < 0
-		}
-		iroi := bundleROI(l, need)
-		jroi := bundleROI(r, need)
-		if iroi != jroi {
-			return iroi > jroi
-		}
-		return stableBundleLess(l, r)
+		return bundleLess(l, r, need, policy, lessVictimJobFn)
 	})
+}
+
+func bundleLess(l, r *Bundle, need *api.Resource, policy VictimOrderPolicy, lessVictimJobFn func(l, r *api.JobInfo) bool) bool {
+	if cmp := compareBundlePolicy(l, r, policy, lessVictimJobFn); cmp != 0 {
+		return cmp < 0
+	}
+	iroi, jroi := bundleROI(l, need), bundleROI(r, need)
+	if iroi != jroi {
+		return iroi > jroi
+	}
+	return stableBundleLess(l, r)
 }
 
 func compareBundlePolicy(l, r *Bundle, policy VictimOrderPolicy, lessVictimJobFn func(l, r *api.JobInfo) bool) int {

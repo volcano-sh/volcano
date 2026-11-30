@@ -247,9 +247,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 		Job:       reclaimerJob,
 		HyperNode: domain,
 	}
-	valid := utils.FilterVictimBundles(bundles, gr.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
-	utils.SortBundlesForReclaim(valid, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues, lessVictimJob)
-	return valid
+	return utils.FilterVictimBundles(bundles, gr.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 }
 
 func queueLessFn(ssn *framework.Session, preemptorQueue api.QueueID) func(l, r *api.QueueInfo) bool {
