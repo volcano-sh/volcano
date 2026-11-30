@@ -170,23 +170,20 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 		if len(domainBundles) == 0 {
 			continue
 		}
-		domainIdle := utils.SumIdleAndReleasing(domainNodes)
+		available := utils.SumIdleAndReleasing(domainNodes)
 		selectedVictims := make([]*api.TaskInfo, 0)
 		for _, bundle := range domainBundles {
 			selectedVictims = append(selectedVictims, bundle.Tasks...)
-			available := domainIdle.Clone()
-			available.Add(utils.SumResreq(selectedVictims))
+			available.Add(bundle.LocalRes)
 			if !jobNeed.LessEqual(available, api.Zero) {
 				continue
 			}
-
-			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
 
 			jobHN := ssn.HyperNodes[domain]
 			if jobHN == nil {
 				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
 			}
-			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, attemptVictims, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
+			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, selectedVictims, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
 			if !ok {
 				continue
 			}

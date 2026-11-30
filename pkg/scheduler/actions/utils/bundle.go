@@ -94,7 +94,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 			Type:      BundleSafe,
 			Job:       job,
 			Tasks:     localTasks,
-			LocalRes:  sumTasks(localTasks),
+			LocalRes:  SumResreq(localTasks),
 			GlobalRes: api.EmptyResource(),
 		}}
 	}
@@ -200,7 +200,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 			Type:      BundleSafe,
 			Job:       job,
 			Tasks:     safeTasks,
-			LocalRes:  sumTasks(safeTasks),
+			LocalRes:  SumResreq(safeTasks),
 			GlobalRes: api.EmptyResource(),
 		})
 	}
@@ -209,7 +209,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 			Type:      BundleWhole,
 			Job:       job,
 			Tasks:     wholeTasks,
-			LocalRes:  sumTasks(wholeTasks),
+			LocalRes:  SumResreq(wholeTasks),
 			GlobalRes: sumJobTasks(job),
 		})
 	}
@@ -310,7 +310,7 @@ func ApplyAllowedTasks(bundles []*Bundle, allowed map[api.TaskID]struct{}) []*Bu
 		if len(approved) > 0 {
 			nb := *b
 			nb.Tasks = approved
-			nb.LocalRes = sumTasks(approved)
+			nb.LocalRes = SumResreq(approved)
 			valid = append(valid, &nb)
 		}
 	}
@@ -446,14 +446,6 @@ func scoreAgainstNeed(res, need *api.Resource, capAtNeed bool) float64 {
 		score += v / n
 	}
 	return score
-}
-
-func sumTasks(tasks []*api.TaskInfo) *api.Resource {
-	r := api.EmptyResource()
-	for _, t := range tasks {
-		r.Add(t.Resreq)
-	}
-	return r
 }
 
 func sumJobTasks(job *api.JobInfo) *api.Resource {
