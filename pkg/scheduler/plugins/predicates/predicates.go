@@ -325,7 +325,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			if !ok {
 				continue
 			}
-			ssn.AddHintProvider(name, &hintprovider.KubeHintProvider{Ext: ext})
+			provider := hintprovider.KubeHintProvider{Ext: ext}
+			if name == nodevolumelimits.CSIName {
+				ssn.AddHintProvider(name, &hintprovider.CSIHintProvider{KubeHintProvider: provider})
+			} else {
+				ssn.AddHintProvider(name, &provider)
+			}
 		}
 		// Volcano's built-in node resource predicate is not a wrapped Kubernetes plugin.
 		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{})
@@ -402,6 +407,18 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				} else {
 					return fmt.Errorf("failed to call %s plugin for task %s/%s on node %s, plugin does not exist", interpodaffinity.Name, task.Namespace, task.Name, node.Name)
 				}
+			}
+		}
+
+		if pp.enabledPredicates.nodeVolumeLimitsEnable && !handleSkipPredicatePlugin(cycleState, nodevolumelimits.CSIName) {
+			filter, exists := pp.FilterPlugins[nodevolumelimits.CSIName]
+			if !exists {
+				return fmt.Errorf("%s plugin is unavailable during preemption simulation", nodevolumelimits.CSIName)
+			}
+			// Use the simulated pod set: the session snapshot still contains
+			// victims removed only from this topology-aware preemption trial.
+			if status := filter.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
+				return fmt.Errorf("%s failed on node %s: %w", nodevolumelimits.CSIName, node.Name, status.AsError())
 			}
 		}
 

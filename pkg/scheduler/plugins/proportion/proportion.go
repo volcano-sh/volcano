@@ -48,6 +48,7 @@ const (
 )
 
 type proportionPlugin struct {
+	csi            *util.CSIPolicy
 	totalResource  *api.Resource
 	totalGuarantee *api.Resource
 	queueOpts      map[api.QueueID]*queueAttr
@@ -91,6 +92,8 @@ func (pp *proportionPlugin) Name() string {
 func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 	// Prepare scheduling data for this session.
 	pp.totalResource.Add(ssn.TotalResource)
+	pp.csi = util.NewCSIPolicy(ssn)
+	pp.totalResource.Add(pp.csi.Total)
 
 	// Register this plugin as a HintProvider so quota-rejected Jobs are woken by
 	// queue/podgroup/pod events.
@@ -150,12 +153,14 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		for status, tasks := range job.TaskStatusIndex {
 			if api.AllocatedStatus(status) {
 				for _, t := range tasks {
-					attr.allocated.Add(t.Resreq)
-					attr.request.Add(t.Resreq)
+					usage := t.Resreq.Clone().Add(pp.csi.Add(t, string(job.Queue), t.NodeName))
+					attr.allocated.Add(usage)
+					attr.request.Add(usage)
 				}
 			} else if status == api.Pending {
 				for _, t := range tasks {
 					attr.request.Add(t.Resreq)
+					attr.request.Add(pp.csi.Demand(t))
 				}
 			}
 		}
@@ -293,6 +298,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 	ssn.AddReclaimableFn(pp.Name(), func(reclaimer *api.TaskInfo, reclaimees []*api.TaskInfo) ([]*api.TaskInfo, int) {
 		var victims []*api.TaskInfo
 		allocations := map[api.QueueID]*api.Resource{}
+		csi := pp.csi.Clone()
 
 		for _, reclaimee := range reclaimees {
 			job := ssn.Jobs[reclaimee.Job]
@@ -315,7 +321,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 			allocated := allocations[job.Queue]
 
 			if !allocated.LessEqual(attr.deserved, api.Zero) {
-				allocated.Sub(reclaimee.Resreq)
+				allocated.Sub(reclaimee.Resreq.Clone().Add(csi.Remove(reclaimee)))
 				victims = append(victims, reclaimee)
 			}
 		}
@@ -510,7 +516,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Add(event.Task.Resreq)
+			attr.allocated.Add(event.Task.Resreq.Clone().Add(pp.csi.Add(event.Task, string(job.Queue), event.Task.NodeName)))
 			metrics.UpdateQueueAllocated(attr.name, attr.allocated.MilliCPU, attr.allocated.Memory, attr.allocated.ScalarResources)
 
 			pp.updateShare(attr)
@@ -531,7 +537,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Sub(event.Task.Resreq)
+			attr.allocated.Sub(event.Task.Resreq.Clone().Add(pp.csi.Remove(event.Task)))
 			metrics.UpdateQueueAllocated(attr.name, attr.allocated.MilliCPU, attr.allocated.Memory, attr.allocated.ScalarResources)
 
 			pp.updateShare(attr)
@@ -546,6 +552,7 @@ func (pp *proportionPlugin) OnSessionClose(ssn *framework.Session) {
 	pp.totalResource = nil
 	pp.totalGuarantee = nil
 	pp.queueOpts = nil
+	pp.csi = nil
 }
 
 func (pp *proportionPlugin) updateShare(attr *queueAttr) {

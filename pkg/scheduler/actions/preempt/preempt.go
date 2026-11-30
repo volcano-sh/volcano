@@ -400,10 +400,9 @@ func (pmpt *Action) normalPreempt(
 			preemptorFits = preemptorFitsOnNode(ssn, currentQueue, preemptor, node)
 		}
 
-		evictionOccurred := false
-		if !preempted.IsEmpty() {
-			evictionOccurred = true
-		}
+		// A PVC-only victim can release an attach slot without releasing any
+		// scalar resources. Nomination follows the eviction operation itself.
+		evictionOccurred := nodeStmt.HasEvictions()
 
 		metrics.RegisterPreemptionAttempts()
 		klog.V(3).Infof("Preempted <%v> for Task <%s/%s> requested <%v>.",
