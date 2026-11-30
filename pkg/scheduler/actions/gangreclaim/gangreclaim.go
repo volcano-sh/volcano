@@ -239,7 +239,8 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	if len(bundles) == 0 {
 		return nil
 	}
-	utils.SortBundlesForReclaim(bundles, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues)
+	lessVictimJob := func(l, r *api.JobInfo) bool { return ssn.JobOrderFn(r, l) }
+	utils.SortBundlesForReclaim(bundles, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues, lessVictimJob)
 
 	evictCtx := &api.EvictionContext{
 		Kind:      api.EvictionKindGangReclaim,
@@ -247,7 +248,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 		HyperNode: domain,
 	}
 	valid := utils.FilterVictimBundles(bundles, gr.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
-	utils.SortBundlesForReclaim(valid, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues)
+	utils.SortBundlesForReclaim(valid, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues, lessVictimJob)
 	return valid
 }
 

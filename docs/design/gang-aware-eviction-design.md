@@ -155,12 +155,12 @@ Plugin filtering initially evaluates the full candidate list. When dropping a bu
 
 The `victimOrderPolicy` action argument controls the ordering of workloads and bundle types. It accepts two values:
 
-- `safe-first` is the default. Within a victim queue it considers all safe bundles before whole bundles, then prefers lower-priority workloads.
+- `safe-first` is the default. Within a victim queue it considers all safe bundles before whole bundles, then prefers workloads that rank later in the scheduler’s job order (`JobOrderFn`).
 - `priority-first` prefers lower-priority workloads before higher-priority workloads. This allows a lower-priority workload's whole bundle to be used before a higher-priority workload's safe bundle. Within the same priority level, safe bundles remain ahead of whole bundles to avoid unnecessary gang disruption.
 
 The argument is configured independently on `gangpreempt` and `gangreclaim`. An invalid value emits a warning and falls back to `safe-first`.
 
-For `gangreclaim`, victim queue ordering is always the outermost key. `victimOrderPolicy` only changes ordering among workloads inside the same victim queue, so queue-level fairness cannot be bypassed by workload priority or bundle type. Tied victim queues are grouped by queue UID. For `gangpreempt`, the policy applies inside the relevant preemption queue context. Remaining ties use the action's existing workload ordering, an efficiency metric that compares local gain in the chosen HyperNode against global disruption of the victim job, and finally deterministic identifiers.
+For `gangreclaim`, victim queue ordering is always the outermost key. `victimOrderPolicy` only changes ordering among workloads inside the same victim queue, so queue-level fairness cannot be bypassed by workload priority or bundle type. Tied victim queues are grouped by queue UID. For `gangpreempt`, the policy applies inside the relevant preemption queue context. Remaining ties use reverse scheduler job order, an efficiency metric that compares local gain in the chosen HyperNode against global disruption of the victim job, and finally deterministic identifiers.
 
 A practical way to read the efficiency metric is "how much local relief do we get per unit of global disruption."
 
@@ -213,7 +213,7 @@ def select_gang_victims_in_hypernode(preemptor, hypernode, candidates, ssn):
 
 The two new actions share the same core mechanism but use different comparator orders for bundle sorting.
 
-`gangPreempt` chooses victims in the relevant queue context. With `safe-first`, disruption class precedes workload priority. With `priority-first`, workload priority precedes disruption class and efficiency cannot override either key.
+`gangPreempt` chooses victims in the relevant queue context. With `safe-first`, disruption class precedes the configured job order. With `priority-first`, workload priority precedes disruption class and efficiency cannot override either key.
 
 `gangReclaim` is fairness-driven. It recovers resources from overused queues for under-served queues, with `VictimQueueOrderFn` and reclaimability checks taking precedence. The configured victim policy, efficiency, and deterministic workload ordering are applied only after the victim queue has been selected.
 

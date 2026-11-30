@@ -236,9 +236,8 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 	if len(bundles) == 0 {
 		return nil
 	}
-	utils.SortBundlesForPreempt(bundles, jobNeed, gp.victimOrderPolicy, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
-	})
+	lessVictimJob := func(l, r *api.JobInfo) bool { return ssn.JobOrderFn(r, l) }
+	utils.SortBundlesForPreempt(bundles, jobNeed, gp.victimOrderPolicy, lessVictimJob)
 
 	evictCtx := &api.EvictionContext{
 		Kind:      api.EvictionKindGangPreempt,
@@ -246,8 +245,6 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		HyperNode: domain,
 	}
 	valid := utils.FilterVictimBundles(bundles, gp.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
-	utils.SortBundlesForPreempt(valid, jobNeed, gp.victimOrderPolicy, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
-	})
+	utils.SortBundlesForPreempt(valid, jobNeed, gp.victimOrderPolicy, lessVictimJob)
 	return valid
 }

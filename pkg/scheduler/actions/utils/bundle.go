@@ -328,13 +328,13 @@ func SortBundlesForPreempt(bundles []*Bundle, need *api.Resource, policy VictimO
 	})
 }
 
-func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, policy VictimOrderPolicy, lessQueueFn func(l, r *api.QueueInfo) bool, queues map[api.QueueID]*api.QueueInfo) {
+func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, policy VictimOrderPolicy, lessQueueFn func(l, r *api.QueueInfo) bool, queues map[api.QueueID]*api.QueueInfo, lessVictimJobFn func(l, r *api.JobInfo) bool) {
 	sort.SliceStable(bundles, func(i, j int) bool {
 		l, r := bundles[i], bundles[j]
 		if cmp := compareVictimQueues(l, r, lessQueueFn, queues); cmp != 0 {
 			return cmp < 0
 		}
-		if cmp := compareBundlePolicy(l, r, policy, nil); cmp != 0 {
+		if cmp := compareBundlePolicy(l, r, policy, lessVictimJobFn); cmp != 0 {
 			return cmp < 0
 		}
 		iroi := bundleROI(l, need)
@@ -351,15 +351,8 @@ func compareBundlePolicy(l, r *Bundle, policy VictimOrderPolicy, lessVictimJobFn
 		if cmp := compareJobPriority(l, r); cmp != 0 {
 			return cmp
 		}
-		if cmp := compareBundleType(l, r); cmp != 0 {
-			return cmp
-		}
-		return compareVictimJobs(l.Job, r.Job, lessVictimJobFn)
 	}
 	if cmp := compareBundleType(l, r); cmp != 0 {
-		return cmp
-	}
-	if cmp := compareJobPriority(l, r); cmp != 0 {
 		return cmp
 	}
 	return compareVictimJobs(l.Job, r.Job, lessVictimJobFn)
