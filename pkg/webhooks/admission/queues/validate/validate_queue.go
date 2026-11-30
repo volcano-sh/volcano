@@ -127,7 +127,17 @@ func AdmitQueues(ar admissionv1.AdmissionReview) *admissionv1.AdmissionResponse 
 			}
 		}
 	case admissionv1.Delete:
-		err = validateQueueDeleting(ar.Request.Name)
+		// The API server sends the queue being deleted in OldObject. Use it so a
+		// queue that is deleted right after it was created is not rejected
+		// because the informer cache has not seen it yet.
+		var oldQueue *schedulingv1beta1.Queue
+		if len(ar.Request.OldObject.Raw) > 0 {
+			oldQueue, err = schema.DecodeQueue(ar.Request.OldObject, ar.Request.Resource)
+			if err != nil {
+				return util.ToAdmissionResponse(err)
+			}
+		}
+		err = validateQueueDeleting(ar.Request.Name, oldQueue)
 		if err != nil {
 			return util.ToAdmissionResponse(err)
 		}
@@ -338,7 +348,10 @@ func validateResourceQuantityOfQueue(spec schedulingv1beta1.QueueSpec, fldPath *
 	return errs
 }
 
-func validateQueueDeleting(queueName string) error {
+// validateQueueDeleting checks whether the queue can be deleted. queue is the
+// object from the admission request; when it is nil the queue is read from the
+// informer cache instead.
+func validateQueueDeleting(queueName string, queue *schedulingv1beta1.Queue) error {
 	if queueName == "default" {
 		return fmt.Errorf("`%s` queue can not be deleted", "default")
 	}
@@ -347,9 +360,12 @@ func validateQueueDeleting(queueName string) error {
 		return fmt.Errorf("`%s` queue can not be deleted", "root")
 	}
 
-	queue, err := config.QueueLister.Get(queueName)
-	if err != nil {
-		return err
+	if queue == nil {
+		var err error
+		queue, err = config.QueueLister.Get(queueName)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Only check allocated pods if the flag is enabled
