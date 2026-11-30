@@ -38,6 +38,7 @@ type PredicateHelper interface {
 
 type predicateHelper struct {
 	taskPredicateErrorCache map[string]map[string]error
+	feasibleNodeTarget      *int32
 }
 
 // PredicateNodes returns the specified number of nodes that fit a task
@@ -56,6 +57,9 @@ func (ph *predicateHelper) PredicateNodes(task *api.TaskInfo, nodes []*api.NodeI
 		return make([]*api.NodeInfo, 0), fe
 	}
 	numNodesToFind := CalculateNumOfFeasibleNodesToFind(int32(allNodes))
+	if ph.feasibleNodeTarget != nil {
+		numNodesToFind = min(*ph.feasibleNodeTarget, int32(allNodes))
+	}
 
 	//allocate enough space to avoid growing it
 	predicateNodes := make([]*api.NodeInfo, numNodesToFind)
@@ -63,10 +67,15 @@ func (ph *predicateHelper) PredicateNodes(task *api.TaskInfo, nodes []*api.NodeI
 	numFoundNodes := int32(0)
 	processedNodes := int32(0)
 
-	taskGroupid := taskGroupID(task)
-	nodeErrorCache, taskFailedBefore := ph.taskPredicateErrorCache[taskGroupid]
-	if nodeErrorCache == nil {
-		nodeErrorCache = map[string]error{}
+	var taskGroupid string
+	var nodeErrorCache map[string]error
+	var taskFailedBefore bool
+	if enableErrorCache {
+		taskGroupid = taskGroupID(task)
+		nodeErrorCache, taskFailedBefore = ph.taskPredicateErrorCache[taskGroupid]
+		if nodeErrorCache == nil {
+			nodeErrorCache = map[string]error{}
+		}
 	}
 	nodeErrors := make([]error, allNodes)
 
@@ -150,6 +159,16 @@ func taskGroupID(task *api.TaskInfo) string {
 
 func NewPredicateHelper() PredicateHelper {
 	return &predicateHelper{taskPredicateErrorCache: map[string]map[string]error{}}
+}
+
+// NewPredicateHelperWithFeasibleNodeTarget creates a helper with a fixed
+// feasible-node target, capped by the candidate count on each call.
+func NewPredicateHelperWithFeasibleNodeTarget(target int32) PredicateHelper {
+	target = max(target, 0)
+	return &predicateHelper{
+		taskPredicateErrorCache: map[string]map[string]error{},
+		feasibleNodeTarget:      &target,
+	}
 }
 
 // GetPredicatedNodeByShard return predicateNodes by shard
