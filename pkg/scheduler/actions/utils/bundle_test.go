@@ -68,13 +68,14 @@ func TestFilterVictimBundlesRejectedWholes(t *testing.T) {
 	safe := &api.TaskInfo{UID: "safe", Resreq: api.EmptyResource()}
 	bundles = append(bundles, &Bundle{Type: BundleSafe, Tasks: []*api.TaskInfo{safe}})
 	examined := 0
-	selected := FilterVictimBundles(bundles, true, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+	filter := func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		examined += len(tasks)
 		if tasks[len(tasks)-1] == safe {
 			return []*api.TaskInfo{safe}
 		}
 		return nil
-	})
+	}
+	selected := FilterVictimBundles(bundles, true, filter)
 	assert.Equal(t, []*api.TaskInfo{safe}, FlattenBundles(selected))
 	assert.LessOrEqual(t, examined, 2*len(bundles))
 }
@@ -84,16 +85,22 @@ func TestFilterVictimBundlesReusesApprovedSuffix(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		bundles = append(bundles, &Bundle{Type: BundleSafe, Tasks: []*api.TaskInfo{{UID: api.TaskID(fmt.Sprint(i))}}})
 	}
-	calls := 0
-	selected := FilterVictimBundles(bundles, true, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+	calls, examined := 0, 0
+	filter := func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		calls++
-		if tasks[0].UID == "0" {
-			return tasks[1:]
+		examined += len(tasks)
+		var allowed []*api.TaskInfo
+		for _, task := range tasks {
+			if task.UID != "0" && task.UID != "1" {
+				allowed = append(allowed, task)
+			}
 		}
-		return tasks
-	})
-	assert.Equal(t, bundles[1:], selected)
-	assert.Equal(t, 1, calls)
+		return allowed
+	}
+	selected := FilterVictimBundles(bundles, true, filter)
+	assert.Equal(t, bundles[2:], selected)
+	assert.Equal(t, 2, calls)
+	assert.Equal(t, 1001, examined)
 }
 
 func TestFilterVictimBundlesRetryReplacesInitialVote(t *testing.T) {

@@ -334,67 +334,84 @@ func (ssn *Session) Preemptable(preemptor *api.TaskInfo, preemptees []*api.TaskI
 // UnifiedEvictable invokes UnifiedEvictableFn plugins for gang-aware victim filtering.
 // Tier walking and intersection semantics match Preemptable/Reclaimable.
 func (ssn *Session) UnifiedEvictable(ctx *api.EvictionContext, candidates []*api.TaskInfo) []*api.TaskInfo {
-	victims, _ := ssn.unifiedEvictable(ctx, candidates, ssn.Tiers)
-	return victims
+	for _, tier := range ssn.Tiers {
+		if victims, _ := ssn.evictableInTier(ctx, candidates, tier); len(victims) > 0 {
+			return victims
+		}
+	}
+	return nil
 }
 
-// VictimBundleFilter walks all tiers for the initial candidate list. Retries
-// within this plan cannot unlock a fallback tier by dropping candidates.
+type tierEvictionVote int
+
+const (
+	tierAbstains tierEvictionVote = iota
+	tierRejects
+	tierNominates
+)
+
+// VictimBundleFilter selects one tier for the whole plan. Plugins that each
+// nominate candidates may disagree because a discarded bundle used allowance.
 func (ssn *Session) VictimBundleFilter(ctx *api.EvictionContext) func([]*api.TaskInfo) []*api.TaskInfo {
+	var pinned *conf.Tier
 	tiers := ssn.Tiers
-	return func(candidates []*api.TaskInfo) []*api.TaskInfo {
-		victims, retryTier := ssn.unifiedEvictable(ctx, candidates, tiers)
-		if len(tiers) > 1 {
-			tiers = retryTier
+	return func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		if pinned != nil {
+			victims, _ := ssn.evictableInTier(ctx, tasks, *pinned)
+			return victims
 		}
-		return victims
+		for i := range tiers {
+			victims, vote := ssn.evictableInTier(ctx, tasks, tiers[i])
+			if vote == tierNominates {
+				pinned = &tiers[i]
+				return victims
+			}
+			if vote == tierRejects && pinned == nil {
+				// When no tier nominates, only the first voter may retry.
+				pinned = &tiers[i]
+			}
+		}
+		tiers = nil
+		return nil
 	}
 }
 
-func (ssn *Session) unifiedEvictable(ctx *api.EvictionContext, candidates []*api.TaskInfo, tiers []conf.Tier) ([]*api.TaskInfo, []conf.Tier) {
+func (ssn *Session) evictableInTier(ctx *api.EvictionContext, candidates []*api.TaskInfo, tier conf.Tier) ([]*api.TaskInfo, tierEvictionVote) {
 	var victims []*api.TaskInfo
-	var retryTier []conf.Tier
-	for i, tier := range tiers {
-		for _, plugin := range tier.Plugins {
-			fn, found := ssn.unifiedEvictableFns[plugin.Name]
-			if !found {
-				continue
-			}
-			result, abstain := fn(ctx, candidates)
-			if abstain == 0 {
-				continue
-			}
-			if retryTier == nil {
-				// If all tiers reject, retry only the first tier that voted.
-				retryTier = tiers[i : i+1]
-			}
-			if len(result) == 0 {
-				victims = nil
-				break
-			}
-			if victims == nil {
-				victims = result
-			} else {
-				var intersection []*api.TaskInfo
-				for _, v := range victims {
-					for _, c := range result {
-						if v.UID == c.UID {
-							intersection = append(intersection, v)
-						}
-					}
-				}
-				victims = intersection
-				if len(victims) == 0 {
-					break
-				}
+	outcome := tierAbstains
+	for _, plugin := range tier.Plugins {
+		fn := ssn.unifiedEvictableFns[plugin.Name]
+		if fn == nil {
+			continue
+		}
+		result, vote := fn(ctx, candidates)
+		if vote == 0 {
+			continue
+		}
+		if len(result) == 0 {
+			return nil, tierRejects
+		}
+		if outcome == tierAbstains {
+			outcome = tierNominates
+			victims = result
+			continue
+		}
+		if len(victims) == 0 {
+			continue // Later plugins can still explicitly reject the tier.
+		}
+		ids := sets.New[api.TaskID]()
+		for _, task := range result {
+			ids.Insert(task.UID)
+		}
+		var intersection []*api.TaskInfo
+		for _, task := range victims {
+			if ids.Has(task.UID) {
+				intersection = append(intersection, task)
 			}
 		}
-		if victims != nil {
-			return victims, tiers[i : i+1]
-		}
+		victims = intersection
 	}
-
-	return nil, retryTier
+	return victims, outcome
 }
 
 // Overused invoke overused function of the plugins

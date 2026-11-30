@@ -113,7 +113,7 @@ A bundle is the smallest eviction selection unit in this action: once selected, 
 
 Note that a task in a candidate job is either in its safe bundle or its whole bundle. This split gives the action an explicit disruption model. Safe bundles are low-cost opportunities. Their relative order depends on the configured policy within the victim queue.
 
-The scheduler ranks bundles once per HyperNode. The first plugin call evaluates the full ordered candidate list, including Whole bundles when their eviction is disabled. This preserves plugin tier selection. The planner then omits disabled Whole bundles, drops partially approved Whole bundles and shrinks Safe bundles to their approved members.
+The scheduler ranks bundles once per HyperNode. The first plugin call evaluates the full ordered candidate list, including Whole bundles when their eviction is disabled. A full-list approval keeps the plan in that tier. The planner then omits disabled Whole bundles, drops partially approved Whole bundles and shrinks Safe bundles to their approved members.
 
 After a drop or reduction, the planner can reclaim unused allowance by testing the retained prefix together with the next bundle that lacks full approval. It reuses a single vote while that vote covers both the prefix and the next bundle. Placement consumes each selected Safe bundle as a unit, even if the target needs only one of its tasks.
 
@@ -145,7 +145,7 @@ The design therefore treats nomination (`.status.nominatedNodeName`) as part of 
 
 ## Scoring and Ordering Strategy
 
-Plugin filtering initially evaluates the full candidate list. When dropping a bundle frees allowance, retries use the tier that admitted victims on that list. If every tier returned an empty result, the planner can retry the first tier that voted. This keeps a smaller retry from bypassing PDB protection through a lower tier.
+Plugin filtering initially evaluates the full candidate list. If every voting plugin in a tier nominates at least one candidate, that tier decides the plan, even when their initial intersection is empty. In that case the planner can recover allowance within the tier. An explicit empty vote permits fallback on the full candidate list. If no tier nominates, only the first participating tier may retry. A vote can be reused until a retry accepts a previously unapproved Pod. Safe bundles can shrink to the members plugins approve together. The planner does not search for alternative subsets within one Safe bundle.
 
 The `victimOrderPolicy` action argument controls the ordering of workloads and bundle types. It accepts two values:
 
