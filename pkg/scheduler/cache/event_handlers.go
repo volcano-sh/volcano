@@ -230,7 +230,7 @@ func (sc *SchedulerCache) getCSIDriverInfoFromSC(pvc *v1.PersistentVolumeClaim) 
 func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 	if len(pi.NodeName) != 0 {
 		if _, found := sc.Nodes[pi.NodeName]; !found {
-			sc.Nodes[pi.NodeName] = schedulingapi.NewNodeInfo(nil)
+			sc.Nodes[pi.NodeName] = sc.newNodeInfo(nil)
 			sc.Nodes[pi.NodeName].Name = pi.NodeName
 		}
 
@@ -687,7 +687,7 @@ func (sc *SchedulerCache) AddOrUpdateNode(node *v1.Node) error {
 		sc.Nodes[node.Name].SetNode(node)
 		sc.removeNodeImageStates(node.Name)
 	} else {
-		sc.Nodes[node.Name] = schedulingapi.NewNodeInfo(node)
+		sc.Nodes[node.Name] = sc.newNodeInfo(node)
 	}
 	sc.addNodeImageStates(node, sc.Nodes[node.Name])
 
@@ -1575,7 +1575,7 @@ func getNumaInfo(srcInfo *nodeinfov1alpha1.Numatopology) *schedulingapi.Numatopo
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) addNumaInfo(info *nodeinfov1alpha1.Numatopology) error {
 	if sc.Nodes[info.Name] == nil {
-		sc.Nodes[info.Name] = schedulingapi.NewNodeInfo(nil)
+		sc.Nodes[info.Name] = sc.newNodeInfo(nil)
 		sc.Nodes[info.Name].Name = info.Name
 	}
 
@@ -1808,4 +1808,12 @@ func (sc *SchedulerCache) deleteNodeShard(name string) {
 		delete(sc.NodeShards, name)
 		sc.RefreshNodeShards()
 	}
+}
+
+// newNodeInfo creates a NodeInfo that keeps DRA-delegated extended resources (KEP-5004)
+// out of its resource accounting.
+func (sc *SchedulerCache) newNodeInfo(node *v1.Node) *schedulingapi.NodeInfo {
+	ni := schedulingapi.NewNodeInfo(node)
+	ni.SetDRAExtendedResourceResolver(sc.draExtendedResourceResolver)
+	return ni
 }

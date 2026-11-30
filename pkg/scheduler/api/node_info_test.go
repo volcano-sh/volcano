@@ -505,34 +505,30 @@ func TestNodeInfoClonePreservesUnassignedNumaPods(t *testing.T) {
 	}
 }
 
-// TestNodeInfoAddRemoveTaskWithDRAExtendedResource covers KEP-5004 accounting: an extended resource that
-// is delegated to DRA on a node (no allocatable, mapped by a DeviceClass) must not be charged to the
-// node's Idle/Used, otherwise Idle goes negative and a Binding task is rejected by AddTask.
+// TestNodeInfoAddRemoveTaskWithDRAExtendedResource covers KEP-5004 accounting: an extended resource
+// that is delegated to DRA on a node (no allocatable, mapped by a DeviceClass) is not charged to the
+// node's Idle/Used/Releasing/Pipelined, while the task stored on the node keeps its full request.
 func TestNodeInfoAddRemoveTaskWithDRAExtendedResource(t *testing.T) {
-	const gpu v1.ResourceName = "nvidia.com/gpu"
-	gpuRequest := BuildResourceList("1", "1Gi", ScalarResource{Name: string(gpu), Value: "1"})
+	gpuRequest := BuildResourceList("1", "1Gi", ScalarResource{Name: string(testGPU), Value: "1"})
 	nodeResources := BuildResourceList("4", "8Gi", ScalarResource{Name: "pods", Value: "10"})
-	mapGPU := func(rName v1.ResourceName) bool { return rName == gpu }
 
 	tests := []struct {
-		name     string
-		resolver DRAExtendedResourceResolver
-		status   TaskStatus
-		wantErr  bool
+		name    string
+		mapped  []v1.ResourceName
+		status  TaskStatus
+		wantErr bool
 	}{
-		{name: "Binding task is added without error", resolver: mapGPU, status: Binding},
-		{name: "Allocated task does not make Idle negative", resolver: mapGPU, status: Allocated},
-		{name: "Pipelined task is not charged to Pipelined", resolver: mapGPU, status: Pipelined},
-		{name: "Releasing task is not charged to Releasing", resolver: mapGPU, status: Releasing},
+		{name: "Binding task is added without error", mapped: []v1.ResourceName{testGPU}, status: Binding},
+		{name: "Allocated task does not make Idle negative", mapped: []v1.ResourceName{testGPU}, status: Allocated},
+		{name: "Pipelined task is not charged to Pipelined", mapped: []v1.ResourceName{testGPU}, status: Pipelined},
+		{name: "Releasing task is not charged to Releasing", mapped: []v1.ResourceName{testGPU}, status: Releasing},
 		{name: "without a DeviceClass mapping a Binding task is rejected", status: Binding, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Cleanup(func() { SetDRAExtendedResourceResolver(nil) })
-			SetDRAExtendedResourceResolver(tt.resolver)
-
 			ni := NewNodeInfo(buildNode("n1", nil, nodeResources))
+			ni.SetDRAExtendedResourceResolver(newTestDRAResolver(t, tt.mapped...))
 			idleBefore, usedBefore := ni.Idle.Clone(), ni.Used.Clone()
 			releasingBefore, pipelinedBefore := ni.Releasing.Clone(), ni.Pipelined.Clone()
 
@@ -549,14 +545,17 @@ func TestNodeInfoAddRemoveTaskWithDRAExtendedResource(t *testing.T) {
 			if err != nil {
 				t.Fatalf("AddTask() unexpected error: %v", err)
 			}
-			if got := ni.Idle.ScalarResources[gpu]; got < 0 {
-				t.Errorf("Idle must never have a negative %s value, got %v", gpu, got)
+			for name, res := range map[string]*Resource{"Idle": ni.Idle, "Used": ni.Used, "Releasing": ni.Releasing, "Pipelined": ni.Pipelined} {
+				if _, ok := res.ScalarResources[testGPU]; ok {
+					t.Errorf("%s must not account the DRA-delegated %s, got %s", name, testGPU, res)
+				}
 			}
-			if _, ok := ni.Idle.ScalarResources[gpu]; ok {
-				t.Errorf("Idle must not account the DRA-delegated %s, got %s", gpu, ni.Idle)
+			// Tasks stored on the node are used as preemption and reclaim victims, so they keep the full request.
+			if stored := ni.Tasks[PodKey(task.Pod)]; !NewResource(gpuRequest).Equal(stored.Resreq, Zero) {
+				t.Errorf("the task stored on the node must keep its full request, got %s", stored.Resreq)
 			}
-			if _, ok := task.Resreq.ScalarResources[gpu]; !ok {
-				t.Errorf("the caller's task must keep its original request, got %s", task.Resreq)
+			if clone := ni.Clone(); !clone.Idle.Equal(ni.Idle, Zero) || !clone.Used.Equal(ni.Used, Zero) {
+				t.Errorf("Clone must keep the DRA-aware accounting, got idle %s used %s, want idle %s used %s", clone.Idle, clone.Used, ni.Idle, ni.Used)
 			}
 
 			ni.RemoveTask(task)

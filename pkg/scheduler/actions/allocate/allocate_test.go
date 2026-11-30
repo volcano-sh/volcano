@@ -22,6 +22,7 @@ limitations under the License.
 package allocate
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync/atomic"
@@ -34,9 +35,12 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
@@ -2668,6 +2672,18 @@ func TestAllocateWithPVC(t *testing.T) {
 
 func TestAllocateWithDRA(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, true)
+
+	// KEP-5004: a pod requests extendedGPU without resourceClaims; a DeviceClass maps it to DRA devices.
+	const extendedGPU = "example.com/gpu"
+	extendedGPUClass := util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{
+		{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}},
+	}, nil)
+	extendedGPUClass.Spec.ExtendedResourceName = ptr.To(extendedGPU)
+	extendedGPUSlice := util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1",
+		resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+		[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)})
+	extendedGPURequest := api.BuildResourceList("1", "1G", api.ScalarResource{Name: extendedGPU, Value: "1"})
 
 	plugins := map[string]framework.PluginBuilder{
 		gang.PluginName:       gang.New,
@@ -2713,6 +2729,10 @@ func TestAllocateWithDRA(t *testing.T) {
 	tests := []struct {
 		uthelper.TestCommonStruct
 		checkBackfill bool
+		// expectExtendedResourceClaim checks that PreBind created and allocated the ResourceClaim for
+		// a DRA-backed extended resource and recorded it in the pod status. The pods are also created
+		// in the API server so that PreBind can update their status.
+		expectExtendedResourceClaim bool
 	}{
 		{
 			TestCommonStruct: uthelper.TestCommonStruct{
@@ -2846,13 +2866,63 @@ func TestAllocateWithDRA(t *testing.T) {
 			},
 			checkBackfill: true,
 		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Allocate extended resource backed by a DeviceClass on a DRA-only node",
+				ResourceSlices: []*resourcev1.ResourceSlice{extendedGPUSlice},
+				DeviceClasses:  []*resourcev1.DeviceClass{extendedGPUClass},
+				PodGroups:      []*schedulingv1.PodGroup{util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue)},
+				Pods: []*v1.Pod{
+					util.BuildPod("c1", "p1", "", v1.PodPending, extendedGPURequest, "pg1", nil, nil),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectBindMap:        map[string]string{"c1/p1": "n1"},
+				ExpectBindsNum:       1,
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Binding: 1}},
+			},
+			expectExtendedResourceClaim: true,
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Extended resource without a DeviceClass mapping is rejected on a node without allocatable",
+				ResourceSlices: []*resourcev1.ResourceSlice{extendedGPUSlice},
+				DeviceClasses: []*resourcev1.DeviceClass{util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{
+					{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}},
+				}, nil)},
+				PodGroups: []*schedulingv1.PodGroup{util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue)},
+				Pods: []*v1.Pod{
+					util.BuildPod("c1", "p1", "", v1.PodPending, extendedGPURequest, "pg1", nil, nil),
+				},
+				Queues:         []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:          []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectBindMap:  map[string]string{},
+				ExpectBindsNum: 0,
+			},
+		},
 	}
 
 	for i, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
 			test.Plugins = plugins
-			test.RegisterSession(tiers, nil)
+			ssn := test.RegisterSession(tiers, nil)
 			defer test.Close()
+			if test.expectExtendedResourceClaim {
+				// The DRA plugin creates the extended resource claim with generateName, which the
+				// fake clientset does not implement.
+				ssn.KubeClient().(*k8sfake.Clientset).PrependReactor("create", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					claim := action.(k8stesting.CreateAction).GetObject().(*resourcev1.ResourceClaim)
+					if claim.Name == "" && claim.GenerateName != "" {
+						claim.Name = claim.GenerateName + "generated"
+					}
+					return false, nil, nil
+				})
+				for _, pod := range test.Pods {
+					if _, err := ssn.KubeClient().CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+						t.Fatalf("failed to create pod %s/%s: %v", pod.Namespace, pod.Name, err)
+					}
+				}
+			}
 			action := New()
 			test.Run([]framework.Action{action})
 			if test.checkBackfill {
@@ -2872,7 +2942,37 @@ func TestAllocateWithDRA(t *testing.T) {
 			if err := test.CheckAll(i); err != nil {
 				t.Fatal(err)
 			}
+			// PreBind runs before the bind request that CheckAll waits for.
+			if test.expectExtendedResourceClaim {
+				checkExtendedResourceClaims(t, ssn, test.Pods)
+			}
 		})
+	}
+}
+
+// checkExtendedResourceClaims checks that each pod's status references a ResourceClaim created by
+// the DRA plugin for its extended resources, and that the claim is allocated and reserved for the pod.
+func checkExtendedResourceClaims(t *testing.T, ssn *framework.Session, pods []*v1.Pod) {
+	t.Helper()
+	for _, pod := range pods {
+		got, err := ssn.KubeClient().CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		}
+		status := got.Status.ExtendedResourceClaimStatus
+		if status == nil || status.ResourceClaimName == "" {
+			t.Fatalf("pod %s/%s has no extendedResourceClaimStatus", pod.Namespace, pod.Name)
+		}
+		claim, err := ssn.KubeClient().ResourceV1().ResourceClaims(pod.Namespace).Get(context.Background(), status.ResourceClaimName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get extended resource claim %s/%s: %v", pod.Namespace, status.ResourceClaimName, err)
+		}
+		if claim.Status.Allocation == nil {
+			t.Errorf("extended resource claim %s/%s is not allocated", claim.Namespace, claim.Name)
+		}
+		if len(claim.Status.ReservedFor) != 1 || claim.Status.ReservedFor[0].UID != pod.UID {
+			t.Errorf("extended resource claim %s/%s is not reserved for pod %s/%s, got %v", claim.Namespace, claim.Name, pod.Namespace, pod.Name, claim.Status.ReservedFor)
+		}
 	}
 }
 
@@ -6977,87 +7077,4 @@ func buildQueueCandidateSamplingNodes(clusterNodes, scopedNodes, candidates int)
 		}
 	}
 	return nodes, scope
-}
-
-// TestAllocateWithDRAExtendedResource covers KEP-5004 (DRAExtendedResource): a pod requesting an
-// extended resource that is not in node allocatable but is mapped to a DeviceClass must not be
-// rejected by Volcano's own resource fit, because the device is allocated by DRA.
-func TestAllocateWithDRAExtendedResource(t *testing.T) {
-	const gpuName = "nvidia.com/gpu"
-	gpuPodResources := api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: gpuName, Value: "1"})
-
-	tests := []struct {
-		name            string
-		resolverMapsGPU bool
-		nodeAllocatable v1.ResourceList
-		expectBindMap   map[string]string
-	}{
-		{
-			name:            "DRA-only node, resource mapped to a DeviceClass: task is allocated",
-			resolverMapsGPU: true,
-			nodeAllocatable: api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}),
-			expectBindMap:   map[string]string{"c1/p1": "n1"},
-		},
-		{
-			name:            "DRA-only node, resolver not installed: task is rejected with insufficient resource",
-			resolverMapsGPU: false,
-			nodeAllocatable: api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}),
-			expectBindMap:   map[string]string{},
-		},
-		{
-			name:            "device-plugin node with exhausted allocatable: resource is still fit-checked",
-			resolverMapsGPU: true,
-			nodeAllocatable: api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}, api.ScalarResource{Name: gpuName, Value: "0.5"}),
-			expectBindMap:   map[string]string{},
-		},
-	}
-
-	trueValue := true
-	tiers := []conf.Tier{
-		{
-			Plugins: []conf.PluginOption{
-				{Name: gang.PluginName, EnabledJobReady: &trueValue, EnabledJobPipelined: &trueValue},
-				{Name: predicates.PluginName, EnabledPredicate: &trueValue},
-			},
-		},
-	}
-
-	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			test := uthelper.TestCommonStruct{
-				Name: tt.name,
-				Plugins: map[string]framework.PluginBuilder{
-					gang.PluginName:       gang.New,
-					predicates.PluginName: predicates.New,
-				},
-				PodGroups: []*schedulingv1.PodGroup{
-					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
-				},
-				Pods: []*v1.Pod{
-					util.BuildPod("c1", "p1", "", v1.PodPending, gpuPodResources, "pg1", make(map[string]string), make(map[string]string)),
-				},
-				Nodes: []*v1.Node{
-					util.BuildNode("n1", tt.nodeAllocatable, make(map[string]string)),
-				},
-				Queues: []*schedulingv1.Queue{
-					util.BuildQueue("c1", 1, nil),
-				},
-				ExpectBindMap:  tt.expectBindMap,
-				ExpectBindsNum: len(tt.expectBindMap),
-			}
-			test.RegisterSession(tiers, nil)
-			defer test.Close()
-			// Install the resolver after RegisterSession: creating the scheduler cache installs its own
-			// DeviceClass-backed resolver, which has no DeviceClass objects in this unit test.
-			t.Cleanup(func() { api.SetDRAExtendedResourceResolver(nil) })
-			api.SetDRAExtendedResourceResolver(nil)
-			if tt.resolverMapsGPU {
-				api.SetDRAExtendedResourceResolver(func(rName v1.ResourceName) bool { return rName == gpuName })
-			}
-			test.Run([]framework.Action{New()})
-			if err := test.CheckAll(i); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
 }

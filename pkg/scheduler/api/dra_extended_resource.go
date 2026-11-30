@@ -17,84 +17,97 @@ limitations under the License.
 package api
 
 import (
-	"sync/atomic"
-
 	v1 "k8s.io/api/core/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	fwk "k8s.io/kube-scheduler/framework"
 	corev1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
+	"k8s.io/kubernetes/pkg/features"
 )
 
-// DRAExtendedResourceResolver reports whether an extended resource name is mapped to
-// a DeviceClass through spec.extendedResourceName (KEP-5004, DRAExtendedResource).
-type DRAExtendedResourceResolver func(rName v1.ResourceName) bool
-
-var draExtendedResourceResolver atomic.Pointer[DRAExtendedResourceResolver]
-
-// SetDRAExtendedResourceResolver installs the resolver used to decide whether an extended
-// resource is delegated to DRA. The scheduler cache calls it once when both the
-// DynamicResourceAllocation and DRAExtendedResource feature gates are enabled.
-// Passing nil disables delegation.
-func SetDRAExtendedResourceResolver(fn DRAExtendedResourceResolver) {
-	if fn == nil {
-		draExtendedResourceResolver.Store(nil)
-		return
-	}
-	draExtendedResourceResolver.Store(&fn)
-}
-
-// NewDRAExtendedResourceResolver builds a resolver backed by the DeviceClass mapping kept by
-// the shared DRA manager. It returns nil when draManager is nil.
-func NewDRAExtendedResourceResolver(draManager fwk.SharedDRAManager) DRAExtendedResourceResolver {
-	if draManager == nil {
+// DRAExtendedResourceResolver returns the DeviceClass resolver of draManager when extended
+// resources may be backed by DRA (KEP-5004), and nil otherwise. A nil result disables delegation
+// in IsDRADelegatedResource, so callers can pass it on without further checks.
+func DRAExtendedResourceResolver(draManager fwk.SharedDRAManager) fwk.DeviceClassResolver {
+	if draManager == nil ||
+		!utilfeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) ||
+		!utilfeature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
 		return nil
 	}
-	return func(rName v1.ResourceName) bool {
-		return draManager.DeviceClassResolver().GetDeviceClass(rName) != nil
-	}
+	return draManager.DeviceClassResolver()
 }
 
-// ShouldDelegateResourceToDRA reports whether rName requested by a pod is satisfied by DRA
-// rather than by node allocatable on the given node. It mirrors kube-scheduler's
-// noderesources.shouldDelegateResourceToDRA: a resource is delegated when the node does not
-// advertise it in allocatable (no device plugin) and a DeviceClass maps the resource name.
-func ShouldDelegateResourceToDRA(rName v1.ResourceName, node *v1.Node) bool {
-	resolver := draExtendedResourceResolver.Load()
+// IsDRADelegatedResource reports whether rName is allocated by DRA instead of node allocatable
+// on node. It mirrors kube-scheduler's noderesources.shouldDelegateResourceToDRA: the resource is
+// delegated when the node does not advertise it in allocatable (no device plugin) and a
+// DeviceClass maps the resource name through spec.extendedResourceName.
+// A nil node only checks the DeviceClass mapping.
+func IsDRADelegatedResource(rName v1.ResourceName, node *v1.Node, resolver fwk.DeviceClassResolver) bool {
 	if resolver == nil || !corev1helper.IsExtendedResourceName(rName) {
 		return false
 	}
 	if node != nil {
 		if quant, ok := node.Status.Allocatable[rName]; ok && !quant.IsZero() {
-			// The node serves this resource through a device plugin; account for it normally.
 			return false
 		}
 	}
-	return (*resolver)(rName)
+	return resolver.GetDeviceClass(rName) != nil
 }
 
-// ExcludeDRADelegatedResources returns req without the scalar resources that are delegated
-// to DRA on node. req is never mutated; when nothing is delegated, req itself is returned.
-func ExcludeDRADelegatedResources(req *Resource, node *v1.Node) *Resource {
-	if req == nil || len(req.ScalarResources) == 0 || draExtendedResourceResolver.Load() == nil {
-		return req
+// HasDRADelegatedResource reports whether any scalar resource in r is delegated to DRA on node.
+func (r *Resource) HasDRADelegatedResource(node *v1.Node, resolver fwk.DeviceClassResolver) bool {
+	if r == nil || resolver == nil {
+		return false
 	}
-	var filtered *Resource
-	for name := range req.ScalarResources {
-		if !ShouldDelegateResourceToDRA(name, node) {
-			continue
+	for name := range r.ScalarResources {
+		if IsDRADelegatedResource(name, node, resolver) {
+			return true
 		}
-		if filtered == nil {
-			filtered = req.Clone()
-		}
-		delete(filtered.ScalarResources, name)
 	}
-	if filtered == nil {
-		return req
+	return false
+}
+
+// WithoutDRADelegatedResources returns r without the scalar resources that are delegated to DRA
+// on node. Delegated resources are not part of node allocatable, so they must be left out when r
+// is compared with or subtracted from a node's Idle/FutureIdle. r is never mutated; when nothing
+// is delegated, r itself is returned.
+func (r *Resource) WithoutDRADelegatedResources(node *v1.Node, resolver fwk.DeviceClassResolver) *Resource {
+	if !r.HasDRADelegatedResource(node, resolver) {
+		return r
+	}
+	filtered := r.Clone()
+	for name := range r.ScalarResources {
+		if IsDRADelegatedResource(name, node, resolver) {
+			delete(filtered.ScalarResources, name)
+		}
 	}
 	return filtered
 }
 
-// FitRequest returns the part of req that must fit into this node's Idle/FutureIdle,
-// excluding extended resources that are delegated to DRA on this node.
-func (ni *NodeInfo) FitRequest(req *Resource) *Resource {
-	return ExcludeDRADelegatedResources(req, ni.Node)
+// WithoutClusterDRADelegatedResources returns r without the extended resources that a DeviceClass
+// maps to DRA and that no node advertises, i.e. that are missing from the cluster total. Such
+// resources are not part of any cluster- or queue-level capacity, so they must be left out of
+// enqueue and queue quota checks; the DRA predicate decides whether the devices are available.
+// Resources that some node serves through a device plugin keep their normal accounting.
+// r is never mutated; when nothing is left out, r itself is returned.
+func (r *Resource) WithoutClusterDRADelegatedResources(total *Resource, resolver fwk.DeviceClassResolver) *Resource {
+	if r == nil || resolver == nil {
+		return r
+	}
+	var filtered *Resource
+	for name := range r.ScalarResources {
+		if total != nil && total.ScalarResources[name] > 0 {
+			continue
+		}
+		if !IsDRADelegatedResource(name, nil, resolver) {
+			continue
+		}
+		if filtered == nil {
+			filtered = r.Clone()
+		}
+		delete(filtered.ScalarResources, name)
+	}
+	if filtered == nil {
+		return r
+	}
+	return filtered
 }
