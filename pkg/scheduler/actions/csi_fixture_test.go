@@ -42,6 +42,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
 	"volcano.sh/volcano/pkg/scheduler/plugins/proportion"
+	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -65,6 +66,7 @@ type csiSetup struct {
 	va            bool
 	missingDriver bool
 	syncNodes     []string
+	jobCache      *unschedulable.JobCache
 	configure     func(*testing.T, *cache.SchedulerCache)
 }
 
@@ -109,6 +111,9 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 	t.Helper()
 	f := &csiFixture{ev: util.NewFakeEvictor(64), binder: util.NewFakeBinder(64)}
 	f.sc = cache.NewCustomMockSchedulerCache("volcano", f.binder, f.ev, &util.FakeStatusUpdater{}, nil, nil)
+	if s.jobCache != nil {
+		cache.WithUnschedulableJobCache(s.jobCache)(f.sc)
+	}
 	ctx := context.Background()
 	kc := f.sc.Client()
 	must := func(err error) {
@@ -203,7 +208,11 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 			plugins.ApplyPluginConfDefaults(&tiers[i].Plugins[j])
 		}
 	}
-	f.ssn = framework.OpenSession(f.sc, tiers, []conf.Configuration{{Name: "preempt", Arguments: map[string]interface{}{preempt.EnableTopologyAwarePreemptionKey: s.action == "topology-preempt"}}})
+	var opts []framework.SessionOption
+	if s.jobCache != nil {
+		opts = append(opts, framework.WithUnschedulableJobCache(s.jobCache))
+	}
+	f.ssn = framework.OpenSession(f.sc, tiers, []conf.Configuration{{Name: "preempt", Arguments: map[string]interface{}{preempt.EnableTopologyAwarePreemptionKey: s.action == "topology-preempt"}}}, opts...)
 	t.Cleanup(func() {
 		if f.ssn != nil {
 			framework.CloseSession(f.ssn)
