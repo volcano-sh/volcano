@@ -133,6 +133,52 @@ var _ = Describe("CSI volume scheduling", func() {
 		}, time.Minute, time.Second).Should(Equal(1), "reclaim should evict one CSI holder")
 	})
 
+	It("keeps CSI-constrained victims eligible for DRF preemption", func() {
+		drf := enableDRFPreemption()
+		defer drf.UndoChanged()
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
+		restore := setCSINodeLimit(node, 2)
+		defer restore()
+
+		_, err := ctx.Vcclient.SchedulingV1beta1().PodGroups(ctx.Namespace).Create(context.TODO(), &schedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "drf-low-pg"},
+			Spec: schedulingv1beta1.PodGroupSpec{
+				MinMember:         1,
+				Queue:             "default",
+				PriorityClassName: lowPriority,
+			},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		createPVC(ctx, "low-data-0", corev1.ReadWriteOnce)
+		createPVC(ctx, "low-data-1", corev1.ReadWriteOnce)
+		low0 := createPodWithAnnotations(ctx, "drf-low-0", "low-data-0", lowPriority, node, e2eutil.CPUResource("100m"), map[string]string{
+			schedulingv1beta1.KubeGroupNameAnnotationKey: "drf-low-pg",
+		})
+		low1 := createPodWithAnnotations(ctx, "drf-low-1", "low-data-1", lowPriority, node, e2eutil.CPUResource("100m"), map[string]string{
+			schedulingv1beta1.KubeGroupNameAnnotationKey: "drf-low-pg",
+		})
+		Expect(e2eutil.WaitPodReady(ctx, low0)).To(Succeed())
+		Expect(e2eutil.WaitPodReady(ctx, low1)).To(Succeed())
+
+		// Give drf-high more CPU than a single low pod so CPU-only DRF would reject
+		// victims (ls > rs), while CSI accounting makes ls == rs (1/2) and permits eviction.
+		createPVC(ctx, "high-data", corev1.ReadWriteOnce)
+		high := createPod(ctx, "drf-high", "high-data", highPriority, node, e2eutil.CPUResource("300m"))
+		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "DRF did not preempt the CSI-constrained victim")
+		Eventually(func() int {
+			gone := 0
+			for _, name := range []string{low0.Name, low1.Name} {
+				if podPhase(ctx, name) == "" {
+					gone++
+				}
+			}
+			return gone
+		}, time.Minute, time.Second).Should(Equal(1), "DRF preemption should evict one CSI holder")
+	})
+
 	DescribeTable("preempts a lower-priority pod only when preemption is enabled",
 		func(preemptorReq corev1.ResourceList) {
 			// Enqueue conflicts with preempt, so both phases run without it.
@@ -190,6 +236,53 @@ func setActions(edit func([]string) []string) *e2eutil.ConfigMapCase {
 	return cmc
 }
 
+// enableDRFPreemption removes enqueue (which conflicts with preempt) and places
+// drf with enablePreemptable=true in tier 0 so Session.Preemptable intersects
+// drf rather than short-circuiting after tier 0.
+func enableDRFPreemption() *e2eutil.ConfigMapCase {
+	cmc := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+	Expect(cmc.ChangeBy(func(data map[string]string) (bool, map[string]string) {
+		return e2eutil.ModifySchedulerConfig(data, func(sc *e2eutil.SchedulerConfiguration) bool {
+			changed := false
+			actions := strings.Join(remove(strings.Split(sc.Actions, ", "), "enqueue"), ", ")
+			if actions != sc.Actions {
+				sc.Actions = actions
+				changed = true
+			}
+			enabled := true
+			var drfOpt *e2eutil.PluginOption
+			for i := range sc.Tiers {
+				kept := sc.Tiers[i].Plugins[:0]
+				for _, plugin := range sc.Tiers[i].Plugins {
+					if plugin.Name == "drf" {
+						p := plugin
+						p.EnabledPreemptable = &enabled
+						drfOpt = &p
+						if i > 0 || plugin.EnabledPreemptable == nil || !*plugin.EnabledPreemptable {
+							changed = true
+						}
+						if i == 0 {
+							kept = append(kept, p)
+						}
+						continue
+					}
+					kept = append(kept, plugin)
+				}
+				sc.Tiers[i].Plugins = kept
+			}
+			if len(sc.Tiers) > 0 && !sc.Tiers[0].ContainsPlugin("drf") {
+				if drfOpt == nil {
+					drfOpt = &e2eutil.PluginOption{Name: "drf", EnabledPreemptable: &enabled}
+				}
+				sc.Tiers[0].Plugins = append(sc.Tiers[0].Plugins, *drfOpt)
+				changed = true
+			}
+			return changed
+		})
+	})).To(Succeed())
+	return cmc
+}
+
 func remove(actions []string, names ...string) []string {
 	kept := make([]string, 0, len(actions))
 	for _, a := range actions {
@@ -229,6 +322,10 @@ func createPodWithQueue(ctx *e2eutil.TestContext, name, claim, priorityClass, no
 	if queue != "" {
 		annotations[schedulingv1beta1.QueueNameAnnotationKey] = queue
 	}
+	return createPodWithAnnotations(ctx, name, claim, priorityClass, node, req, annotations)
+}
+
+func createPodWithAnnotations(ctx *e2eutil.TestContext, name, claim, priorityClass, node string, req corev1.ResourceList, annotations map[string]string) *corev1.Pod {
 	return e2eutil.CreatePod(ctx, e2eutil.PodSpec{
 		Name:                          name,
 		Req:                           req,

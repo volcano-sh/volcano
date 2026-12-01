@@ -38,6 +38,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins"
 	"volcano.sh/volcano/pkg/scheduler/plugins/conformance"
+	"volcano.sh/volcano/pkg/scheduler/plugins/drf"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
@@ -67,6 +68,7 @@ type csiSetup struct {
 	missingDriver bool
 	syncNodes     []string
 	jobCache      *unschedulable.JobCache
+	useDRF        bool
 	configure     func(*testing.T, *cache.SchedulerCache)
 }
 
@@ -190,7 +192,7 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 	f.sc.AddPodGroupV1beta1(util.BuildPodGroupWithPrio("target", csiTestNamespace, "q", min, nil, scheduling.PodGroupInqueue, "high"))
 	f.sc.AddPriorityClass(util.BuildPriorityClass("high", 100))
 	f.sc.AddPriorityClass(util.BuildPriorityClass("low", 10))
-	for name, builder := range map[string]framework.PluginBuilder{"priority": priority.New, "gang": gang.New, "conformance": conformance.New, "predicates": predicates.New, "proportion": proportion.New} {
+	for name, builder := range map[string]framework.PluginBuilder{"priority": priority.New, "gang": gang.New, "conformance": conformance.New, "predicates": predicates.New, "proportion": proportion.New, "drf": drf.New} {
 		framework.RegisterPluginBuilder(name, builder)
 	}
 	predicates.ResetVolumeBindingPluginForTest()
@@ -203,6 +205,9 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 		{Name: "proportion", EnabledQueueOrder: &on, EnabledAllocatable: &on, EnabledOverused: &on, EnabledReclaimable: &on},
 	}}}
 
+	if s.useDRF {
+		tiers[0].Plugins = append(tiers[0].Plugins, conf.PluginOption{Name: "drf", EnabledPreemptable: &on, EnabledJobOrder: &off})
+	}
 	for i := range tiers {
 		for j := range tiers[i].Plugins {
 			plugins.ApplyPluginConfDefaults(&tiers[i].Plugins[j])
