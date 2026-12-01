@@ -64,7 +64,9 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 	})
 
 	It("schedules pods sharing one PVC on a node whose limit is one volume", func() {
-		ctx = e2eutil.InitTestContext(e2eutil.Options{})
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
 		createPVC(ctx, "shared")
 
 		var pods []*corev1.Pod
@@ -123,6 +125,27 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 		high := createPod(ctx, "drf-high", "high-data", highPriority, node, corev1.ResourceList{})
 		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "DRF did not preempt the CSI-constrained victim")
 		Expect(e2eutil.WaitPodGone(ctx, low.Name, ctx.Namespace)).To(Succeed())
+	})
+
+	It("wakes a cached pod when the CSI limit is removed", func() {
+		withoutPreempt := setActions(func(actions []string) []string {
+			return remove(actions, "reclaim", "preempt")
+		})
+		defer withoutPreempt.UndoChanged()
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
+		createPVC(ctx, "cached-low-data")
+		low := createPod(ctx, "cached-low", "cached-low-data", lowPriority, node, e2eutil.CPUResource("100m"))
+		Expect(e2eutil.WaitPodReady(ctx, low)).To(Succeed())
+
+		createPVC(ctx, "cached-high-data")
+		high := createPod(ctx, "cached-high", "cached-high-data", highPriority, node, e2eutil.CPUResource("100m"))
+		Expect(e2eutil.WaitPodUnschedulable(ctx, ctx.Namespace, high.Name, time.Minute)).To(Succeed())
+
+		restore := removeCSINodeLimit(node)
+		defer restore()
+		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "CSI limit update did not wake the cached pod")
 	})
 
 	DescribeTable("preempts a lower-priority pod only when preemption is enabled",
@@ -271,6 +294,45 @@ func setCSINodeLimit(node string, count int32) func() {
 				originalAllocatable = csiNode.Spec.Drivers[i].Allocatable.DeepCopy()
 			}
 			updated.Spec.Drivers[i].Allocatable = &storagev1.VolumeNodeResources{Count: ptr.To(count)}
+			found = true
+		}
+	}
+	Expect(found).To(BeTrue(), "CSI hostpath driver is not registered on node %s", node)
+	_, err = e2eutil.KubeClient.StorageV1().CSINodes().Update(context.TODO(), updated, metav1.UpdateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	return func() {
+		Eventually(func() error {
+			current, getErr := e2eutil.KubeClient.StorageV1().CSINodes().Get(context.TODO(), node, metav1.GetOptions{})
+			if getErr != nil {
+				return getErr
+			}
+			for i := range current.Spec.Drivers {
+				if current.Spec.Drivers[i].Name == csiDriver {
+					if originalAllocatable == nil {
+						current.Spec.Drivers[i].Allocatable = nil
+					} else {
+						current.Spec.Drivers[i].Allocatable = originalAllocatable.DeepCopy()
+					}
+				}
+			}
+			_, updateErr := e2eutil.KubeClient.StorageV1().CSINodes().Update(context.TODO(), current, metav1.UpdateOptions{})
+			return updateErr
+		}, 30*time.Second, time.Second).Should(Succeed())
+	}
+}
+
+func removeCSINodeLimit(node string) func() {
+	csiNode, err := e2eutil.KubeClient.StorageV1().CSINodes().Get(context.TODO(), node, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	updated := csiNode.DeepCopy()
+	var originalAllocatable *storagev1.VolumeNodeResources
+	found := false
+	for i := range updated.Spec.Drivers {
+		if updated.Spec.Drivers[i].Name == csiDriver {
+			if updated.Spec.Drivers[i].Allocatable != nil {
+				originalAllocatable = updated.Spec.Drivers[i].Allocatable.DeepCopy()
+			}
+			updated.Spec.Drivers[i].Allocatable = nil
 			found = true
 		}
 	}

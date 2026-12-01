@@ -23,8 +23,12 @@ import (
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/ptr"
 
+	"volcano.sh/volcano/pkg/features"
 	"volcano.sh/volcano/pkg/scheduler/actions/allocate"
 	"volcano.sh/volcano/pkg/scheduler/actions/gangpreempt"
 	"volcano.sh/volcano/pkg/scheduler/actions/gangreclaim"
@@ -35,6 +39,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	policyutil "volcano.sh/volcano/pkg/scheduler/plugins/util"
+	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -128,39 +133,36 @@ func TestCSIPVCOnlyVictimNomination(t *testing.T) {
 }
 
 func TestCSIVictimPolicy(t *testing.T) {
-	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: reclaim.New().Name(), pods: []*v1.Pod{
-		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, "1"),
-	}})
-	f.run(reclaim.New())
-	require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must still participate in victim eligibility")
-	victims := 0
-	for _, name := range []string{"low-1", "low-2"} {
-		if f.task(name).Status == api.Releasing {
-			victims++
-		}
+	for _, tc := range []struct {
+		name   string
+		action framework.Action
+		drf    bool
+		cpu    string
+	}{
+		{name: "proportion reclaim", action: reclaim.New(), cpu: "1"},
+		{name: "DRF preemption", action: preempt.New(), drf: true, cpu: "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: tc.action.Name(), useDRF: tc.drf, pods: []*v1.Pod{
+				csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, tc.cpu),
+			}})
+			f.run(tc.action)
+			require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must still participate in victim eligibility")
+			victims := 0
+			for _, name := range []string{"low-1", "low-2"} {
+				if f.task(name).Status == api.Releasing {
+					victims++
+				}
+			}
+			require.Equal(t, 1, victims)
+			for _, job := range f.ssn.Jobs {
+				for _, task := range job.Tasks {
+					require.NotContains(t, task.Resreq.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver), "policy accounting must not reintroduce per-pod placement scalars")
+				}
+			}
+			require.NotContains(t, f.ssn.Nodes["n1"].Allocatable.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver))
+		})
 	}
-	require.Equal(t, 1, victims)
-	for _, job := range f.ssn.Jobs {
-		for _, task := range job.Tasks {
-			require.NotContains(t, task.Resreq.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver), "policy accounting must not reintroduce per-pod placement scalars")
-		}
-	}
-	require.NotContains(t, f.ssn.Nodes["n1"].Allocatable.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver))
-}
-
-func TestCSIDRFVictimPolicy(t *testing.T) {
-	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: "preempt", useDRF: true, pods: []*v1.Pod{
-		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, "3"),
-	}})
-	f.run(preempt.New())
-	require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must participate in DRF victim eligibility")
-	victims := 0
-	for _, name := range []string{"low-1", "low-2"} {
-		if f.task(name).Status == api.Releasing {
-			victims++
-		}
-	}
-	require.Equal(t, 1, victims)
 }
 
 func TestCSISharedVolumeIsNotQueueOveruse(t *testing.T) {
@@ -254,6 +256,46 @@ func TestCSIAllocationControls(t *testing.T) {
 			f := newCSIFixture(t, csiSetup{count: tc.limit, pods: pods, args: map[string]interface{}{predicates.NodeVolumeLimitsEnable: !tc.disabled}})
 			f.run(allocate.New())
 			require.Equal(t, tc.placed, f.countPlaced())
+		})
+	}
+}
+
+func TestCSILimitChangeWakesCachedJob(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.UnschedulableJobCache, true)
+	for _, change := range []string{"increase", "remove count", "remove allocatable", "unchanged", "decrease"} {
+		t.Run(change, func(t *testing.T) {
+			jc := unschedulable.NewJobCache(unschedulable.DefaultMaxSkipDuration)
+			f := newCSIFixture(t, csiSetup{count: ptr.To(int32(1)), jobCache: jc, pods: []*v1.Pod{
+				csiPod("low", "a", true, "1"), csiPod("high", "b", false, "1"),
+			}})
+			f.run(allocate.New())
+			job := f.ssn.Jobs[f.task("high").Job].Clone()
+			framework.CloseSession(f.ssn)
+			f.ssn = nil
+			require.NotEmpty(t, jc.CachedRejections(job), "the job must have a cached CSI rejection before the update")
+			inf := f.sc.SharedInformerFactory().Storage().V1().CSINodes()
+			old, err := inf.Lister().Get("n1")
+			require.NoError(t, err)
+			updated := old.DeepCopy()
+			switch change {
+			case "increase":
+				updated.Spec.Drivers[0].Allocatable.Count = ptr.To(int32(2))
+			case "remove count":
+				updated.Spec.Drivers[0].Allocatable.Count = nil
+			case "remove allocatable":
+				updated.Spec.Drivers[0].Allocatable = nil
+			case "decrease":
+				updated.Spec.Drivers[0].Allocatable.Count = ptr.To(int32(0))
+			}
+			require.NoError(t, inf.Informer().GetStore().Update(updated))
+			// No pod recreation, driver restart or unrelated node event should
+			// be necessary to invalidate this rejection.
+			jc.OnEvent(fwk.ClusterEvent{Resource: fwk.CSINode, ActionType: fwk.Update}, old, updated)
+			if change == "unchanged" || change == "decrease" {
+				require.NotEmpty(t, jc.CachedRejections(job))
+			} else {
+				require.Empty(t, jc.CachedRejections(job))
+			}
 		})
 	}
 }

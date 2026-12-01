@@ -322,7 +322,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			if !ok {
 				continue
 			}
-			ssn.AddHintProvider(name, &hintprovider.KubeHintProvider{Ext: ext})
+			provider := hintprovider.KubeHintProvider{Ext: ext}
+			if name == nodevolumelimits.CSIName {
+				ssn.AddHintProvider(name, &hintprovider.CSIHintProvider{KubeHintProvider: provider})
+			} else {
+				ssn.AddHintProvider(name, &provider)
+			}
 		}
 		// Volcano's built-in node resource predicate is not a wrapped Kubernetes plugin.
 		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{})
