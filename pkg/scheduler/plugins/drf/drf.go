@@ -106,7 +106,6 @@ func (attr *drfAttr) String() string {
 }
 
 type drfPlugin struct {
-	csi            *util.CSIPolicy
 	totalResource  *api.Resource
 	totalAllocated *api.Resource
 
@@ -187,8 +186,6 @@ func (drf *drfPlugin) compareQueues(root *hierarchicalNode, lqueue *api.QueueInf
 func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 	// Prepare scheduling data for this session.
 	drf.totalResource.Add(ssn.TotalResource)
-	drf.csi = util.NewCSIPolicy(ssn)
-	drf.totalResource.Add(drf.csi.Total)
 
 	klog.V(4).Infof("Total Allocatable %s", drf.totalResource)
 
@@ -203,7 +200,6 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 			if api.AllocatedStatus(status) {
 				for _, t := range tasks {
 					attr.allocated.Add(t.Resreq)
-					attr.allocated.Add(drf.csi.Add(t, string(job.UID), t.NodeName))
 				}
 			}
 		}
@@ -236,12 +232,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 				preemptor.Job)
 			return nil, util.Permit
 		}
-		csi := drf.csi.Clone()
-		node := preemptor.NodeName
-		if len(preemptees) > 0 {
-			node = preemptees[0].NodeName
-		}
-		lalloc := latt.allocated.Clone().Add(preemptor.Resreq).Add(csi.Additional(preemptor, string(preemptor.Job), node))
+		lalloc := latt.allocated.Clone().Add(preemptor.Resreq)
 		_, ls := drf.calculateShare(lalloc, drf.totalResource)
 
 		allocations := map[api.JobID]*api.Resource{}
@@ -256,7 +247,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 				}
 				allocations[preemptee.Job] = ratt.allocated.Clone()
 			}
-			ralloc := allocations[preemptee.Job].Sub(preemptee.Resreq.Clone().Add(csi.Remove(preemptee)))
+			ralloc := allocations[preemptee.Job].Sub(preemptee.Resreq)
 			_, rs := drf.calculateShare(ralloc, drf.totalResource)
 
 			if ls < rs || math.Abs(ls-rs) <= shareDelta {
@@ -291,7 +282,6 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 			// clone hdrf tree
 			totalAllocated := drf.totalAllocated.Clone()
 			root := drf.hierarchicalRoot.Clone(nil)
-			csi := drf.csi.Clone()
 
 			//  update reclaimer hdrf
 			ljob := ssn.Jobs[reclaimer.Job]
@@ -316,13 +306,8 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 			lattr := &drfAttr{
 				allocated: attr.allocated.Clone(),
 			}
-			node := reclaimer.NodeName
-			if len(reclaimees) > 0 {
-				node = reclaimees[0].NodeName
-			}
-			requested := reclaimer.Resreq.Clone().Add(csi.Additional(reclaimer, string(reclaimer.Job), node))
-			lattr.allocated.Add(requested)
-			totalAllocated.Add(requested)
+			lattr.allocated.Add(reclaimer.Resreq)
+			totalAllocated.Add(reclaimer.Resreq)
 			drf.updateShare(lattr)
 			drf.UpdateHierarchicalShare(root, totalAllocated, ljob, lattr, lqueue.Hierarchy, lqueue.Weights)
 
@@ -341,19 +326,19 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 				}
 
 				// update hdrf of reclaimee job
+				totalAllocated.Sub(preemptee.Resreq)
 				rjob = rjob.Clone()
 				attr := drf.jobAttrs[rjob.UID]
 				if attr == nil {
 					klog.V(4).Infof("[drf] Skip reclaimee <%s/%s>: job <%s> not found in jobAttrs",
 						preemptee.Namespace, preemptee.Name, rjob.UID)
+					totalAllocated.Add(preemptee.Resreq)
 					continue
 				}
 				rattr := &drfAttr{
 					allocated: attr.allocated.Clone(),
 				}
-				released := preemptee.Resreq.Clone().Add(csi.Remove(preemptee))
-				totalAllocated.Sub(released)
-				rattr.allocated.Sub(released)
+				rattr.allocated.Sub(preemptee.Resreq)
 				drf.updateShare(rattr)
 				drf.UpdateHierarchicalShare(root, totalAllocated, rjob, rattr, rqueue.Hierarchy, rqueue.Weights)
 
@@ -361,9 +346,8 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 				ret := drf.compareQueues(root, lqueue, rqueue)
 
 				// resume hdrf of reclaimee job
-				csi.Add(preemptee, string(preemptee.Job), preemptee.NodeName)
-				totalAllocated.Add(released)
-				rattr.allocated.Add(released)
+				totalAllocated.Add(preemptee.Resreq)
+				rattr.allocated.Add(preemptee.Resreq)
 				drf.updateShare(rattr)
 				drf.UpdateHierarchicalShare(root, totalAllocated, rjob, rattr, rqueue.Hierarchy, rqueue.Weights)
 
@@ -418,8 +402,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, event.Task.Job)
 				return
 			}
-			usage := event.Task.Resreq.Clone().Add(drf.csi.Add(event.Task, string(job.UID), event.Task.NodeName))
-			attr.allocated.Add(usage)
+			attr.allocated.Add(event.Task.Resreq)
 			drf.updateShare(attr)
 			if !ssn.IsJobTerminated(job.UID) {
 				metrics.UpdateJobShare(job.Namespace, job.Name, attr.share)
@@ -429,7 +412,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 			if hierarchyEnabled {
 				queue := ssn.Queues[job.Queue]
 				if queue != nil {
-					drf.totalAllocated.Add(usage)
+					drf.totalAllocated.Add(event.Task.Resreq)
 					drf.UpdateHierarchicalShare(drf.hierarchicalRoot, drf.totalAllocated, job, attr, queue.Hierarchy, queue.Weights)
 				}
 			}
@@ -450,8 +433,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, event.Task.Job)
 				return
 			}
-			usage := event.Task.Resreq.Clone().Add(drf.csi.Remove(event.Task))
-			attr.allocated.Sub(usage)
+			attr.allocated.Sub(event.Task.Resreq)
 			drf.updateShare(attr)
 			if !ssn.IsJobTerminated(job.UID) {
 				metrics.UpdateJobShare(job.Namespace, job.Name, attr.share)
@@ -461,7 +443,7 @@ func (drf *drfPlugin) OnSessionOpen(ssn *framework.Session) {
 			if hierarchyEnabled {
 				queue := ssn.Queues[job.Queue]
 				if queue != nil {
-					drf.totalAllocated.Sub(usage)
+					drf.totalAllocated.Sub(event.Task.Resreq)
 					drf.UpdateHierarchicalShare(drf.hierarchicalRoot, drf.totalAllocated, job, attr, queue.Hierarchy, queue.Weights)
 				}
 			}
@@ -504,17 +486,11 @@ func (drf *drfPlugin) buildHierarchy(root *hierarchicalNode, job *api.JobInfo, a
 		}
 	}
 
-	request := job.TotalRequest.Clone()
-	if drf.csi != nil {
-		for _, task := range job.Tasks {
-			request.Add(drf.csi.Demand(task))
-		}
-	}
 	child := &hierarchicalNode{
 		weight:    1,
 		attr:      attr,
 		hierarchy: string(job.UID),
-		request:   request,
+		request:   job.TotalRequest.Clone(),
 		children:  nil,
 	}
 	inode.children[string(job.UID)] = child
@@ -606,5 +582,4 @@ func (drf *drfPlugin) OnSessionClose(session *framework.Session) {
 	drf.totalResource = api.EmptyResource()
 	drf.totalAllocated = api.EmptyResource()
 	drf.jobAttrs = map[api.JobID]*drfAttr{}
-	drf.csi = nil
 }

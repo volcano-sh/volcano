@@ -38,12 +38,10 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins"
 	"volcano.sh/volcano/pkg/scheduler/plugins/conformance"
-	"volcano.sh/volcano/pkg/scheduler/plugins/drf"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
 	"volcano.sh/volcano/pkg/scheduler/plugins/proportion"
-	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -67,8 +65,6 @@ type csiSetup struct {
 	va            bool
 	missingDriver bool
 	syncNodes     []string
-	jobCache      *unschedulable.JobCache
-	useDRF        bool
 	configure     func(*testing.T, *cache.SchedulerCache)
 }
 
@@ -113,9 +109,6 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 	t.Helper()
 	f := &csiFixture{ev: util.NewFakeEvictor(64), binder: util.NewFakeBinder(64)}
 	f.sc = cache.NewCustomMockSchedulerCache("volcano", f.binder, f.ev, &util.FakeStatusUpdater{}, nil, nil)
-	if s.jobCache != nil {
-		cache.WithUnschedulableJobCache(s.jobCache)(f.sc)
-	}
 	ctx := context.Background()
 	kc := f.sc.Client()
 	must := func(err error) {
@@ -192,7 +185,7 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 	f.sc.AddPodGroupV1beta1(util.BuildPodGroupWithPrio("target", csiTestNamespace, "q", min, nil, scheduling.PodGroupInqueue, "high"))
 	f.sc.AddPriorityClass(util.BuildPriorityClass("high", 100))
 	f.sc.AddPriorityClass(util.BuildPriorityClass("low", 10))
-	for name, builder := range map[string]framework.PluginBuilder{"priority": priority.New, "gang": gang.New, "conformance": conformance.New, "predicates": predicates.New, "proportion": proportion.New, "drf": drf.New} {
+	for name, builder := range map[string]framework.PluginBuilder{"priority": priority.New, "gang": gang.New, "conformance": conformance.New, "predicates": predicates.New, "proportion": proportion.New} {
 		framework.RegisterPluginBuilder(name, builder)
 	}
 	predicates.ResetVolumeBindingPluginForTest()
@@ -205,19 +198,12 @@ func newCSIFixture(t *testing.T, s csiSetup) *csiFixture {
 		{Name: "proportion", EnabledQueueOrder: &on, EnabledAllocatable: &on, EnabledOverused: &on, EnabledReclaimable: &on},
 	}}}
 
-	if s.useDRF {
-		tiers[0].Plugins = append(tiers[0].Plugins, conf.PluginOption{Name: "drf", EnabledPreemptable: &on, EnabledJobOrder: &off})
-	}
 	for i := range tiers {
 		for j := range tiers[i].Plugins {
 			plugins.ApplyPluginConfDefaults(&tiers[i].Plugins[j])
 		}
 	}
-	var opts []framework.SessionOption
-	if s.jobCache != nil {
-		opts = append(opts, framework.WithUnschedulableJobCache(s.jobCache))
-	}
-	f.ssn = framework.OpenSession(f.sc, tiers, []conf.Configuration{{Name: "preempt", Arguments: map[string]interface{}{preempt.EnableTopologyAwarePreemptionKey: s.action == "topology-preempt"}}}, opts...)
+	f.ssn = framework.OpenSession(f.sc, tiers, []conf.Configuration{{Name: "preempt", Arguments: map[string]interface{}{preempt.EnableTopologyAwarePreemptionKey: s.action == "topology-preempt"}}})
 	t.Cleanup(func() {
 		if f.ssn != nil {
 			framework.CloseSession(f.ssn)

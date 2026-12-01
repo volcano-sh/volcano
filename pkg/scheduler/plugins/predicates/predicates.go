@@ -97,9 +97,6 @@ var (
 	volumeBindingPluginInstance *volumebinding.VolumeBinding
 	volumeBindingPluginOnce     sync.Once
 
-	// nodeVolumeLimitsDisabledWarning logs once per process, since sessions open every scheduling cycle.
-	nodeVolumeLimitsDisabledWarning sync.Once
-
 	dynamicResourceAllocationPlugins = map[informers.SharedInformerFactory]*dynamicresources.DynamicResources{}
 )
 
@@ -325,12 +322,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			if !ok {
 				continue
 			}
-			provider := hintprovider.KubeHintProvider{Ext: ext}
-			if name == nodevolumelimits.CSIName {
-				ssn.AddHintProvider(name, &hintprovider.CSIHintProvider{KubeHintProvider: provider})
-			} else {
-				ssn.AddHintProvider(name, &provider)
-			}
+			ssn.AddHintProvider(name, &hintprovider.KubeHintProvider{Ext: ext})
 		}
 		// Volcano's built-in node resource predicate is not a wrapped Kubernetes plugin.
 		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{})
@@ -581,10 +573,6 @@ func (pp *PredicatesPlugin) InitPlugin() {
 		} else {
 			klog.Errorf("Failed to init %s plugin %v", nodevolumelimits.CSIName, err)
 		}
-	} else {
-		nodeVolumeLimitsDisabledWarning.Do(func() {
-			klog.Warningf("%s is disabled: CSI volume attach limits are not enforced by the scheduler", NodeVolumeLimitsEnable)
-		})
 	}
 	// 7. VolumeZone
 	if pp.enabledPredicates.volumeZoneEnable {
