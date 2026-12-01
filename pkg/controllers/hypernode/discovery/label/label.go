@@ -311,16 +311,24 @@ func (l *labelDiscoverer) work() {
 			return
 		}
 
-		func() {
+		// Only a result delivered on outputCh is acknowledged through ResultSynced.
+		// If discovery failed before sending, waiting on completedCh would block the
+		// worker forever and the rate-limited retry below would never run.
+		sent := func() bool {
 			defer l.queue.Done(key)
-			if err := l.discovery(); err != nil {
+			sent, err := l.discovery()
+			if err != nil {
 				klog.ErrorS(err, "Error discover HyperNode")
 				l.queue.AddRateLimited(key)
-				return
+				return sent
 			}
 
 			l.queue.Forget(key)
+			return sent
 		}()
+		if !sent {
+			continue
+		}
 		select {
 		case <-l.completedCh:
 		case <-l.stopCh:
@@ -334,14 +342,17 @@ func (l *labelDiscoverer) enqueue() {
 	l.queue.AddAfter("update", 1000*time.Microsecond)
 }
 
-func (l *labelDiscoverer) discovery() error {
+// discovery runs one full discovery round. The returned bool reports whether a
+// result was delivered on outputCh, which is the only case in which the manager
+// will call ResultSynced and the caller may wait for that acknowledgement.
+func (l *labelDiscoverer) discovery() (bool, error) {
 	klog.InfoS("Started label based hyperNode auto discovery")
 
 	// Generate hyperNode information based on label information
 	hyperNodeInfoMap, err := l.generateHyperNodeInfo()
 	if err != nil {
 		klog.Errorf("Cannot get generateHyperNodeInfo, error is %v", err)
-		return err
+		return false, err
 	}
 
 	// create HyperNodes
@@ -351,11 +362,11 @@ func (l *labelDiscoverer) discovery() error {
 	select {
 	case l.outputCh <- hyperNodes:
 	case <-l.stopCh:
-		return nil
+		return false, nil
 	}
 
 	klog.InfoS("End label based hyperNode auto discovery")
-	return err
+	return true, nil
 }
 
 // buildHyperNodes create HyperNodes
