@@ -402,6 +402,18 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 		}
 
+		if pp.enabledPredicates.nodeVolumeLimitsEnable && !handleSkipPredicatePlugin(cycleState, nodevolumelimits.CSIName) {
+			filter, exists := pp.FilterPlugins[nodevolumelimits.CSIName]
+			if !exists {
+				return fmt.Errorf("%s plugin is unavailable during preemption simulation", nodevolumelimits.CSIName)
+			}
+			// Use the simulated pod set: the session snapshot still contains
+			// victims removed only from this topology-aware preemption trial.
+			if status := filter.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
+				return fmt.Errorf("%s failed on node %s: %w", nodevolumelimits.CSIName, node.Name, status.AsError())
+			}
+		}
+
 		// Device-aware check: use FilterNode (pure read, no side effects) so that
 		// the topology-aware preemption dry-run correctly accounts for device
 		// availability after simulated victim removals.
