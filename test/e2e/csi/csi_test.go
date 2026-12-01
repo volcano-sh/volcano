@@ -109,6 +109,22 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 		}, time.Minute, time.Second).Should(Equal(1), "reclaim should evict one CSI holder")
 	})
 
+	It("keeps CSI-constrained victims eligible for DRF preemption", func() {
+		drf := setPluginPreemptable("drf")
+		defer drf.UndoChanged()
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
+		createPVC(ctx, "low-data")
+		low := createPod(ctx, "drf-low", "low-data", lowPriority, node, e2eutil.CPUResource("100m"))
+		Expect(e2eutil.WaitPodReady(ctx, low)).To(Succeed())
+
+		createPVC(ctx, "high-data")
+		high := createPod(ctx, "drf-high", "high-data", highPriority, node, corev1.ResourceList{})
+		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "DRF did not preempt the CSI-constrained victim")
+		Expect(e2eutil.WaitPodGone(ctx, low.Name, ctx.Namespace)).To(Succeed())
+	})
+
 	DescribeTable("preempts a lower-priority pod only when preemption is enabled",
 		func(preemptorReq corev1.ResourceList) {
 			// Enqueue conflicts with preempt, so both phases run without it.
@@ -161,6 +177,27 @@ func setActions(edit func([]string) []string) *e2eutil.ConfigMapCase {
 			}
 			sc.Actions = actions
 			return true
+		})
+	})).To(Succeed())
+	return cmc
+}
+
+func setPluginPreemptable(name string) *e2eutil.ConfigMapCase {
+	cmc := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+	Expect(cmc.ChangeBy(func(data map[string]string) (bool, map[string]string) {
+		return e2eutil.ModifySchedulerConfig(data, func(sc *e2eutil.SchedulerConfiguration) bool {
+			changed := false
+			enabled := true
+			for i := range sc.Tiers {
+				for j := range sc.Tiers[i].Plugins {
+					plugin := &sc.Tiers[i].Plugins[j]
+					if plugin.Name == name && (plugin.EnabledPreemptable == nil || !*plugin.EnabledPreemptable) {
+						plugin.EnabledPreemptable = &enabled
+						changed = true
+					}
+				}
+			}
+			return changed
 		})
 	})).To(Succeed())
 	return cmc

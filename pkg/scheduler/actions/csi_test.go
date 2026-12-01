@@ -148,6 +148,21 @@ func TestCSIVictimPolicy(t *testing.T) {
 	require.NotContains(t, f.ssn.Nodes["n1"].Allocatable.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver))
 }
 
+func TestCSIDRFVictimPolicy(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: "preempt", useDRF: true, pods: []*v1.Pod{
+		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, "3"),
+	}})
+	f.run(preempt.New())
+	require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must participate in DRF victim eligibility")
+	victims := 0
+	for _, name := range []string{"low-1", "low-2"} {
+		if f.task(name).Status == api.Releasing {
+			victims++
+		}
+	}
+	require.Equal(t, 1, victims)
+}
+
 func TestCSISharedVolumeIsNotQueueOveruse(t *testing.T) {
 	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: "reclaim", pods: []*v1.Pod{
 		csiPod("low-1", "a", true, "1"), csiPod("low-2", "a", true, "1"), csiPod("high", "b", false, "1"),
