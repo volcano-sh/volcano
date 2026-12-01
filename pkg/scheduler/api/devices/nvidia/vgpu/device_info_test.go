@@ -17,9 +17,13 @@ limitations under the License.
 package vgpu
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -164,6 +168,46 @@ func TestAddResource(t *testing.T) {
 				t.Errorf("expected pod added: %v, got: %v", tc.wantAdded, found)
 			}
 		})
+	}
+}
+
+func TestResetDeviceMetricsOnlyClearsTargetGPU(t *testing.T) {
+	devices := makeGPUDevices("pod-metrics-node", 2, 32768, 4)
+	target, other := devices.Device[0], devices.Device[1]
+	target.UUID, other.UUID = "GPU-metrics-reset", "GPU-metrics-keep"
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(VGPUPodMemoryAllocated, VGPUPodCoreAllocated)
+	addPod := func(card *GPUDevice, name string) {
+		t.Helper()
+		pod := makeVGPUPod(name, "default", name, 1024, false, "")
+		pod.Annotations[AssignedIDsAnnotations] = card.UUID + ",NVIDIA,1024,25:"
+		before := testutil.CollectAndCount(registry)
+		devices.AddResource(pod)
+		t.Cleanup(func() {
+			devices.SubResource(pod)
+			for _, gauge := range []*prometheus.GaugeVec{
+				VGPUDevicesMemoryTotal, VGPUDevicesSharedNumber, VGPUDevicesAllocatedMemory, VGPUDevicesAllocatedCores,
+			} {
+				gauge.DeleteLabelValues(card.UUID, devices.Name)
+			}
+		})
+		if got := testutil.CollectAndCount(registry) - before; got != 2 {
+			t.Fatalf("pod %s added %d series, want one for memory and one for cores", name, got)
+		}
+	}
+
+	addPod(other, "resident")
+	withoutTarget, err := testutil.GatherAndFormat(registry, expfmt.TypeTextPlain,
+		"volcano_vgpu_device_memory_allocation_for_a_certain_pod",
+		"volcano_vgpu_device_core_allocation_for_a_certain_pod",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addPod(target, "worker")
+	ResetDeviceMetrics(target.UUID, devices.Name, float64(target.Memory))
+	if err := testutil.GatherAndCompare(registry, bytes.NewReader(withoutTarget)); err != nil {
+		t.Fatal(err)
 	}
 }
 
