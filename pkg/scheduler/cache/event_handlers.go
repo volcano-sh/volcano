@@ -335,7 +335,30 @@ func (sc *SchedulerCache) syncTask(oldTask *schedulingapi.TaskInfo) error {
 
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
+
+	if job, found := sc.Jobs[oldTask.Job]; found {
+		if currentTask, exists := job.Tasks[oldTask.UID]; exists && currentTask != nil && currentTask.Pod != nil && newTask.Pod != nil {
+			if isStaleResourceVersion(currentTask.Pod.ResourceVersion, newTask.Pod.ResourceVersion) {
+				klog.V(3).Infof("Skip stale syncTask for Pod <%v/%v>: cached resourceVersion %s is newer than fetched %s",
+					oldTask.Namespace, oldTask.Name, currentTask.Pod.ResourceVersion, newTask.Pod.ResourceVersion)
+				return nil
+			}
+		}
+	}
+
 	return sc.updateTask(oldTask, newTask)
+}
+
+func isStaleResourceVersion(currentRV, candidateRV string) bool {
+	if currentRV == "" || candidateRV == "" || currentRV == candidateRV {
+		return false
+	}
+	curVal, curErr := strconv.ParseUint(currentRV, 10, 64)
+	candVal, candErr := strconv.ParseUint(candidateRV, 10, 64)
+	if curErr == nil && candErr == nil {
+		return candVal < curVal
+	}
+	return false
 }
 
 func (sc *SchedulerCache) updateTask(oldTask, newTask *schedulingapi.TaskInfo) error {
