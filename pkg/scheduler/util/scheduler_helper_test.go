@@ -24,8 +24,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
+	"k8s.io/klog/v2/ktesting"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -707,4 +713,69 @@ func TestSelectBestHyperNodeAndScore(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateVictims(t *testing.T) {
+	const extendedGPU = "example.com/gpu"
+	gpuRequest := api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: extendedGPU, Value: "1"})
+	draOnlyNode := BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)
+
+	tests := []struct {
+		name      string
+		mapped    []v1.ResourceName
+		preemptor v1.ResourceList
+		wantErr   bool
+	}{
+		{
+			name:      "victim frees enough CPU for a preemptor whose extended resource is delegated to DRA",
+			mapped:    []v1.ResourceName{extendedGPU},
+			preemptor: gpuRequest,
+		},
+		{
+			name:      "extended resource without a DeviceClass mapping cannot be freed by victims",
+			preemptor: gpuRequest,
+			wantErr:   true,
+		},
+		{
+			name:      "victim does not free enough CPU",
+			mapped:    []v1.ResourceName{extendedGPU},
+			preemptor: api.BuildResourceList("3", "2Gi", api.ScalarResource{Name: extendedGPU, Value: "1"}),
+			wantErr:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newTestDRAResolver(t, tt.mapped...)
+			node := api.NewNodeInfo(draOnlyNode)
+			node.SetDRAExtendedResourceResolver(resolver)
+			victim := api.NewTaskInfo(BuildPod("c1", "victim", "n1", v1.PodRunning, gpuRequest, "pg1", nil, nil))
+			if err := node.AddTask(victim); err != nil {
+				t.Fatalf("AddTask() unexpected error: %v", err)
+			}
+			preemptor := api.NewTaskInfo(BuildPod("c1", "preemptor", "", v1.PodPending, tt.preemptor, "pg2", nil, nil))
+
+			err := ValidateVictims(preemptor, node, []*api.TaskInfo{node.Tasks[api.PodKey(victim.Pod)]}, resolver)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// newTestDRAResolver returns the DeviceClass resolver used by the DRA manager, populated with one
+// DeviceClass per extended resource name in mapped.
+func newTestDRAResolver(t *testing.T, mapped ...v1.ResourceName) fwk.DeviceClassResolver {
+	logger, _ := ktesting.NewTestContext(t)
+	resolver := extendedresourcecache.NewExtendedResourceCache(logger)
+	for _, name := range mapped {
+		resourceName := string(name)
+		resolver.OnAdd(&resourceapi.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "class-" + resourceName},
+			Spec:       resourceapi.DeviceClassSpec{ExtendedResourceName: &resourceName},
+		}, true)
+	}
+	return resolver
 }

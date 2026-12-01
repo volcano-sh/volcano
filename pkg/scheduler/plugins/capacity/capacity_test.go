@@ -30,6 +30,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
+	"k8s.io/utils/ptr"
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
@@ -1620,10 +1621,21 @@ func TestCapacityPluginDRA(t *testing.T) {
 	if err := utilfeature.DefaultMutableFeatureGate.Set(fmt.Sprintf("%s=true", kubefeatures.DynamicResourceAllocation)); err != nil {
 		t.Fatal(err)
 	}
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DRAExtendedResource, true)
 
 	plugins := map[string]framework.PluginBuilder{PluginName: New}
 	trueValue := true
 	actions := []framework.Action{enqueue.New(), allocate.New()}
+
+	// KEP-5004: extendedGPU is not advertised by any node; a DeviceClass maps it to DRA devices.
+	const extendedGPU = "example.com/gpu"
+	extendedGPUClass := util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{
+		{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}},
+	}, nil)
+	extendedGPUClass.Spec.ExtendedResourceName = ptr.To(extendedGPU)
+	extendedGPURequest := api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: extendedGPU, Value: "1"})
+	p6 := util.BuildPod("ns1", "p6", "", corev1.PodPending, extendedGPURequest, "p6-pg", nil, nil)
+	pg6 := util.BuildPodGroupWithMinResources("p6-pg", "ns1", "q6", 1, nil, extendedGPURequest, schedulingv1beta1.PodGroupPending)
 
 	buildDRAQueue := func(name string, capability map[string]int64) *schedulingv1beta1.Queue {
 		queue := util.BuildQueueWithResourcesQuantity(name, nil, nil)
@@ -1752,6 +1764,17 @@ func TestCapacityPluginDRA(t *testing.T) {
 			Nodes:          []*corev1.Node{n1},
 			ResourceClaims: []*resourcev1.ResourceClaim{c5_1},
 			ExpectBindsNum: 0,
+		},
+		{
+			Name:           "Case 6: Job requesting an extended resource backed by a DeviceClass is enqueued and allocated",
+			Plugins:        plugins,
+			Pods:           []*corev1.Pod{p6},
+			PodGroups:      []*schedulingv1beta1.PodGroup{pg6},
+			Queues:         []*schedulingv1beta1.Queue{buildDRAQueue("q6", nil)},
+			Nodes:          []*corev1.Node{n1},
+			DeviceClasses:  []*resourcev1.DeviceClass{extendedGPUClass},
+			ExpectBindsNum: 1,
+			ExpectBindMap:  map[string]string{"ns1/p6": "n1"},
 		},
 	}
 

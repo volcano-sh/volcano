@@ -26,6 +26,7 @@ import (
 	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -628,6 +629,78 @@ var _ = ginkgo.Describe("DRA E2E Test", func() {
 			}
 		})
 	}
+
+	// KEP-5004: a pod requests an extended resource that no node advertises but a
+	// DeviceClass maps to DRA devices. The scheduler must create the special claim
+	// in PreBind and record it in pod.status.extendedResourceClaimStatus.
+	extendedResourceTests := func() {
+		nodes := drautils.NewNodes(f, 1, 1)
+		driver := drautils.NewDriver(f, nodes, drautils.DriverResources(1))
+		b := newBuilder(f, driver)
+
+		// waitForExtendedResourceClaim waits for the pod to run and returns the
+		// claim that the scheduler created for its extended resource request.
+		waitForExtendedResourceClaim := func(ctx context.Context, pod *v1.Pod) *resourceapi.ResourceClaim {
+			ginkgo.GinkgoHelper()
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, f.ClientSet, pod), "start pod")
+			current, err := f.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			gomega.Expect(current.Spec.ResourceClaims).To(gomega.BeEmpty())
+			gomega.Expect(current.Status.ExtendedResourceClaimStatus).NotTo(gomega.BeNil(), "extendedResourceClaimStatus must be set")
+			claimName := current.Status.ExtendedResourceClaimStatus.ResourceClaimName
+			gomega.Expect(claimName).NotTo(gomega.BeEmpty())
+
+			claim, err := f.ClientSet.ResourceV1().ResourceClaims(pod.Namespace).Get(ctx, claimName, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			gomega.Expect(claim.Status.Allocation).NotTo(gomega.BeNil(), "claim must be allocated")
+			gomega.Expect(claim.Status.Allocation.Devices.Results).To(gomega.HaveLen(1), "claim must have one allocated device")
+			gomega.Expect(claim.Status.Allocation.Devices.Results[0].Driver).To(gomega.Equal(driver.Name), "device must come from the DRA driver")
+			gomega.Expect(nodes.NodeNames).To(gomega.ContainElement(current.Spec.NodeName), "pod must run on the DRA node")
+			gomega.Expect(claim.Status.ReservedFor).To(gomega.ContainElement(gomega.HaveField("UID", current.UID)), "claim must be reserved for the pod")
+			return claim
+		}
+
+		ginkgo.It("runs a pod that requests only a DRA-backed extended resource and deletes its claim afterwards", func(ctx context.Context) {
+			pod := b.podExtendedResource(b.extendedResourceName(), 1)
+			b.create(ctx, b.extendedResourceClass(), pod)
+			claim := waitForExtendedResourceClaim(ctx, pod)
+
+			ginkgo.By(fmt.Sprintf("deleting pod %s", klog.KObj(pod)))
+			framework.ExpectNoError(f.ClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}))
+			ginkgo.By("waiting for the extended resource claim to be deleted")
+			gomega.Eventually(ctx, func(ctx context.Context) error {
+				_, err := f.ClientSet.ResourceV1().ResourceClaims(pod.Namespace).Get(ctx, claim.Name, metav1.GetOptions{})
+				return err
+			}).WithTimeout(f.Timeouts.PodDelete).Should(gomega.MatchError(apierrors.IsNotFound, "IsNotFound"))
+		})
+
+		ginkgo.It("retries pod scheduling after creating the device class that maps the extended resource", func(ctx context.Context) {
+			pod := b.podExtendedResource(b.extendedResourceName(), 1)
+			b.create(ctx, pod)
+			framework.ExpectNoError(e2epod.WaitForPodNameUnschedulableInNamespace(ctx, f.ClientSet, pod.Name, pod.Namespace))
+
+			b.create(ctx, b.extendedResourceClass())
+			waitForExtendedResourceClaim(ctx, pod)
+		})
+
+		ginkgo.It("does not schedule more extended resource pods than there are devices", func(ctx context.Context) {
+			first := b.podExtendedResource(b.extendedResourceName(), 1)
+			second := b.podExtendedResource(b.extendedResourceName(), 1)
+			b.create(ctx, b.extendedResourceClass(), first)
+			waitForExtendedResourceClaim(ctx, first)
+
+			b.create(ctx, second)
+			framework.ExpectNoError(e2epod.WaitForPodNameUnschedulableInNamespace(ctx, f.ClientSet, second.Name, second.Namespace))
+
+			ginkgo.By("freeing the device")
+			framework.ExpectNoError(f.ClientSet.CoreV1().Pods(first.Namespace).Delete(ctx, first.Name, metav1.DeleteOptions{}))
+			waitForExtendedResourceClaim(ctx, second)
+		})
+	}
+
+	ginkgo.Context("with DRA extended resources", func() {
+		extendedResourceTests()
+	})
 
 	ginkgo.Context("on single node", func() {
 		singleNodeTests()

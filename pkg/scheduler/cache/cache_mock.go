@@ -27,6 +27,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -203,5 +204,7 @@ func (sc *SchedulerCache) initMockInformers() {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
+		sc.draExtendedResourceResolver = schedulingapi.DRAExtendedResourceResolver(sc.sharedDRAManager)
+		sc.registerDeviceClassEventHandler(map[string]cache.ResourceEventHandlerRegistration{}, informerFactory.Resource().V1().DeviceClasses().Informer())
 	}
 }

@@ -1171,6 +1171,10 @@ func TestSchedulerCache_SyncNode(t *testing.T) {
 				sc.nodeInformer.Informer().GetIndexer().Add(node)
 			}
 			sc.nodeSelectorLabels = tt.nodeSelector
+			// Nodes created by the cache share its DRA extended resource resolver.
+			for _, ni := range tt.expectedNodes {
+				ni.SetDRAExtendedResourceResolver(sc.draExtendedResourceResolver)
+			}
 
 			if err := sc.SyncNode(tt.nodeName); (err != nil) != tt.wantErr {
 				t.Errorf("SyncNode() error = %v, wantErr %v", err, tt.wantErr)

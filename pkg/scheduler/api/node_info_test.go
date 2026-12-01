@@ -504,3 +504,71 @@ func TestNodeInfoClonePreservesUnassignedNumaPods(t *testing.T) {
 		t.Errorf("Clone mutation leaked back into original: %v", ni.UnassignedNumaPods)
 	}
 }
+
+// TestNodeInfoAddRemoveTaskWithDRAExtendedResource covers KEP-5004 accounting: an extended resource
+// that is delegated to DRA on a node (no allocatable, mapped by a DeviceClass) is not charged to the
+// node's Idle/Used/Releasing/Pipelined, while the task stored on the node keeps its full request.
+func TestNodeInfoAddRemoveTaskWithDRAExtendedResource(t *testing.T) {
+	gpuRequest := BuildResourceList("1", "1Gi", ScalarResource{Name: string(testGPU), Value: "1"})
+	nodeResources := BuildResourceList("4", "8Gi", ScalarResource{Name: "pods", Value: "10"})
+
+	tests := []struct {
+		name    string
+		mapped  []v1.ResourceName
+		status  TaskStatus
+		wantErr bool
+	}{
+		{name: "Binding task is added without error", mapped: []v1.ResourceName{testGPU}, status: Binding},
+		{name: "Allocated task does not make Idle negative", mapped: []v1.ResourceName{testGPU}, status: Allocated},
+		{name: "Pipelined task is not charged to Pipelined", mapped: []v1.ResourceName{testGPU}, status: Pipelined},
+		{name: "Releasing task is not charged to Releasing", mapped: []v1.ResourceName{testGPU}, status: Releasing},
+		{name: "without a DeviceClass mapping a Binding task is rejected", status: Binding, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ni := NewNodeInfo(buildNode("n1", nil, nodeResources))
+			ni.SetDRAExtendedResourceResolver(newTestDRAResolver(t, tt.mapped...))
+			idleBefore, usedBefore := ni.Idle.Clone(), ni.Used.Clone()
+			releasingBefore, pipelinedBefore := ni.Releasing.Clone(), ni.Pipelined.Clone()
+
+			task := NewTaskInfo(buildPod("c1", "p1", "", v1.PodPending, gpuRequest, []metav1.OwnerReference{}, map[string]string{}))
+			task.Status = tt.status
+
+			err := ni.AddTask(task)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("AddTask() expected an error for an unmapped extended resource, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("AddTask() unexpected error: %v", err)
+			}
+			for name, res := range map[string]*Resource{"Idle": ni.Idle, "Used": ni.Used, "Releasing": ni.Releasing, "Pipelined": ni.Pipelined} {
+				if _, ok := res.ScalarResources[testGPU]; ok {
+					t.Errorf("%s must not account the DRA-delegated %s, got %s", name, testGPU, res)
+				}
+			}
+			// Tasks stored on the node are used as preemption and reclaim victims, so they keep the full request.
+			if stored := ni.Tasks[PodKey(task.Pod)]; !NewResource(gpuRequest).Equal(stored.Resreq, Zero) {
+				t.Errorf("the task stored on the node must keep its full request, got %s", stored.Resreq)
+			}
+			if clone := ni.Clone(); !clone.Idle.Equal(ni.Idle, Zero) || !clone.Used.Equal(ni.Used, Zero) {
+				t.Errorf("Clone must keep the DRA-aware accounting, got idle %s used %s, want idle %s used %s", clone.Idle, clone.Used, ni.Idle, ni.Used)
+			}
+
+			ni.RemoveTask(task)
+			for name, pair := range map[string][2]*Resource{
+				"Idle":      {ni.Idle, idleBefore},
+				"Used":      {ni.Used, usedBefore},
+				"Releasing": {ni.Releasing, releasingBefore},
+				"Pipelined": {ni.Pipelined, pipelinedBefore},
+			} {
+				if !pair[0].Equal(pair[1], Zero) {
+					t.Errorf("RemoveTask must restore %s exactly, got %s want %s", name, pair[0], pair[1])
+				}
+			}
+		})
+	}
+}
