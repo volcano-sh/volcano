@@ -276,6 +276,9 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				klog.Errorf("predicates, remove pod %s/%s from node [%s] error: %v", pod.Namespace, pod.Name, nodeName, err)
 				return
 			}
+			if snapshot, ok := pp.Handle.SnapshotSharedLister().(*k8s.Snapshot); ok {
+				snapshot.UpdateNodeAffinityLists(nodeName)
+			}
 			klog.V(4).Infof("predicates, update pod %s/%s deallocate from node [%s]", pod.Namespace, pod.Name, nodeName)
 		},
 	})
@@ -869,6 +872,9 @@ func (pp *PredicatesPlugin) onAllocate(ssn *framework.Session, event *framework.
 	// and we can't fix the validation for backwards compatibility.
 	podInfo, _ := k8sframework.NewPodInfo(pod)
 	node.AddPodInfo(podInfo)
+	if snapshot, ok := pp.Handle.SnapshotSharedLister().(*k8s.Snapshot); ok {
+		snapshot.UpdateNodeAffinityLists(nodeName)
+	}
 	klog.V(4).Infof("predicates, update pod %s/%s allocate to node [%s]", pod.Namespace, pod.Name, nodeName)
 }
 

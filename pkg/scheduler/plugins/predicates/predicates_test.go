@@ -432,6 +432,91 @@ func TestPodAntiAffinity(t *testing.T) {
 	}
 }
 
+func TestInSessionRequiredAntiAffinityUpdates(t *testing.T) {
+	tests := []struct {
+		name     string
+		pipeline bool
+		evict    bool
+	}{
+		{name: "allocate and discard"},
+		{name: "pipeline and discard", pipeline: true},
+		{name: "evict and restore", evict: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			node := util.BuildNode("node-1", api.BuildResourceList("4", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), map[string]string{apiv1.LabelHostname: "node-1"})
+			owner := util.BuildPod("ns", "owner", "", apiv1.PodPending, api.BuildResourceList("1", "1Mi"), "pg", nil, nil)
+			owner.Spec.Affinity = &apiv1.Affinity{PodAntiAffinity: &apiv1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []apiv1.PodAffinityTerm{{
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "target"}},
+					TopologyKey:   apiv1.LabelHostname,
+				}},
+			}}
+			if test.evict {
+				owner.Spec.NodeName = node.Name
+				owner.Status.Phase = apiv1.PodRunning
+			}
+			target := util.BuildPod("ns", "target", "", apiv1.PodPending, api.BuildResourceList("1", "1Mi"), "pg", map[string]string{"role": "target"}, nil)
+			var plugin *PredicatesPlugin
+			enabled := true
+			env := uthelper.TestCommonStruct{
+				Plugins: map[string]framework.PluginBuilder{PluginName: func(args framework.Arguments) framework.Plugin {
+					plugin = New(args).(*PredicatesPlugin)
+					return plugin
+				}},
+				Pods: []*apiv1.Pod{owner, target}, Nodes: []*apiv1.Node{node},
+				PodGroups: []*schedulingv1beta1.PodGroup{util.BuildPodGroup("pg", "ns", "q", 2, nil, schedulingv1beta1.PodGroupInqueue)},
+				Queues:    []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+			}
+			ssn := env.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{{Name: PluginName, EnabledPredicate: &enabled}}}}, nil)
+			defer env.Close()
+			job := ssn.Jobs["ns/pg"]
+			ownerTask, targetTask := job.Tasks[api.TaskID(owner.UID)], job.Tasks[api.TaskID(target.UID)]
+			if !assert.NotNil(t, ownerTask) || !assert.NotNil(t, targetTask) {
+				return
+			}
+			check := func(rejected bool) {
+				// Each check represents a new scheduling attempt against the updated snapshot.
+				state := schedframework.NewCycleState()
+				nodes, err := plugin.Handle.SnapshotSharedLister().NodeInfos().List()
+				if !assert.NoError(t, err) || !assert.NoError(t, plugin.PrePredicate(targetTask, state, nodes)) {
+					return
+				}
+				err = plugin.Predicate(targetTask, ssn.Nodes[node.Name], state)
+				if rejected {
+					assert.ErrorContains(t, err, "anti-affinity")
+				} else {
+					assert.NoError(t, err)
+				}
+				list, err := plugin.Handle.SnapshotSharedLister().NodeInfos().HavePodsWithRequiredAntiAffinityList()
+				assert.NoError(t, err)
+				if rejected {
+					assert.Len(t, list, 1)
+				} else {
+					assert.Empty(t, list)
+				}
+			}
+			check(test.evict)
+			stmt := framework.NewStatement(ssn)
+			switch {
+			case test.evict:
+				stmt.Evict(ownerTask, "test restore")
+			case test.pipeline:
+				if !assert.NoError(t, ssn.PrePredicateFn(ownerTask)) || !assert.NoError(t, stmt.Pipeline(ownerTask, node.Name, false)) {
+					return
+				}
+			default:
+				if !assert.NoError(t, ssn.PrePredicateFn(ownerTask)) || !assert.NoError(t, stmt.Allocate(ownerTask, ssn.Nodes[node.Name])) {
+					return
+				}
+			}
+			check(!test.evict)
+			stmt.Discard()
+			check(test.evict)
+		})
+	}
+}
+
 func TestSetUpDynamicResourcesArgs_Default(t *testing.T) {
 	dra := defaultDynamicResourcesArgs()
 	setUpDynamicResourcesArgs(dra, nil)
