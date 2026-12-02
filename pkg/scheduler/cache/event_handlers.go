@@ -168,6 +168,18 @@ func (sc *SchedulerCache) syncTask(oldTask *schedulingapi.TaskInfo) error {
 
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
+
+	// Reject stale resync results: if the cache has already moved past the
+	// snapshot this resync was based on, a newer informer event has been
+	// applied and must not be overwritten. Otherwise the stale pod can
+	// resurrect a removed scheduling gate and leave the pod Pending.
+	if job, found := sc.Jobs[oldTask.Job]; found {
+		if cached, ok := job.Tasks[oldTask.UID]; ok && cached.Pod.ResourceVersion != oldTask.Pod.ResourceVersion {
+			klog.V(4).Infof("Skip stale resync for Pod <%s/%s>: cached resourceVersion %s, resync based on %s",
+				oldTask.Namespace, oldTask.Name, cached.Pod.ResourceVersion, oldTask.Pod.ResourceVersion)
+			return nil
+		}
+	}
 	return sc.updateTask(oldTask, newTask)
 }
 
