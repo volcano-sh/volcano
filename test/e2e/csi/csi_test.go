@@ -25,9 +25,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	e2eutil "volcano.sh/volcano/test/e2e/util"
 )
@@ -35,6 +37,7 @@ import (
 const (
 	// Installed by hack/install-csi-hostpath.sh with a limit of 1 volume per node.
 	storageClass = "csi-hostpath-e2e"
+	csiDriver    = "hostpath.e2e.volcano.sh"
 	pluginPod    = "csi-hostpathplugin-0"
 
 	lowPriority  = "csi-low-priority"
@@ -71,6 +74,55 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 		for _, pod := range pods {
 			Expect(e2eutil.WaitPodReady(ctx, pod)).To(Succeed(), "pod %s did not reach Running", pod.Name)
 		}
+	})
+
+	It("reclaims a CSI slot across queues", func() {
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{"csi-lender", "csi-borrower"},
+			DeservedResource: map[string]corev1.ResourceList{
+				"csi-lender":   e2eutil.CPUResource("200m"),
+				"csi-borrower": e2eutil.CPUResource("100m"),
+			},
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
+		restore := setCSINodeLimit(node, 2)
+		defer restore()
+
+		createPVC(ctx, "low-data-0")
+		createPVC(ctx, "low-data-1")
+		low0 := createPodWithQueue(ctx, "low-0", "low-data-0", lowPriority, node, e2eutil.CPUResource("100m"), "csi-lender")
+		low1 := createPodWithQueue(ctx, "low-1", "low-data-1", lowPriority, node, e2eutil.CPUResource("100m"), "csi-lender")
+		Expect(e2eutil.WaitPodReady(ctx, low0)).To(Succeed())
+		Expect(e2eutil.WaitPodReady(ctx, low1)).To(Succeed())
+
+		createPVC(ctx, "high-data")
+		high := createPodWithQueue(ctx, "high", "high-data", highPriority, node, e2eutil.CPUResource("100m"), "csi-borrower")
+		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "CSI queue reclaim did not make the target pod ready")
+		Eventually(func() int {
+			gone := 0
+			for _, name := range []string{low0.Name, low1.Name} {
+				if podPhase(ctx, name) == "" {
+					gone++
+				}
+			}
+			return gone
+		}, time.Minute, time.Second).Should(Equal(1), "reclaim should evict one CSI holder")
+	})
+
+	It("keeps CSI-constrained victims eligible for DRF preemption", func() {
+		drf := setPluginPreemptable("drf")
+		defer drf.UndoChanged()
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
+		})
+		createPVC(ctx, "low-data")
+		low := createPod(ctx, "drf-low", "low-data", lowPriority, node, e2eutil.CPUResource("100m"))
+		Expect(e2eutil.WaitPodReady(ctx, low)).To(Succeed())
+
+		createPVC(ctx, "high-data")
+		high := createPod(ctx, "drf-high", "high-data", highPriority, node, corev1.ResourceList{})
+		Expect(e2eutil.WaitPodReady(ctx, high)).To(Succeed(), "DRF did not preempt the CSI-constrained victim")
+		Expect(e2eutil.WaitPodGone(ctx, low.Name, ctx.Namespace)).To(Succeed())
 	})
 
 	DescribeTable("preempts a lower-priority pod only when preemption is enabled",
@@ -130,6 +182,27 @@ func setActions(edit func([]string) []string) *e2eutil.ConfigMapCase {
 	return cmc
 }
 
+func setPluginPreemptable(name string) *e2eutil.ConfigMapCase {
+	cmc := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+	Expect(cmc.ChangeBy(func(data map[string]string) (bool, map[string]string) {
+		return e2eutil.ModifySchedulerConfig(data, func(sc *e2eutil.SchedulerConfiguration) bool {
+			changed := false
+			enabled := true
+			for i := range sc.Tiers {
+				for j := range sc.Tiers[i].Plugins {
+					plugin := &sc.Tiers[i].Plugins[j]
+					if plugin.Name == name && (plugin.EnabledPreemptable == nil || !*plugin.EnabledPreemptable) {
+						plugin.EnabledPreemptable = &enabled
+						changed = true
+					}
+				}
+			}
+			return changed
+		})
+	})).To(Succeed())
+	return cmc
+}
+
 func remove(actions []string, names ...string) []string {
 	kept := make([]string, 0, len(actions))
 	for _, a := range actions {
@@ -161,11 +234,20 @@ func createPVC(ctx *e2eutil.TestContext, name string) {
 // createPod creates a Volcano pod pinned to the driver's node that mounts claim. Volcano's
 // podgroup controller creates its single-member PodGroup with the pod's priority class.
 func createPod(ctx *e2eutil.TestContext, name, claim, priorityClass, node string, req corev1.ResourceList) *corev1.Pod {
+	return createPodWithQueue(ctx, name, claim, priorityClass, node, req, "")
+}
+
+func createPodWithQueue(ctx *e2eutil.TestContext, name, claim, priorityClass, node string, req corev1.ResourceList, queue string) *corev1.Pod {
+	annotations := map[string]string{}
+	if queue != "" {
+		annotations[schedulingv1beta1.QueueNameAnnotationKey] = queue
+	}
 	return e2eutil.CreatePod(ctx, e2eutil.PodSpec{
 		Name:                          name,
 		Req:                           req,
 		SchedulerName:                 "volcano",
 		PriorityClassName:             priorityClass,
+		Annotations:                   annotations,
 		NodeSelector:                  map[string]string{corev1.LabelHostname: node},
 		TerminationGracePeriodSeconds: ptr.To(int64(0)),
 		Volumes: []corev1.Volume{{
@@ -175,6 +257,45 @@ func createPod(ctx *e2eutil.TestContext, name, claim, priorityClass, node string
 			},
 		}},
 	})
+}
+
+func setCSINodeLimit(node string, count int32) func() {
+	csiNode, err := e2eutil.KubeClient.StorageV1().CSINodes().Get(context.TODO(), node, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	var originalAllocatable *storagev1.VolumeNodeResources
+	updated := csiNode.DeepCopy()
+	found := false
+	for i := range updated.Spec.Drivers {
+		if updated.Spec.Drivers[i].Name == csiDriver {
+			if csiNode.Spec.Drivers[i].Allocatable != nil {
+				originalAllocatable = csiNode.Spec.Drivers[i].Allocatable.DeepCopy()
+			}
+			updated.Spec.Drivers[i].Allocatable = &storagev1.VolumeNodeResources{Count: ptr.To(count)}
+			found = true
+		}
+	}
+	Expect(found).To(BeTrue(), "CSI hostpath driver is not registered on node %s", node)
+	_, err = e2eutil.KubeClient.StorageV1().CSINodes().Update(context.TODO(), updated, metav1.UpdateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	return func() {
+		Eventually(func() error {
+			current, getErr := e2eutil.KubeClient.StorageV1().CSINodes().Get(context.TODO(), node, metav1.GetOptions{})
+			if getErr != nil {
+				return getErr
+			}
+			for i := range current.Spec.Drivers {
+				if current.Spec.Drivers[i].Name == csiDriver {
+					if originalAllocatable == nil {
+						current.Spec.Drivers[i].Allocatable = nil
+					} else {
+						current.Spec.Drivers[i].Allocatable = originalAllocatable.DeepCopy()
+					}
+				}
+			}
+			_, updateErr := e2eutil.KubeClient.StorageV1().CSINodes().Update(context.TODO(), current, metav1.UpdateOptions{})
+			return updateErr
+		}, 30*time.Second, time.Second).Should(Succeed())
+	}
 }
 
 func scheduledMessage(ctx *e2eutil.TestContext, name string) string {
