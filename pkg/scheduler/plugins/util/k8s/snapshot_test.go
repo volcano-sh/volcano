@@ -17,6 +17,7 @@ limitations under the License.
 package k8s
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
@@ -407,6 +409,120 @@ func TestSnapshot_UpdateAffinityLists(t *testing.T) {
 	}
 	if got := antiAffinityList[0].GetPods()[0].GetPod().Name; got != "pod-new" {
 		t.Fatalf("expected updated anti-affinity pod pod-new, got %s", got)
+	}
+}
+
+func TestSnapshot_UpdateNodeAffinityListsAfterPodMutation(t *testing.T) {
+	node := framework.NewNodeInfo()
+	node.SetNode(util.BuildNode("node-1", api.BuildResourceList("4", "8Gi"), nil))
+	pod := util.BuildPodWithAffinity("default", "anti-affinity", "node-1", v1.PodRunning,
+		api.BuildResourceList("100m", "100Mi"), "pg1", nil, nil, &v1.Affinity{
+			PodAffinity: &v1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test"}},
+				TopologyKey:   v1.LabelHostname,
+			}}},
+			PodAntiAffinity: &v1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test"}},
+				TopologyKey:   v1.LabelHostname,
+			}}},
+		})
+	podInfo, err := framework.NewPodInfo(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.AddPodInfo(podInfo)
+	snapshot := NewSnapshot(map[string]fwk.NodeInfo{"node-1": node})
+	if got, _ := snapshot.HavePodsWithRequiredAntiAffinityList(); len(got) != 1 {
+		t.Fatalf("initial anti-affinity index has %d nodes, want 1", len(got))
+	}
+	if got, _ := snapshot.HavePodsWithAffinityList(); len(got) != 1 {
+		t.Fatalf("initial affinity index has %d nodes, want 1", len(got))
+	}
+	if err := node.RemovePod(klog.FromContext(context.TODO()), pod); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.UpdateNodeAffinityLists("node-1")
+	if got, _ := snapshot.HavePodsWithRequiredAntiAffinityList(); len(got) != 0 {
+		t.Fatalf("anti-affinity index after removal has %d nodes, want 0", len(got))
+	}
+	if got, _ := snapshot.HavePodsWithAffinityList(); len(got) != 0 {
+		t.Fatalf("affinity index after removal has %d nodes, want 0", len(got))
+	}
+	node.AddPodInfo(podInfo)
+	snapshot.UpdateNodeAffinityLists("node-1")
+	snapshot.UpdateNodeAffinityLists("node-1")
+	if got, _ := snapshot.HavePodsWithRequiredAntiAffinityList(); len(got) != 1 {
+		t.Fatalf("anti-affinity index after add has %d nodes, want 1", len(got))
+	}
+	if got, _ := snapshot.HavePodsWithAffinityList(); len(got) != 1 {
+		t.Fatalf("affinity index after add has %d nodes, want 1", len(got))
+	}
+}
+
+func TestSnapshot_UpdateNodeAffinityListsMultipleNodes(t *testing.T) {
+	for _, initiallyPresent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initiallyPresent=%t", initiallyPresent), func(t *testing.T) {
+			nodes := make(map[string]fwk.NodeInfo)
+			pods := make(map[string]*v1.Pod)
+			for i := 0; i < 3; i++ {
+				name := fmt.Sprintf("node-%d", i)
+				pod := util.BuildPodWithAffinity("default", name, name, v1.PodRunning,
+					api.BuildResourceList("100m", "100Mi"), "pg", nil, nil, &v1.Affinity{
+						PodAntiAffinity: &v1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+							LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test"}},
+							TopologyKey:   v1.LabelHostname,
+						}}},
+					})
+				node := framework.NewNodeInfo()
+				node.SetNode(util.BuildNode(name, api.BuildResourceList("4", "8Gi"), nil))
+				if initiallyPresent {
+					node.AddPod(pod)
+				}
+				nodes[name], pods[name] = node, pod
+			}
+			snapshot := NewSnapshot(nodes)
+			// Remove every node in a fixed order to exercise swap-delete regardless
+			// of NewSnapshot's map iteration order.
+			for _, name := range []string{"node-1", "node-0", "node-2"} {
+				if initiallyPresent {
+					if err := nodes[name].RemovePod(klog.FromContext(context.TODO()), pods[name]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				snapshot.UpdateNodeAffinityLists(name)
+			}
+			if len(snapshot.affinityNodeIndex) != 0 || len(snapshot.antiAffinityNodeIndex) != 0 ||
+				len(snapshot.fwkInfo.havePodsWithAffinityNodeInfoList) != 0 || len(snapshot.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList) != 0 {
+				t.Fatal("removing the last affinity Pod must remove every list entry and index")
+			}
+			for _, name := range []string{"node-2", "node-0", "node-1"} {
+				podInfo, err := framework.NewPodInfo(pods[name])
+				if err != nil {
+					t.Fatal(err)
+				}
+				nodes[name].AddPodInfo(podInfo)
+				snapshot.UpdateNodeAffinityLists(name)
+				snapshot.UpdateNodeAffinityLists(name)
+			}
+			for _, indexed := range []struct {
+				list  []fwk.NodeInfo
+				index map[string]int
+			}{
+				{snapshot.fwkInfo.havePodsWithAffinityNodeInfoList, snapshot.affinityNodeIndex},
+				{snapshot.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, snapshot.antiAffinityNodeIndex},
+			} {
+				if len(indexed.list) != 3 || len(indexed.index) != 3 {
+					t.Fatalf("repeated updates must retain exactly three nodes, got %d entries and %d indexes", len(indexed.list), len(indexed.index))
+				}
+				for name, node := range nodes {
+					position, found := indexed.index[name]
+					if !found || indexed.list[position] != node {
+						t.Fatalf("list index for %s does not refer to its current NodeInfo", name)
+					}
+				}
+			}
+			snapshot.UpdateNodeAffinityLists("missing-node")
+		})
 	}
 }
 
