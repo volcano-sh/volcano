@@ -17,9 +17,11 @@ limitations under the License.
 package gangpreempt
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -37,6 +39,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/pdb"
+	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
 )
 
 func TestPickDomainsFromGradients_MaxDomainsAndDedup(t *testing.T) {
@@ -397,6 +400,103 @@ func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
 			}
 			sort.Strings(got)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSelectDomainBundles_VictimOrder(t *testing.T) {
+	tests := []struct {
+		name          string
+		largePriority int32
+		largeTasks    int
+		largeCreated  int64
+		want          []api.JobID
+	}{
+		{
+			name: "ROI precedes creation time for equal priorities", largePriority: 10,
+			largeTasks: 4, largeCreated: 2, want: []api.JobID{"a-small", "z-large"},
+		},
+		{
+			name: "ROI precedes UID for equal creation times", largePriority: 10,
+			largeTasks: 4, largeCreated: 1, want: []api.JobID{"a-small", "z-large"},
+		},
+		{
+			name: "lower priority precedes higher ROI", largePriority: 5,
+			largeTasks: 4, largeCreated: 2, want: []api.JobID{"z-large", "a-small"},
+		},
+		{
+			name: "newer job breaks equal ROI tie", largePriority: 10,
+			largeTasks: 2, largeCreated: 2, want: []api.JobID{"z-large", "a-small"},
+		},
+		{
+			name: "UID breaks equal ROI and creation time tie", largePriority: 10,
+			largeTasks: 2, largeCreated: 1, want: []api.JobID{"a-small", "z-large"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			preemptor := testTask("preemptor", "preemptor", "", api.Pending, 100, 1000)
+			preemptorJob := api.NewJobInfo("preemptor", preemptor)
+			preemptorJob.Priority = 100
+			preemptorJob.Queue = "q1"
+			ssn := framework.OpenSession(cache.NewDefaultMockSchedulerCache("volcano"), nil, nil)
+			originalJobs := ssn.Jobs
+			defer func() {
+				ssn.Jobs = originalJobs
+				framework.CloseSession(ssn)
+			}()
+			ssn.Jobs = map[api.JobID]*api.JobInfo{"preemptor": preemptorJob}
+			ssn.RealNodesList = map[string][]*api.NodeInfo{}
+			ssn.Tiers = []conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: priority.PluginName, EnabledJobOrder: boolPtr(true)},
+				{Name: "drf", EnabledJobOrder: boolPtr(false)},
+				{Name: "test-preempt"},
+			}}}
+			priority.New(nil).OnSessionOpen(ssn)
+			for _, victim := range []struct {
+				id       api.JobID
+				priority int32
+				tasks    int
+				created  int64
+			}{
+				{id: "a-small", priority: 10, tasks: 2, created: 1},
+				{id: "z-large", priority: tc.largePriority, tasks: tc.largeTasks, created: tc.largeCreated},
+			} {
+				job := api.NewJobInfo(victim.id)
+				job.Priority = victim.priority
+				job.Queue = "q1"
+				job.Preemptable = true
+				job.MinAvailable = int32(victim.tasks)
+				job.CreationTimestamp = metav1.NewTime(time.Unix(victim.created, 0))
+				for i := 0; i < victim.tasks; i++ {
+					name := fmt.Sprintf("%s-%d", victim.id, i)
+					task := testTask(victim.id, name, name, api.Running, victim.priority, 1000)
+					job.AddTaskInfo(task)
+					// Each job contributes one task in this domain; its other
+					// running tasks still contribute to the whole-bundle cost.
+					if i == 0 {
+						ssn.RealNodesList["d1"] = append(ssn.RealNodesList["d1"], &api.NodeInfo{
+							Name: name, Tasks: map[api.TaskID]*api.TaskInfo{task.UID: task},
+						})
+					}
+				}
+				ssn.Jobs[job.UID] = job
+			}
+			var approvedOrder []api.JobID
+			ssn.AddUnifiedEvictableFn("test-preempt", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+				for _, task := range candidates {
+					approvedOrder = append(approvedOrder, task.Job)
+				}
+				return candidates, 1
+			})
+			pending := []*api.TaskInfo{preemptor}
+			bundles := New().selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+			var got []api.JobID
+			for _, bundle := range bundles {
+				got = append(got, bundle.Job.UID)
+			}
+			assert.Equal(t, tc.want, approvedOrder, "order presented to eviction plugins")
+			assert.Equal(t, tc.want, got, "order after plugin approval")
 		})
 	}
 }
