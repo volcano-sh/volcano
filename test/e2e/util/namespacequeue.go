@@ -136,6 +136,38 @@ func (f *NamespaceQueueFixture) CreateNamespaceQueueWithResources(
 	return name
 }
 
+// CreateAuthorizedNamespaceQueue creates a NamespaceQueue under a cluster Queue
+// whose allowedNamespaces was just updated. The admission webhook reads the
+// parent Queue from its informer cache, so right after the update it can still
+// see the old allowedNamespaces and reject the request. Those rejections are
+// retried until the cache catches up.
+func (f *NamespaceQueueFixture) CreateAuthorizedNamespaceQueue(parent string) string {
+	name := UniqueName("nq")
+	var lastErr error
+	err := wait.PollUntilContextTimeout(context.Background(), operationPollInterval, queueReadyTimeout, true,
+		func(pollCtx context.Context) (bool, error) {
+			attemptCtx, cancel := context.WithTimeout(pollCtx, apiRequestTimeout)
+			defer cancel()
+			_, lastErr = f.Ctx.Vcclient.SchedulingV1beta1().NamespaceQueues(f.Ctx.Namespace).Create(
+				attemptCtx, NewNamespaceQueue(f.Ctx.Namespace, name, parent), metav1.CreateOptions{},
+			)
+			switch {
+			case lastErr == nil || apierrors.IsAlreadyExists(lastErr):
+				return true, nil
+			case isTransientAPIError(lastErr) || strings.Contains(lastErr.Error(), "is not allowed to use parent Queue"):
+				return false, nil
+			default:
+				return false, lastErr
+			}
+		})
+	if err != nil && lastErr != nil && !errors.Is(err, lastErr) {
+		err = fmt.Errorf("%w: last admission error: %v", err, lastErr)
+	}
+	Expect(err).NotTo(HaveOccurred(), "failed to create NamespaceQueue %s/%s", f.Ctx.Namespace, name)
+	Expect(waitNamespaceQueueReady(f.Ctx, name)).NotTo(HaveOccurred())
+	return name
+}
+
 func NewNamespaceQueue(namespace, name, parent string) *schedulingv1beta1.NamespaceQueue {
 	return &schedulingv1beta1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{
