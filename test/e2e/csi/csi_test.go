@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumerestrictions"
 	"k8s.io/utils/ptr"
 
 	e2eutil "volcano.sh/volcano/test/e2e/util"
@@ -44,7 +45,7 @@ const (
 	maxVolumeCountExceeded = "exceed max volume count"
 )
 
-var _ = Describe("CSI volume limit E2E Test", func() {
+var _ = Describe("CSI volume scheduling", func() {
 	var (
 		ctx  *e2eutil.TestContext
 		node string
@@ -62,7 +63,7 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 
 	It("schedules pods sharing one PVC on a node whose limit is one volume", func() {
 		ctx = e2eutil.InitTestContext(e2eutil.Options{})
-		createPVC(ctx, "shared")
+		createPVC(ctx, "shared", corev1.ReadWriteOnce)
 
 		var pods []*corev1.Pod
 		for _, name := range []string{"shared-0", "shared-1", "shared-2"} {
@@ -71,6 +72,29 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 		for _, pod := range pods {
 			Expect(e2eutil.WaitPodReady(ctx, pod)).To(Succeed(), "pod %s did not reach Running", pod.Name)
 		}
+	})
+
+	It("keeps an RWOP contender unbound until the holder is deleted", func() {
+		ctx = e2eutil.InitTestContext(e2eutil.Options{})
+		createPVC(ctx, "exclusive", corev1.ReadWriteOncePod)
+		holder := createPod(ctx, "holder", "exclusive", "", node, e2eutil.CPUResource("100m"))
+		Expect(e2eutil.WaitPodReady(ctx, holder)).To(Succeed())
+
+		contender := createPod(ctx, "contender", "exclusive", "", node, e2eutil.CPUResource("100m"))
+		Eventually(func() string { return scheduledMessage(ctx, contender.Name) }, e2eutil.OneMinute, time.Second).
+			Should(ContainSubstring(volumerestrictions.ErrReasonReadWriteOncePodConflict))
+		pods := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace)
+		Consistently(func() string {
+			current, err := pods.Get(context.TODO(), contender.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			return current.Spec.NodeName
+		}, 10*time.Second, time.Second).Should(BeEmpty())
+
+		Expect(pods.Delete(context.TODO(), holder.Name, metav1.DeleteOptions{})).To(Succeed())
+		Expect(e2eutil.WaitPodReady(ctx, contender)).To(Succeed())
+		current, err := pods.Get(context.TODO(), contender.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(current.UID).To(Equal(contender.UID))
 	})
 
 	DescribeTable("preempts a lower-priority pod only when preemption is enabled",
@@ -84,8 +108,8 @@ var _ = Describe("CSI volume limit E2E Test", func() {
 			ctx = e2eutil.InitTestContext(e2eutil.Options{
 				PriorityClasses: map[string]int32{lowPriority: 10, highPriority: 100},
 			})
-			createPVC(ctx, "low-data")
-			createPVC(ctx, "high-data")
+			createPVC(ctx, "low-data", corev1.ReadWriteOnce)
+			createPVC(ctx, "high-data", corev1.ReadWriteOnce)
 
 			low := createPod(ctx, "low", "low-data", lowPriority, node, e2eutil.CPUResource("100m"))
 			Expect(e2eutil.WaitPodReady(ctx, low)).To(Succeed())
@@ -144,11 +168,11 @@ func remove(actions []string, names ...string) []string {
 	return kept
 }
 
-func createPVC(ctx *e2eutil.TestContext, name string) {
+func createPVC(ctx *e2eutil.TestContext, name string, mode corev1.PersistentVolumeAccessMode) {
 	_, err := ctx.Kubeclient.CoreV1().PersistentVolumeClaims(ctx.Namespace).Create(context.TODO(), &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{mode},
 			StorageClassName: ptr.To(storageClass),
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},

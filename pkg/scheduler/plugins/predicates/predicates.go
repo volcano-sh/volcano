@@ -46,6 +46,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podtopologyspread"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumerestrictions"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumezone"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -76,6 +77,9 @@ const (
 
 	// NodeVolumeLimitsEnable is the key for enabling Node Volume Limits Predicates in scheduler configmap
 	NodeVolumeLimitsEnable = "predicate.NodeVolumeLimitsEnable"
+
+	// VolumeRestrictionsEnable controls volume conflict checks, including RWOP PVC exclusivity.
+	VolumeRestrictionsEnable = "predicate.VolumeRestrictionsEnable"
 
 	// VolumeZoneEnable is the key for enabling Volume Zone Predicates in scheduler configmap
 	VolumeZoneEnable = "predicate.VolumeZoneEnable"
@@ -116,15 +120,30 @@ type PredicatesPlugin struct {
 	PreBindPlugins      map[string]fwk.PreBindPlugin
 	ScorePlugins        map[string]nodescore.BaseScorePlugin
 	ScoreWeights        map[string]int // Weight for each score plugin
-	FilterOrder         []string
-	StableFilterOrder   []string
-	PreFilterOrder      []string
-	PreScoreOrder       []string
-	ReserveOrder        []string
-	PreBindOrder        []string
-	ScoreOrder          []string
-	PredicateCache      *predicateCache
-	Handle              fwk.Handle
+
+	// FilterOrder lists all registered filters in order. Predicate evaluates the
+	// cache-stable subset first, then uses this order for the remaining filters.
+	FilterOrder []string
+
+	// SimulateFilterOrder lists the enabled filters to rerun after adding or removing a victim:
+	//
+	//  1. NodePorts, NodeVolumeLimits, VolumeRestrictions: port and volume usage can change.
+	//  2. InterPodAffinity, PodTopologySpread: the set of matching pods can change.
+	//  3. DynamicResources: candidate selection tolerates Unschedulable, so simulation
+	//     must check whether the incoming pod's claims actually fit.
+	//
+	// Simulation skips the stable node filters, VolumeZone and VolumeBinding. The node
+	// already passed their applicable checks, and changing victims cannot change those results.
+	SimulateFilterOrder []string
+
+	StableFilterOrder []string
+	PreFilterOrder    []string
+	PreScoreOrder     []string
+	ReserveOrder      []string
+	PreBindOrder      []string
+	ScoreOrder        []string
+	PredicateCache    *predicateCache
+	Handle            fwk.Handle
 }
 
 // New return predicate plugin
@@ -135,6 +154,7 @@ func New(arguments framework.Arguments) framework.Plugin {
 		taintTolerationEnable:           true,
 		podAffinityEnable:               true,
 		nodeVolumeLimitsEnable:          true,
+		volumeRestrictionsEnable:        true,
 		volumeZoneEnable:                true,
 		podTopologySpreadEnable:         true,
 		cacheEnable:                     false,
@@ -150,6 +170,7 @@ func New(arguments framework.Arguments) framework.Plugin {
 	arguments.GetBool(&predicate.taintTolerationEnable, TaintTolerationEnable)
 	arguments.GetBool(&predicate.podAffinityEnable, PodAffinityEnable)
 	arguments.GetBool(&predicate.nodeVolumeLimitsEnable, NodeVolumeLimitsEnable)
+	arguments.GetBool(&predicate.volumeRestrictionsEnable, VolumeRestrictionsEnable)
 	arguments.GetBool(&predicate.volumeZoneEnable, VolumeZoneEnable)
 	arguments.GetBool(&predicate.podTopologySpreadEnable, PodTopologySpreadEnable)
 	arguments.GetBool(&predicate.volumeBindingEnable, VolumeBindingEnable)
@@ -190,6 +211,7 @@ type predicateEnable struct {
 	taintTolerationEnable           bool
 	podAffinityEnable               bool
 	nodeVolumeLimitsEnable          bool
+	volumeRestrictionsEnable        bool
 	volumeZoneEnable                bool
 	podTopologySpreadEnable         bool
 	cacheEnable                     bool
@@ -328,57 +350,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{})
 	}
 
-	// Add SimulateAddTask function
-	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule *api.TaskInfo, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
-		podInfoToAdd, err := k8sframework.NewPodInfo(taskToAdd.Pod)
-		if err != nil {
-			return fmt.Errorf("failed to create pod info: %w", err)
-		}
-
-		k8sNodeInfo := k8sframework.NewNodeInfo(nodeInfo.Pods()...)
-		k8sNodeInfo.SetNode(nodeInfo.Node)
-
-		if pp.enabledPredicates.podAffinityEnable {
-			if podAffinityFilter, exist := pp.FilterPlugins[interpodaffinity.Name].(*interpodaffinity.InterPodAffinity); exist {
-				isSkipInterPodAffinity := handleSkipPredicatePlugin(cycleState, podAffinityFilter.Name())
-				if !isSkipInterPodAffinity {
-					status := podAffinityFilter.AddPod(ctx, cycleState, taskToSchedule.Pod, podInfoToAdd, k8sNodeInfo)
-					if !status.IsSuccess() {
-						return fmt.Errorf("failed to add pod to node %s: %w", nodeInfo.Name, status.AsError())
-					}
-				}
-			} else {
-				return fmt.Errorf("failed to call %s plugin for task %s/%s on node %s, plugin does not exist", interpodaffinity.Name, taskToAdd.Namespace, taskToAdd.Name, nodeInfo.Name)
-			}
-		}
-
-		return nil
+	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToAdd, nodeInfo, fwk.PreFilterExtensions.AddPod)
 	})
 
-	// Add SimulateRemoveTask function
-	ssn.AddSimulateRemoveTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule *api.TaskInfo, taskToRemove *api.TaskInfo, nodeInfo *api.NodeInfo) error {
-		podInfoToRemove, err := k8sframework.NewPodInfo(taskToRemove.Pod)
-		if err != nil {
-			return fmt.Errorf("failed to create pod info: %w", err)
-		}
-
-		k8sNodeInfo := k8sframework.NewNodeInfo(nodeInfo.Pods()...)
-		k8sNodeInfo.SetNode(nodeInfo.Node)
-
-		if pp.enabledPredicates.podAffinityEnable {
-			if podAffinityFilter, exist := pp.FilterPlugins[interpodaffinity.Name].(*interpodaffinity.InterPodAffinity); exist {
-				isSkipInterPodAffinity := handleSkipPredicatePlugin(cycleState, podAffinityFilter.Name())
-				if !isSkipInterPodAffinity {
-					status := podAffinityFilter.RemovePod(ctx, cycleState, taskToSchedule.Pod, podInfoToRemove, k8sNodeInfo)
-					if !status.IsSuccess() {
-						return fmt.Errorf("failed to remove pod from node %s: %w", nodeInfo.Name, status.AsError())
-					}
-				}
-			} else {
-				return fmt.Errorf("failed to call %s plugin for task %s/%s on node %s, plugin does not exist", interpodaffinity.Name, taskToRemove.Namespace, taskToRemove.Name, nodeInfo.Name)
-			}
-		}
-		return nil
+	ssn.AddSimulateRemoveTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToRemove *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToRemove, nodeInfo, fwk.PreFilterExtensions.RemovePod)
 	})
 
 	// Add SimulatePredicate function
@@ -386,31 +363,13 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		k8sNodeInfo := k8sframework.NewNodeInfo(node.Pods()...)
 		k8sNodeInfo.SetNode(node.Node)
 
-		if pp.enabledPredicates.podAffinityEnable {
-			isSkipInterPodAffinity := handleSkipPredicatePlugin(cycleState, interpodaffinity.Name)
-			if !isSkipInterPodAffinity {
-				if podAffinityFilter, exist := pp.FilterPlugins[interpodaffinity.Name]; exist {
-					status := podAffinityFilter.Filter(ctx, cycleState, task.Pod, k8sNodeInfo)
-					if !status.IsSuccess() {
-						return fmt.Errorf("failed to filter pod on node %s: %w", node.Name, status.AsError())
-					} else {
-						klog.Infof("pod affinity for task %s/%s filter success on node %s", task.Namespace, task.Name, node.Name)
-					}
-				} else {
-					return fmt.Errorf("failed to call %s plugin for task %s/%s on node %s, plugin does not exist", interpodaffinity.Name, task.Namespace, task.Name, node.Name)
-				}
+		for _, name := range pp.SimulateFilterOrder {
+			plugin, exists := pp.FilterPlugins[name]
+			if !exists || handleSkipPredicatePlugin(cycleState, name) {
+				continue
 			}
-		}
-
-		if pp.enabledPredicates.nodeVolumeLimitsEnable && !handleSkipPredicatePlugin(cycleState, nodevolumelimits.CSIName) {
-			filter, exists := pp.FilterPlugins[nodevolumelimits.CSIName]
-			if !exists {
-				return fmt.Errorf("%s plugin is unavailable during preemption simulation", nodevolumelimits.CSIName)
-			}
-			// Use the simulated pod set: the session snapshot still contains
-			// victims removed only from this topology-aware preemption trial.
-			if status := filter.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
-				return fmt.Errorf("%s failed on node %s: %w", nodevolumelimits.CSIName, node.Name, status.AsError())
+			if status := plugin.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
+				return fmt.Errorf("running Filter on plugin %q for node %s: %w", name, node.Name, status.AsError())
 			}
 		}
 
@@ -442,6 +401,39 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	})
 }
 
+func (pp *PredicatesPlugin) runPreFilterExtensions(
+	ctx context.Context,
+	cycleState fwk.CycleState,
+	taskToSchedule, task *api.TaskInfo,
+	nodeInfo *api.NodeInfo,
+	update func(fwk.PreFilterExtensions, context.Context, fwk.CycleState, *v1.Pod, fwk.PodInfo, fwk.NodeInfo) *fwk.Status,
+) error {
+	podInfo, err := k8sframework.NewPodInfo(task.Pod)
+	if err != nil {
+		return fmt.Errorf("failed to create pod info: %w", err)
+	}
+
+	k8sNodeInfo := k8sframework.NewNodeInfo(nodeInfo.Pods()...)
+	k8sNodeInfo.SetNode(nodeInfo.Node)
+
+	for _, name := range pp.PreFilterOrder {
+		plugin, exists := pp.PreFilterPlugins[name]
+		if !exists || handleSkipPredicatePlugin(cycleState, name) {
+			continue
+		}
+		ext := plugin.PreFilterExtensions()
+		if ext == nil {
+			continue
+		}
+
+		if status := update(ext, ctx, cycleState, taskToSchedule.Pod, podInfo, k8sNodeInfo); !status.IsSuccess() {
+			return fmt.Errorf("updating PreFilter plugin %q for pod %s/%s on node %s: %w", name, task.Namespace, task.Name, nodeInfo.Name, status.AsError())
+		}
+	}
+
+	return nil
+}
+
 // PrePredicate runs all PreFilter plugins for the given task.
 // It is safe here to directly use the state to run plugins because we have already initialized the cycle state
 // for each pending pod when open session and will not meet nil state.
@@ -470,7 +462,7 @@ func (pp *PredicatesPlugin) InitPlugin() {
 	scorePlugins := map[string]nodescore.BaseScorePlugin{}
 	preBindPlugins := map[string]fwk.PreBindPlugin{}
 	scoreWeights := map[string]int{} // Weight for each score plugin
-	var filterOrder []string
+	var filterOrder, simulateFilterOrder []string
 	var stableFilterOrder []string
 	var preFilterOrder []string
 	var preScoreOrder []string
@@ -481,6 +473,10 @@ func (pp *PredicatesPlugin) InitPlugin() {
 	addFilterPlugin := func(name string, plugin fwk.FilterPlugin) {
 		filterPlugins[name] = plugin
 		filterOrder = append(filterOrder, name)
+	}
+	addSimulatedFilter := func(name string, plugin fwk.FilterPlugin) {
+		addFilterPlugin(name, plugin)
+		simulateFilterOrder = append(simulateFilterOrder, name)
 	}
 	addStableFilterPlugin := func(name string, plugin fwk.FilterPlugin) {
 		stableFilterPlugins[name] = plugin
@@ -537,7 +533,7 @@ func (pp *PredicatesPlugin) InitPlugin() {
 	if pp.enabledPredicates.nodePortEnable {
 		if plugin, err := nodeports.New(context.TODO(), nil, pp.Handle, pp.features); err == nil {
 			nodePortFilter := plugin.(*nodeports.NodePorts)
-			addFilterPlugin(nodeports.Name, nodePortFilter)
+			addSimulatedFilter(nodeports.Name, nodePortFilter)
 			addPreFilterPlugin(nodeports.Name, nodePortFilter)
 		} else {
 			klog.Errorf("Failed to init %s plugin %v", nodeports.Name, err)
@@ -558,7 +554,7 @@ func (pp *PredicatesPlugin) InitPlugin() {
 		plArgs := &config.InterPodAffinityArgs{}
 		if plugin, err := interpodaffinity.New(context.TODO(), plArgs, pp.Handle, pp.features); err == nil {
 			podAffinityFilter := plugin.(*interpodaffinity.InterPodAffinity)
-			addFilterPlugin(interpodaffinity.Name, podAffinityFilter)
+			addSimulatedFilter(interpodaffinity.Name, podAffinityFilter)
 			addPreFilterPlugin(interpodaffinity.Name, podAffinityFilter)
 		} else {
 			klog.Errorf("Failed to init %s plugin %v", interpodaffinity.Name, err)
@@ -568,13 +564,23 @@ func (pp *PredicatesPlugin) InitPlugin() {
 	if pp.enabledPredicates.nodeVolumeLimitsEnable {
 		if plugin, err := nodevolumelimits.NewCSI(context.TODO(), nil, pp.Handle, pp.features); err == nil {
 			nodeVolumeLimitsCSIFilter := plugin.(*nodevolumelimits.CSILimits)
-			addFilterPlugin(nodevolumelimits.CSIName, nodeVolumeLimitsCSIFilter)
+			addSimulatedFilter(nodevolumelimits.CSIName, nodeVolumeLimitsCSIFilter)
 			addPreFilterPlugin(nodevolumelimits.CSIName, nodeVolumeLimitsCSIFilter)
 		} else {
 			klog.Errorf("Failed to init %s plugin %v", nodevolumelimits.CSIName, err)
 		}
 	}
-	// 7. VolumeZone
+	// 7. VolumeRestrictions
+	if pp.enabledPredicates.volumeRestrictionsEnable {
+		if plugin, err := volumerestrictions.New(context.TODO(), nil, pp.Handle, pp.features); err == nil {
+			volumeRestrictionsFilter := plugin.(*volumerestrictions.VolumeRestrictions)
+			addSimulatedFilter(volumerestrictions.Name, volumeRestrictionsFilter)
+			addPreFilterPlugin(volumerestrictions.Name, volumeRestrictionsFilter)
+		} else {
+			klog.Errorf("Failed to init %s plugin %v", volumerestrictions.Name, err)
+		}
+	}
+	// 8. VolumeZone
 	if pp.enabledPredicates.volumeZoneEnable {
 		if plugin, err := volumezone.New(context.TODO(), nil, pp.Handle, pp.features); err == nil {
 			volumeZoneFilter := plugin.(*volumezone.VolumeZone)
@@ -584,19 +590,19 @@ func (pp *PredicatesPlugin) InitPlugin() {
 			klog.Errorf("Failed to init %s plugin %v", volumezone.Name, err)
 		}
 	}
-	// 8. PodTopologySpread
+	// 9. PodTopologySpread
 	if pp.enabledPredicates.podTopologySpreadEnable {
 		// Setting cluster level default constraints is not support for now.
 		ptsArgs := &config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
 		if plugin, err := podtopologyspread.New(context.TODO(), ptsArgs, pp.Handle, pp.features); err == nil {
 			podTopologySpreadFilter := plugin.(*podtopologyspread.PodTopologySpread)
-			addFilterPlugin(podtopologyspread.Name, podTopologySpreadFilter)
+			addSimulatedFilter(podtopologyspread.Name, podTopologySpreadFilter)
 			addPreFilterPlugin(podtopologyspread.Name, podTopologySpreadFilter)
 		} else {
 			klog.Errorf("Failed to init %s plugin %v", podtopologyspread.Name, err)
 		}
 	}
-	// 9. VolumeBinding
+	// 10. VolumeBinding
 	if pp.enabledPredicates.volumeBindingEnable {
 		vbArgs := defaultVolumeBindingArgs()
 		// Currently, we support initializing the VolumeBinding plugin once, but do not support hot loading the plugin after modifying the VolumeBinding parameters.
@@ -620,7 +626,7 @@ func (pp *PredicatesPlugin) InitPlugin() {
 		addPreScorePlugin(volumebinding.Name, volumeBindingPluginInstance)
 		addScorePlugin(volumebinding.Name, volumeBindingPluginInstance, vbArgs.Weight)
 	}
-	// 10. DRA
+	// 11. DRA
 	if pp.enabledPredicates.dynamicResourceAllocationEnable {
 		// Since Kubernetes 1.37 DRA registers a pod informer indexer, so create it once per factory.
 		factory := pp.Handle.SharedInformerFactory()
@@ -635,13 +641,13 @@ func (pp *PredicatesPlugin) InitPlugin() {
 			dynamicResourceAllocationPlugin = plugin.(*dynamicresources.DynamicResources)
 			dynamicResourceAllocationPlugins[factory] = dynamicResourceAllocationPlugin
 		}
-		addFilterPlugin(dynamicresources.Name, dynamicResourceAllocationPlugin)
+		addSimulatedFilter(dynamicresources.Name, dynamicResourceAllocationPlugin)
 		addPreFilterPlugin(dynamicresources.Name, dynamicResourceAllocationPlugin)
 		addReservePlugin(dynamicresources.Name, dynamicResourceAllocationPlugin)
 		addPreBindPlugin(dynamicresources.Name, dynamicResourceAllocationPlugin)
 		addScorePlugin(dynamicresources.Name, dynamicResourceAllocationPlugin, 1)
 	}
-	// 11. NodeDeclaredFeatures (stable filter for cache)
+	// 12. NodeDeclaredFeatures (stable filter for cache)
 	if pp.enabledPredicates.nodeDeclaredFeaturesEnable {
 		if plugin, err := nodedeclaredfeatures.New(context.TODO(), nil, pp.Handle, pp.features); err == nil {
 			nodeDeclaredFeaturesFilter := plugin.(*nodedeclaredfeatures.NodeDeclaredFeatures)
@@ -662,6 +668,7 @@ func (pp *PredicatesPlugin) InitPlugin() {
 	pp.ScorePlugins = scorePlugins
 	pp.ScoreWeights = scoreWeights
 	pp.FilterOrder = filterOrder
+	pp.SimulateFilterOrder = simulateFilterOrder
 	pp.StableFilterOrder = stableFilterOrder
 	pp.PreFilterOrder = preFilterOrder
 	pp.PreScoreOrder = preScoreOrder
@@ -999,6 +1006,10 @@ func handleSkipPrePredicatePlugin(status *fwk.Status, state *k8sframework.CycleS
 	}
 
 	if status.IsSuccess() {
+		// In one session, allocate and preempt can run PreFilter for the same pending task
+		// using the same CycleState. If an RWOP claim was free during allocate but is now
+		// in use, the earlier Skip would suppress the Filter that checks the conflict.
+		state.GetSkipFilterPlugins().Delete(pluginName)
 		return nil
 	}
 
