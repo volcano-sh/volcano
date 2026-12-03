@@ -600,9 +600,12 @@ are applied incrementally.
 
 ### 5.1 Implemented in the initial controller hardening
 
-- A NamespaceQueue parent can change only after the old queue is `Closed` and
-  fully drained. An omitted parent is defaulted to `cluster/default`; an
-  explicitly empty parent is invalid.
+- A NamespaceQueue parent can change only after the queue is fully drained:
+  it has no Pending, Inqueue, Running, or Unknown PodGroups and no allocated
+  or reserved resources. This is the same drain condition used for deletion;
+  no `Closed` state is required, because the controller reports `Closing` and
+  `Closed` only while a NamespaceQueue is being deleted. An omitted parent is
+  defaulted to `cluster/default`; an explicitly empty parent is invalid.
 - The NamespaceQueue feature gate controls controller startup. Users should
   drain and delete NamespaceQueues before disabling the feature gate; the
   controller does not terminate workloads as part of feature-gate changes.
