@@ -81,6 +81,56 @@ func TestParseArgs(t *testing.T) {
 	assert.False(t, action.enablePredicateErrorCache)
 }
 
+func TestAllocateBinpackTaskOrder(t *testing.T) {
+	const gpu = "nvidia.com/gpu"
+	const taskOrderResource = "binpack.taskOrder.resource"
+
+	for _, tc := range []struct {
+		name        string
+		resource    string
+		enableOrder bool
+		wantBinds   int
+	}{
+		{"default order leaves both nodes fragmented", "", true, 0},
+		{"larger GPU requests first fit the whole gang", gpu, true, 5},
+		{"task order can be disabled", gpu, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pods []*v1.Pod
+			for i, count := range []string{"4", "3", "4", "3", "2"} {
+				request := api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: gpu, Value: count})
+				pods = append(pods, util.BuildPod("ns", fmt.Sprintf("task-%d", i), "", v1.PodPending, request, "pg", nil, nil))
+			}
+			nodeResources := func() v1.ResourceList {
+				return api.BuildResourceList("8", "16Gi", api.ScalarResource{Name: gpu, Value: "8"}, api.ScalarResource{Name: "pods", Value: "10"})
+			}
+			test := uthelper.TestCommonStruct{
+				Name:             tc.name,
+				Plugins:          map[string]framework.PluginBuilder{gang.PluginName: gang.New, binpack.PluginName: binpack.New},
+				PodGroups:        []*schedulingv1.PodGroup{util.BuildPodGroup("pg", "ns", "q", 5, nil, schedulingv1.PodGroupInqueue)},
+				Pods:             pods,
+				Nodes:            []*v1.Node{util.BuildNode("n1", nodeResources(), nil), util.BuildNode("n2", nodeResources(), nil)},
+				Queues:           []*schedulingv1.Queue{util.BuildQueue("q", 1, nil)},
+				ExpectBindsNum:   tc.wantBinds,
+				MinimalBindCheck: true,
+			}
+			enabled := true
+			test.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: gang.PluginName, EnabledJobReady: &enabled},
+				{
+					Name: binpack.PluginName, EnabledNodeOrder: &enabled, EnabledTaskOrder: &tc.enableOrder,
+					Arguments: framework.Arguments{binpack.BinpackResources: gpu, taskOrderResource: tc.resource},
+				},
+			}}}, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckBind(0); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAllocate(t *testing.T) {
 	plugins := map[string]framework.PluginBuilder{
 		drf.PluginName:        drf.New,
