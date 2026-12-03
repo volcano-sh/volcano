@@ -139,12 +139,9 @@ func Run(opt *options.ServerOption) error {
 }
 
 func startMetricsServer(opt *options.ServerOption) {
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", commonutil.PromHandler())
-
 	server := &http.Server{
 		Addr:              opt.ListenAddress,
-		Handler:           mux,
+		Handler:           newMetricsMux(),
 		ReadHeaderTimeout: helpers.DefaultReadHeaderTimeout,
 		ReadTimeout:       helpers.DefaultReadTimeout,
 		WriteTimeout:      helpers.DefaultWriteTimeout,
@@ -153,4 +150,11 @@ func startMetricsServer(opt *options.ServerOption) {
 	if err := server.ListenAndServe(); err != nil {
 		klog.Errorf("start metrics http server failed: %v", err)
 	}
+}
+
+// newMetricsMux returns the handler that the metrics server serves.
+func newMetricsMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", commonutil.PromHandler())
+	return mux
 }
