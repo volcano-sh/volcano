@@ -137,6 +137,7 @@ func TestResetCmdRun(t *testing.T) {
 	resetPatch.ApplyFunc(os.Exit, func(code int) {
 		exitCalled = true
 	})
+	defer resetPatch.Reset()
 
 	for _, tc := range testCases {
 		exitCalled = false

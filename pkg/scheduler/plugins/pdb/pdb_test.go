@@ -35,8 +35,9 @@ const LabelName = "volcano.sh/job-name"
 
 func TestPreemptableAndReclaimableFn(t *testing.T) {
 	// 1. init task1 and task2
-	task1 := api.NewTaskInfo(makePod("test-pod1", map[string]string{LabelName: "job-1"}))
+	task1 := api.NewTaskInfo(makePod("test-pod1", map[string]string{LabelName: "job-1", "protected": "true"}))
 	task2 := api.NewTaskInfo(makePod("test-pod2", map[string]string{LabelName: "job-1"}))
+	unlabeled := api.NewTaskInfo(makePod("unlabeled", nil))
 	// 2. init tests
 	// (a. test without pdb
 	// (b. test with pdb, but no tasks can be evicted
@@ -53,6 +54,22 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 		preemptees:       []*api.TaskInfo{task1, task2},
 		expectVictims:    []*api.TaskInfo{task1, task2},
 		expectVictimsMap: map[*api.TaskInfo]bool{task1: true, task2: true},
+	}, {
+		name: "empty selector protects labeled and unlabeled pods in its namespace",
+		pdbs: []*pdbPolicy.PodDisruptionBudget{{
+			ObjectMeta: metav1.ObjectMeta{Name: "all", Namespace: "default"},
+			Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{}},
+		}},
+		preemptees:       []*api.TaskInfo{task1, unlabeled},
+		expectVictimsMap: map[*api.TaskInfo]bool{},
+	}, {
+		name: "nil selector matches neither labeled nor unlabeled pods",
+		pdbs: []*pdbPolicy.PodDisruptionBudget{{
+			ObjectMeta: metav1.ObjectMeta{Name: "none", Namespace: "default"},
+		}},
+		preemptees:       []*api.TaskInfo{task1, unlabeled},
+		expectVictims:    []*api.TaskInfo{task1, unlabeled},
+		expectVictimsMap: map[*api.TaskInfo]bool{task1: true, unlabeled: true},
 	}, {
 		name: "test with pdbs(can evict 0 pod)",
 		pdbs: []*pdbPolicy.PodDisruptionBudget{
@@ -83,6 +100,22 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 		preemptees:       []*api.TaskInfo{task1, task2},
 		expectVictims:    []*api.TaskInfo{task1},
 		expectVictimsMap: map[*api.TaskInfo]bool{task1: true},
+	}, {
+		name: "rejected pod leaves its shared budget for the next pod",
+		pdbs: []*pdbPolicy.PodDisruptionBudget{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
+				Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelName: "job-1"}}},
+				Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "default"},
+				Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"protected": "true"}}},
+			},
+		},
+		preemptees:       []*api.TaskInfo{task1, task2},
+		expectVictims:    []*api.TaskInfo{task2},
+		expectVictimsMap: map[*api.TaskInfo]bool{task2: true},
 	},
 	}
 

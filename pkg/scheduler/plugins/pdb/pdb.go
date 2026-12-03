@@ -80,14 +80,11 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 
 		// (c. range every task to check if it violates the PDB constraints.
 		// If task does not violate the PDB constraints, then add it to victims.
+		var matched []int
 		for _, task := range tasks {
+			matched = matched[:0]
 			pod := task.Pod
 			pdbForPodIsViolated := false
-
-			// A pod with no labels will not match any PDB. So, no need to check.
-			if len(pod.Labels) == 0 {
-				continue
-			}
 
 			for i, pdb := range pdbs {
 				if pdb.Namespace != pod.Namespace {
@@ -97,8 +94,7 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if err != nil {
 					continue
 				}
-				// A PDB with a nil or empty selector matches nothing.
-				if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+				if !selector.Matches(labels.Set(pod.Labels)) {
 					continue
 				}
 
@@ -107,16 +103,18 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if _, exist := pdb.Status.DisruptedPods[pod.Name]; exist {
 					continue
 				}
-				// Only decrement the matched pdb when it's not in its <DisruptedPods>;
-				// otherwise we may over-decrement the budget number.
-				pdbsAllowed[i]--
-
-				if pdbsAllowed[i] < 0 {
+				if pdbsAllowed[i] <= 0 {
 					pdbForPodIsViolated = true
+					break
 				}
+				matched = append(matched, i)
 			}
 
 			if !pdbForPodIsViolated {
+				// A rejected pod must not consume any of its other matching budgets.
+				for _, i := range matched {
+					pdbsAllowed[i]--
+				}
 				victims = append(victims, task)
 			} else {
 				klog.V(4).Infof("The pod <%s> of task <%s> violates the pdb constraint, so filter it from the victim list", task.Name, task.Pod.Name)

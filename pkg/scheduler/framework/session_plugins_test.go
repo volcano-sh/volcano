@@ -174,6 +174,20 @@ func TestUnifiedEvictable_TierWalkAndIntersection(t *testing.T) {
 	assert.Equal(t, api.TaskID("b"), result[0].UID)
 }
 
+func TestUnifiedEvictableEmptyIntersectionEndsTier(t *testing.T) {
+	candidates := []*api.TaskInfo{{UID: "x"}, {UID: "y"}}
+	ssn := &Session{
+		Tiers:               []conf.Tier{{Plugins: []conf.PluginOption{{Name: "a"}, {Name: "b"}, {Name: "permit-all"}}}},
+		unifiedEvictableFns: map[string]api.UnifiedEvictableFn{},
+	}
+	for name, allowed := range map[string][]*api.TaskInfo{"a": candidates[:1], "b": candidates[1:], "permit-all": candidates} {
+		ssn.AddUnifiedEvictableFn(name, func(_ *api.EvictionContext, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+			return allowed, 1
+		})
+	}
+	assert.Empty(t, ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangReclaim}, candidates))
+}
+
 func TestUnifiedEvictable_AbstainSkipped(t *testing.T) {
 	taskA := &api.TaskInfo{UID: "a"}
 	ctx := &api.EvictionContext{Kind: api.EvictionKindGangPreempt}
@@ -238,6 +252,79 @@ func TestUnifiedEvictable_EmptyCandidatesBlocksTier(t *testing.T) {
 	// victims is nil after the tier-0 loop so tier 1 is tried and fallback returns taskA.
 	assert.Len(t, result, 1)
 	assert.Equal(t, api.TaskID("a"), result[0].UID)
+}
+
+func TestVictimBundleFilterDisjointNominations(t *testing.T) {
+	tasks := []*api.TaskInfo{{UID: "protected"}, {UID: "free"}}
+	for _, tc := range []struct {
+		name     string
+		plugins  []conf.PluginOption
+		fallback bool
+	}{
+		{"disjoint nominations", []conf.PluginOption{{Name: "pdb"}, {Name: "quota"}}, false},
+		{"reject before disjoint nominations", []conf.PluginOption{{Name: "deny"}, {Name: "pdb"}, {Name: "quota"}}, true},
+		{"reject after disjoint nominations", []conf.PluginOption{{Name: "pdb"}, {Name: "quota"}, {Name: "deny"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ssn := &Session{
+				Tiers:               []conf.Tier{{Plugins: tc.plugins}, {Plugins: []conf.PluginOption{{Name: "fallback"}}}},
+				unifiedEvictableFns: map[string]api.UnifiedEvictableFn{},
+			}
+			ssn.AddUnifiedEvictableFn("pdb", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+				for _, task := range candidates {
+					if task.UID == "free" {
+						return []*api.TaskInfo{task}, 1
+					}
+				}
+				return nil, 1
+			})
+			ssn.AddUnifiedEvictableFn("quota", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+				return candidates[:1], 1
+			})
+			ssn.AddUnifiedEvictableFn("deny", func(_ *api.EvictionContext, _ []*api.TaskInfo) ([]*api.TaskInfo, int) { return nil, 1 })
+			ssn.AddUnifiedEvictableFn("fallback", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) { return candidates, 1 })
+			filter := ssn.VictimBundleFilter(&api.EvictionContext{Kind: api.EvictionKindGangReclaim})
+			if tc.fallback {
+				assert.Equal(t, tasks, filter(tasks))
+				return
+			}
+			assert.Empty(t, filter(tasks))
+			assert.Empty(t, filter(tasks[:1]))
+			assert.Equal(t, tasks[1:], filter(tasks[1:]))
+		})
+	}
+}
+
+func TestVictimBundleFilterWhenNoTierAdmits(t *testing.T) {
+	ssn := &Session{
+		Tiers: []conf.Tier{
+			{Plugins: []conf.PluginOption{{Name: "abstain"}}},
+			{Plugins: []conf.PluginOption{{Name: "budget"}}},
+			{Plugins: []conf.PluginOption{{Name: "fallback"}}},
+		},
+		unifiedEvictableFns: map[string]api.UnifiedEvictableFn{},
+	}
+	ssn.AddUnifiedEvictableFn("abstain", func(_ *api.EvictionContext, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		return nil, 0
+	})
+	ssn.AddUnifiedEvictableFn("budget", func(_ *api.EvictionContext, tasks []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		if len(tasks) == 1 && tasks[0].UID == "allowed" {
+			return tasks, 1
+		}
+		return nil, 1
+	})
+	ssn.AddUnifiedEvictableFn("fallback", func(_ *api.EvictionContext, tasks []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		if len(tasks) == 1 {
+			return tasks, 1
+		}
+		return nil, 1
+	})
+
+	tasks := []*api.TaskInfo{{UID: "protected"}, {UID: "allowed"}}
+	filter := ssn.VictimBundleFilter(&api.EvictionContext{Kind: api.EvictionKindGangReclaim})
+	assert.Empty(t, filter(tasks))
+	assert.Empty(t, filter(tasks[:1]))
+	assert.Equal(t, tasks[1:], filter(tasks[1:]))
 }
 
 func TestUnifiedEvictable_NoPluginsReturnsNil(t *testing.T) {
