@@ -76,6 +76,8 @@ type PluginOption struct {
 	EnabledPredicate *bool `yaml:"enablePredicate"`
 	// EnabledQueueNodeFilter defines whether queueNodeFilterFn is enabled; defaults to EnabledPredicate.
 	EnabledQueueNodeFilter *bool `yaml:"enableQueueNodeFilter"`
+	// EnabledBatchPredicate defines whether batchPredicateFn is enabled
+	EnabledBatchPredicate *bool `yaml:"enableBatchPredicate"`
 	// EnabledBestNode defines whether bestNodeFn is enabled
 	EnabledBestNode *bool `yaml:"enableBestNode"`
 	// EnabledNodeOrder defines whether NodeOrderFn is enabled
