@@ -153,6 +153,21 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 		if len(domainNodes) == 0 {
 			continue
 		}
+		jobHN := ssn.HyperNodes[domain]
+		if jobHN == nil {
+			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
+		}
+
+		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, nil, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
+		if ok {
+			placement := framework.NewStatement(ssn)
+			if err := placement.RecoverOperations(plan); err != nil {
+				placement.Discard()
+				return nil
+			}
+			stmt.Merge(placement)
+			return subJobHyperNodes
+		}
 		domainBundles := gp.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, domain)
 		if len(domainBundles) == 0 {
 			continue
@@ -169,10 +184,6 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 
 			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
 
-			jobHN := ssn.HyperNodes[domain]
-			if jobHN == nil {
-				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
-			}
 			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, attemptVictims, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
 			if !ok {
 				continue
