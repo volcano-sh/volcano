@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	pdbPolicy "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
@@ -31,6 +32,7 @@ import (
 	schedulingapi "volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
+	"volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/scheduler/actions/utils"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
@@ -430,3 +432,161 @@ func testTask(jobID api.JobID, name, node string, status api.TaskStatus, priorit
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestPreemptJobInDomains(t *testing.T) {
+	previousOpts := options.ServerOpts
+	options.ServerOpts = options.NewServerOption()
+	options.ServerOpts.MinNodesToFind = 1
+	t.Cleanup(func() { options.ServerOpts = previousOpts })
+	tests := []struct {
+		name          string
+		idleNode      bool
+		releasing     bool
+		reserved      bool
+		candidate     bool
+		wantEvictions bool
+		wantPlacement bool
+	}{
+		{name: "idle resource without victims", idleNode: true, wantPlacement: true},
+		{name: "idle resource with an eligible victim", idleNode: true, candidate: true, wantPlacement: true},
+		{name: "reuse releasing resource without victims", releasing: true, wantPlacement: true},
+		{name: "reuse releasing resource with an eligible victim", releasing: true, candidate: true, wantPlacement: true},
+		{name: "do not reuse reserved releasing resource", releasing: true, reserved: true},
+		{name: "fall back to eviction", candidate: true, wantEvictions: true, wantPlacement: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jobID := api.JobID("ns/target")
+			task := testTask(jobID, "target", "", api.Pending, 100, 1000)
+			job := api.NewJobInfo(jobID, task)
+			job.Queue, job.Priority = "q1", 100
+			job.MinAvailable = 1
+			jobs := map[api.JobID]*api.JobInfo{jobID: job}
+			nodes := map[string]*api.NodeInfo{}
+			var domainNodes []*api.NodeInfo
+			addNode := func(name string) *api.NodeInfo {
+				node := api.NewNodeInfo(&v1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: name},
+					Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
+				})
+				nodes[name] = node
+				domainNodes = append(domainNodes, node)
+				return node
+			}
+			addTask := func(node *api.NodeInfo, name string, status api.TaskStatus) {
+				id := api.JobID("ns/" + name)
+				member := testTask(id, name, node.Name, status, 10, 1000)
+				victimJob := api.NewJobInfo(id, member)
+				victimJob.Queue, victimJob.Priority, victimJob.MinAvailable = "q1", 10, 1
+				jobs[id] = victimJob
+				if err := node.AddTask(member); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.idleNode || tt.releasing {
+				node := addNode("available")
+				if tt.releasing {
+					addTask(node, "releasing", api.Releasing)
+				}
+				if tt.reserved {
+					addTask(node, "reserved", api.Pipelined)
+				}
+			}
+			if tt.candidate {
+				addTask(addNode("victim"), "victim", api.Running)
+			}
+			domain := framework.ClusterTopHyperNode
+			ssn := &framework.Session{
+				Jobs: jobs, Nodes: nodes,
+				Queues:        map[api.QueueID]*api.QueueInfo{"q1": {UID: "q1", Name: "q1"}},
+				HyperNodes:    api.HyperNodeInfoMap{domain: {Name: domain}},
+				RealNodesList: map[string][]*api.NodeInfo{domain: domainNodes},
+				Tiers:         []conf.Tier{{Plugins: []conf.PluginOption{{Name: "permit"}}}},
+			}
+			ssn.AddUnifiedEvictableFn("permit", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) { return candidates, 1 })
+			stmt := framework.NewStatement(ssn)
+			nominations := New().preemptJobInDomains(ssn, stmt, ssn.Queues[job.Queue], job)
+			assert.Equal(t, tt.wantEvictions, stmt.HasEvictions())
+			assert.Equal(t, tt.wantPlacement, len(nominations) > 0)
+			if tt.wantPlacement {
+				assert.Equal(t, api.Pipelined, job.Tasks[task.UID].Status)
+				live := job.Tasks[task.UID]
+				_, _, nominated := job.TaskSchedulingReason(task.UID)
+				assert.Equal(t, live.NodeName, nominated, "zero-victim placement must publish its node nomination")
+				assert.Equal(t, tt.wantEvictions, live.EvictionOccurred)
+			}
+			stmt.Discard()
+			assert.Equal(t, api.Pending, job.Tasks[task.UID].Status)
+			assert.False(t, job.Tasks[task.UID].PreserveNomination)
+			_, _, nominated := job.TaskSchedulingReason(task.UID)
+			assert.Empty(t, nominated)
+		})
+	}
+}
+
+func TestPreemptJobInDomains_SequentialJobsReuseReleasing(t *testing.T) {
+	previousOpts := options.ServerOpts
+	options.ServerOpts = options.NewServerOption()
+	options.ServerOpts.MinNodesToFind = 1
+	t.Cleanup(func() { options.ServerOpts = previousOpts })
+	newNode := func(name, cpu string) *api.NodeInfo {
+		return api.NewNodeInfo(&v1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu)}},
+		})
+	}
+	releasingNode, victimNode := newNode("releasing", "2"), newNode("victim", "1")
+	domain := framework.ClusterTopHyperNode
+	ssn := &framework.Session{
+		Jobs:          map[api.JobID]*api.JobInfo{},
+		Nodes:         map[string]*api.NodeInfo{releasingNode.Name: releasingNode, victimNode.Name: victimNode},
+		Queues:        map[api.QueueID]*api.QueueInfo{"q1": {UID: "q1", Name: "q1"}},
+		HyperNodes:    api.HyperNodeInfoMap{domain: {Name: domain}},
+		RealNodesList: map[string][]*api.NodeInfo{domain: {releasingNode, victimNode}},
+		Tiers:         []conf.Tier{{Plugins: []conf.PluginOption{{Name: "permit"}}}},
+	}
+	ssn.AddUnifiedEvictableFn("permit", func(_ *api.EvictionContext, tasks []*api.TaskInfo) ([]*api.TaskInfo, int) { return tasks, 1 })
+	for _, input := range []struct {
+		name   string
+		node   *api.NodeInfo
+		status api.TaskStatus
+		cpu    float64
+	}{
+		{"previous-victim", releasingNode, api.Releasing, 2000},
+		{"new-victim", victimNode, api.Running, 1000},
+	} {
+		id := api.JobID("ns/" + input.name)
+		task := testTask(id, input.name, input.node.Name, input.status, 10, input.cpu)
+		job := api.NewJobInfo(id, task)
+		job.Queue, job.Priority, job.MinAvailable = "q1", 10, 1
+		ssn.Jobs[id] = job
+		if err := input.node.AddTask(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var statements []*framework.Statement
+	defer func() {
+		for i := len(statements) - 1; i >= 0; i-- {
+			statements[i].Discard()
+		}
+	}()
+	for _, input := range []struct {
+		name          string
+		wantEvictions bool
+	}{
+		{"first", false}, {"second", false}, {"third", true},
+	} {
+		id := api.JobID("ns/" + input.name)
+		task := testTask(id, input.name, "", api.Pending, 100, 1000)
+		job := api.NewJobInfo(id, task)
+		job.Queue, job.Priority, job.MinAvailable = "q1", 100, 1
+		ssn.Jobs[id] = job
+		stmt := framework.NewStatement(ssn)
+		statements = append(statements, stmt)
+		nominations := New().preemptJobInDomains(ssn, stmt, ssn.Queues[job.Queue], job)
+		assert.NotEmpty(t, nominations, input.name)
+		assert.Equal(t, input.wantEvictions, stmt.HasEvictions(), input.name)
+		assert.Equal(t, api.Pipelined, job.Tasks[task.UID].Status, input.name)
+	}
+	assert.True(t, releasingNode.FutureIdle().IsEmpty(), "the first two jobs must reserve all earlier releases")
+}
