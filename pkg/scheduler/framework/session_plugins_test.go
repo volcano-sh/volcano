@@ -807,3 +807,155 @@ func TestQueueNodeFilterEnablement(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchPredicate_ChainedTierWalk(t *testing.T) {
+	nodeA := &api.NodeInfo{Name: "nodeA"}
+	nodeB := &api.NodeInfo{Name: "nodeB"}
+	nodeC := &api.NodeInfo{Name: "nodeC"}
+	task := &api.TaskInfo{Namespace: "ns", Name: "task"}
+	enabled := true
+
+	ssn := &Session{
+		Tiers: []conf.Tier{
+			{
+				Plugins: []conf.PluginOption{
+					{Name: "p0", EnabledBatchPredicate: &enabled},
+					{Name: "p1", EnabledBatchPredicate: &enabled},
+				},
+			},
+		},
+		batchPredicateFns: map[string]api.BatchPredicateFn{},
+	}
+
+	ssn.AddBatchPredicateFn("p0", func(_ *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		return []*api.NodeInfo{nodeA, nodeB}, map[string][]*api.Status{
+			"nodeC": {{Code: api.Unschedulable, Reason: "p0 rejects", Plugin: "p0"}},
+		}, nil
+	})
+	ssn.AddBatchPredicateFn("p1", func(_ *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		for _, node := range nodes {
+			if node.Name == "nodeC" {
+				t.Fatal("p1 observed nodeC which p0 already rejected")
+			}
+		}
+		return []*api.NodeInfo{nodeB}, map[string][]*api.Status{
+			"nodeA": {{Code: api.Unschedulable, Reason: "p1 rejects", Plugin: "p1"}},
+		}, nil
+	})
+
+	survivors, statusByNode, err := ssn.BatchPredicateFn(task, []*api.NodeInfo{nodeA, nodeB, nodeC})
+
+	assert.NoError(t, err)
+	assert.Equal(t, []*api.NodeInfo{nodeB}, survivors)
+	if !assert.NotNil(t, statusByNode) {
+		return
+	}
+	assert.Equal(t, "p1 rejects", statusByNode["nodeA"][0].Reason)
+	assert.Equal(t, "p0 rejects", statusByNode["nodeC"][0].Reason)
+	assert.NotContains(t, statusByNode, "nodeB")
+}
+
+func TestBatchPredicate_ShortCircuitsOnEmptySurvivors(t *testing.T) {
+	task := &api.TaskInfo{Namespace: "ns", Name: "task"}
+	nodeA := &api.NodeInfo{Name: "nodeA"}
+	enabled := true
+	p1Invoked := false
+
+	ssn := &Session{
+		Tiers: []conf.Tier{
+			{
+				Plugins: []conf.PluginOption{
+					{Name: "p0", EnabledBatchPredicate: &enabled},
+					{Name: "p1", EnabledBatchPredicate: &enabled},
+				},
+			},
+		},
+		batchPredicateFns: map[string]api.BatchPredicateFn{},
+	}
+
+	ssn.AddBatchPredicateFn("p0", func(_ *api.TaskInfo, _ []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		return nil, map[string][]*api.Status{
+			"nodeA": {{Code: api.Unschedulable, Reason: "no pooled node fits", Plugin: "p0"}},
+		}, nil
+	})
+	ssn.AddBatchPredicateFn("p1", func(_ *api.TaskInfo, _ []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		p1Invoked = true
+		return []*api.NodeInfo{nodeA}, nil, nil
+	})
+
+	survivors, statusByNode, err := ssn.BatchPredicateFn(task, []*api.NodeInfo{nodeA})
+
+	assert.NoError(t, err)
+	assert.Empty(t, survivors)
+	assert.False(t, p1Invoked, "next plugins must not run once no candidate survives")
+	assert.Equal(t, "no pooled node fits", statusByNode["nodeA"][0].Reason)
+}
+
+func TestBatchPredicate_ErrorStopsWalk(t *testing.T) {
+	task := &api.TaskInfo{Namespace: "ns", Name: "task"}
+	enabled := true
+	p1Invoked := false
+
+	ssn := &Session{
+		Tiers: []conf.Tier{
+			{
+				Plugins: []conf.PluginOption{
+					{Name: "p0", EnabledBatchPredicate: &enabled},
+					{Name: "p1", EnabledBatchPredicate: &enabled},
+				},
+			},
+		},
+		batchPredicateFns: map[string]api.BatchPredicateFn{},
+	}
+
+	ssn.AddBatchPredicateFn("p0", func(_ *api.TaskInfo, _ []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		return nil, nil, fmt.Errorf("extender unreachable")
+	})
+	ssn.AddBatchPredicateFn("p1", func(_ *api.TaskInfo, _ []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		p1Invoked = true
+		return nil, nil, nil
+	})
+
+	survivors, _, err := ssn.BatchPredicateFn(task, []*api.NodeInfo{{Name: "nodeA"}})
+
+	assert.ErrorContains(t, err, "extender unreachable")
+	assert.Nil(t, survivors)
+	assert.False(t, p1Invoked, "next plugins must not run after a whole-batch failure")
+}
+
+func TestBatchPredicate_DisabledAndUnregisteredPluginsSkipped(t *testing.T) {
+	task := &api.TaskInfo{Namespace: "ns", Name: "task"}
+	nodeA := &api.NodeInfo{Name: "nodeA"}
+	nodeB := &api.NodeInfo{Name: "nodeB"}
+	enabled := true
+	disabled := false
+	pDisabledInvoked := false
+
+	ssn := &Session{
+		Tiers: []conf.Tier{
+			{
+				Plugins: []conf.PluginOption{
+					{Name: "pDisabled", EnabledBatchPredicate: &disabled},
+					{Name: "pUnregistered", EnabledBatchPredicate: &enabled},
+					{Name: "pEnabled", EnabledBatchPredicate: &enabled},
+				},
+			},
+		},
+		batchPredicateFns: map[string]api.BatchPredicateFn{},
+	}
+
+	ssn.AddBatchPredicateFn("pDisabled", func(_ *api.TaskInfo, _ []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		pDisabledInvoked = true
+		return nil, nil, nil
+	})
+	ssn.AddBatchPredicateFn("pEnabled", func(_ *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+		return nodes, nil, nil
+	})
+
+	survivors, statusByNode, err := ssn.BatchPredicateFn(task, []*api.NodeInfo{nodeA, nodeB})
+
+	assert.NoError(t, err)
+	assert.False(t, pDisabledInvoked, "disabled batch predicate plugins must be skipped")
+	assert.Equal(t, []*api.NodeInfo{nodeA, nodeB}, survivors)
+	assert.Empty(t, statusByNode)
+}
