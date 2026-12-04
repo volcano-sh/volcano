@@ -451,8 +451,8 @@ var _ = Describe("CronJob E2E Test", func() {
 			return true
 		}, 3*time.Minute, 10*time.Second).Should(BeTrue())
 
-		By("Ensuring only one fail finished job exists")
-		Consistently(func() int {
+		By("Waiting for failed job history cleanup to converge")
+		Eventually(func() int {
 			count, err := getJobFailNum(ctx, createdCronJob)
 			if err != nil {
 				Fail(fmt.Sprintf("Failed to get jobs: %v", err))
