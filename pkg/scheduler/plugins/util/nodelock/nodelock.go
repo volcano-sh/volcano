@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 )
 
@@ -87,27 +88,6 @@ func updateNodeAnnotations(ctx context.Context, node *v1.Node, updateFunc func(a
 	return nil
 }
 
-func setNodeLock(nodeName string, lockName string) error {
-	ctx := context.Background()
-	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if _, ok := node.ObjectMeta.Annotations[lockName]; ok {
-		klog.V(3).Infof("node %s is locked", nodeName)
-		return fmt.Errorf("node %s is locked", nodeName)
-	}
-	updateFunc := func(annotations map[string]string) {
-		annotations[lockName] = time.Now().Format(time.RFC3339)
-	}
-	err = updateNodeAnnotations(ctx, node, updateFunc)
-	if err != nil {
-		return fmt.Errorf("setNodeLock exceeds retry count %d", MaxLockRetry)
-	}
-	klog.InfoS("Node lock set", "node", nodeName)
-	return nil
-}
-
 func ReleaseNodeLock(nodeName string, lockName string) error {
 	ctx := context.Background()
 	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
@@ -129,28 +109,36 @@ func ReleaseNodeLock(nodeName string, lockName string) error {
 	return nil
 }
 
-// LockNode try lock device 'lockName' on node 'nodeName'
+// LockNode acquires an absent or expired device lock on the node.
 func LockNode(nodeName string, lockName string) error {
 	ctx := context.Background()
-	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if _, ok := node.ObjectMeta.Annotations[lockName]; !ok {
-		return setNodeLock(nodeName, lockName)
-	}
-	lockTime, err := time.Parse(time.RFC3339, node.ObjectMeta.Annotations[lockName])
-	if err != nil {
-		return err
-	}
-	if time.Since(lockTime) > time.Minute*5 {
-		klog.V(3).InfoS("Node lock expired", "node", nodeName, "lockTime", lockTime)
-		err = ReleaseNodeLock(nodeName, lockName)
+	nodes := kubeClient.CoreV1().Nodes()
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		// Recheck the lock on every attempt: another client may have acquired it.
+		node, err := nodes.Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
-			klog.ErrorS(err, "Failed to release node lock", "node", nodeName)
 			return err
 		}
-		return setNodeLock(nodeName, lockName)
+		now := time.Now()
+		if value, ok := node.Annotations[lockName]; ok {
+			lockTime, err := time.Parse(time.RFC3339, value)
+			if err != nil {
+				return err
+			}
+			if now.Sub(lockTime) <= 5*time.Minute {
+				return fmt.Errorf("node %s has been locked within 5 minutes", nodeName)
+			}
+			klog.V(3).InfoS("Node lock expired", "node", nodeName, "lockTime", lockTime)
+		}
+		if node.Annotations == nil {
+			node.Annotations = make(map[string]string)
+		}
+		node.Annotations[lockName] = now.Format(time.RFC3339)
+		_, err = nodes.Update(ctx, node, metav1.UpdateOptions{})
+		return err
+	})
+	if err == nil {
+		klog.InfoS("Node lock set", "node", nodeName)
 	}
-	return fmt.Errorf("node %s has been locked within 5 minutes", nodeName)
+	return err
 }
