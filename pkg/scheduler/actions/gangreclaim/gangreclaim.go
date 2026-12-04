@@ -214,7 +214,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 			}
 			reclaimable, cached := reclaimableQueues[victimJob.Queue]
 			if !cached {
-				reclaimable = ssn.ReclaimableBy(victimJob.Queue, reclaimerJob.Queue)
+				reclaimable = ssn.QueueReclaimableBy(victimJob.Queue, reclaimerJob.Queue)
 				reclaimableQueues[victimJob.Queue] = reclaimable
 			}
 			if !reclaimable {

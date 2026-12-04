@@ -202,7 +202,7 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 			} else if j.Queue != job.Queue {
 				reclaimable, cached := reclaimableQueues[j.Queue]
 				if !cached {
-					reclaimable = ssn.ReclaimableBy(j.Queue, job.Queue)
+					reclaimable = ssn.QueueReclaimableBy(j.Queue, job.Queue)
 					reclaimableQueues[j.Queue] = reclaimable
 				}
 				if !reclaimable {

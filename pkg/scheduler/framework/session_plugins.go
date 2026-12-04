@@ -23,7 +23,6 @@ package framework
 import (
 	"context"
 	"errors"
-	"slices"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -1441,48 +1440,4 @@ func (ssn *Session) reconcileUnschedulableCache() {
 
 		ssn.unschedulableJobCache.Forget(jobID)
 	}
-}
-
-// ReclaimableBy reports whether a job in the reclaimer queue can reclaim from jobs in the victim queue.
-// The victim queue and its ancestors below the lowest common ancestor with the reclaimer queue must all
-// be reclaimable, so reclaimable=false on a parent queue protects its subtree from queues outside it.
-func (ssn *Session) ReclaimableBy(victim, reclaimer api.QueueID) bool {
-	if !ssn.Queues[victim].Reclaimable() {
-		return false
-	}
-	reclaimerScope := ssn.queueScope(reclaimer)
-	for _, id := range ssn.queueScope(victim)[1:] {
-		if slices.Contains(reclaimerScope, id) {
-			// Reached the lowest common ancestor.
-			return true
-		}
-		if q, found := ssn.Queues[id]; found && !q.Reclaimable() {
-			return false
-		}
-	}
-	return true
-}
-
-// queueScope returns queueID together with its ancestor queues, walking
-// Queue.Spec.Parent through ssn.Queues. Quota-plugin hints use the result to
-// scope Queue-local changes. The walk stops at the root, a missing parent, or a
-// cycle.
-func (ssn *Session) queueScope(queueID api.QueueID) []api.QueueID {
-	scope := []api.QueueID{queueID}
-	seen := map[api.QueueID]struct{}{queueID: {}}
-	current := queueID
-	for {
-		qi, ok := ssn.Queues[current]
-		if !ok || qi.Queue == nil || qi.Queue.Spec.Parent == "" {
-			break
-		}
-		parent := api.QueueID(qi.Queue.Spec.Parent)
-		if _, dup := seen[parent]; dup {
-			break
-		}
-		seen[parent] = struct{}{}
-		scope = append(scope, parent)
-		current = parent
-	}
-	return scope
 }
