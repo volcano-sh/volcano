@@ -900,6 +900,24 @@ func WaitNamespaceQueueCondition(
 	})
 }
 
+// UpdateNamespaceQueueParent changes a NamespaceQueue's spec.parent and returns
+// the admission error, if any, so callers can assert on rejections.
+func UpdateNamespaceQueueParent(ctx *TestContext, name, parent string) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		queue, err := ctx.Vcclient.SchedulingV1beta1().NamespaceQueues(ctx.Namespace).Get(
+			context.Background(), name, metav1.GetOptions{},
+		)
+		if err != nil {
+			return err
+		}
+		queue.Spec.Parent = parent
+		_, err = ctx.Vcclient.SchedulingV1beta1().NamespaceQueues(ctx.Namespace).Update(
+			context.Background(), queue, metav1.UpdateOptions{},
+		)
+		return err
+	})
+}
+
 func UpdateClusterQueueAllowedNamespaces(
 	ctx *TestContext,
 	name string,

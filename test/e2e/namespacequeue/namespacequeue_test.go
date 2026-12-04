@@ -562,6 +562,47 @@ var _ = Describe("NamespaceQueue", func() {
 		Expect(e2eutil.WaitNamespaceQueueDeleted(fixture.Ctx, namespaceQueueName)).NotTo(HaveOccurred())
 	})
 
+	It("moves a drained NamespaceQueue to another parent and detaches the namespace", func() {
+		fixture := e2eutil.NewNamespaceQueueFixture()
+		sourceQueueName := fixture.CreateClusterQueue([]string{fixture.Ctx.Namespace})
+		targetQueueName := fixture.CreateClusterQueue([]string{fixture.Ctx.Namespace})
+		namespaceQueueName := fixture.CreateNamespaceQueue("cluster/" + sourceQueueName)
+		jobSpec := func() *e2eutil.JobSpec {
+			return &e2eutil.JobSpec{
+				Name:      e2eutil.UniqueName("nq-reparent-job"),
+				Namespace: fixture.Ctx.Namespace,
+				Queue:     "namespace/" + namespaceQueueName,
+				Tasks: []e2eutil.TaskSpec{{
+					Name: "worker", Img: e2eutil.DefaultBusyBoxImage, Command: "sleep 300",
+					Min: 1, Rep: 1, Req: e2eutil.CPUResource("10m"),
+				}},
+			}
+		}
+
+		By("rejecting a parent change while a workload is running")
+		job := e2eutil.CreateJob(fixture.Ctx, jobSpec())
+		Expect(e2eutil.WaitNamespaceQueueJobReady(fixture.Ctx, job)).NotTo(HaveOccurred())
+		Expect(e2eutil.WaitNamespaceQueue(fixture.Ctx, namespaceQueueName, func(queue *schedulingv1beta1.NamespaceQueue) bool {
+			return !commonutil.IsNamespaceQueueDrained(queue.Status)
+		})).NotTo(HaveOccurred())
+		err := e2eutil.UpdateNamespaceQueueParent(fixture.Ctx, namespaceQueueName, "cluster/"+targetQueueName)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(commonutil.NamespaceQueueReasonParentChangeRequiresDrain))
+
+		By("moving the open queue once it is drained")
+		Expect(e2eutil.DeleteNamespaceQueueJob(fixture.Ctx, job)).NotTo(HaveOccurred())
+		Expect(e2eutil.WaitNamespaceQueue(fixture.Ctx, namespaceQueueName, func(queue *schedulingv1beta1.NamespaceQueue) bool {
+			return queue.Status.State == schedulingv1beta1.QueueStateOpen && commonutil.IsNamespaceQueueDrained(queue.Status)
+		})).NotTo(HaveOccurred())
+		Expect(e2eutil.UpdateNamespaceQueueParent(fixture.Ctx, namespaceQueueName, "cluster/"+targetQueueName)).NotTo(HaveOccurred())
+		Expect(e2eutil.WaitNamespaceQueueReady(fixture.Ctx, namespaceQueueName)).NotTo(HaveOccurred())
+
+		By("revoking the namespace from the old parent and scheduling under the new one")
+		Expect(e2eutil.UpdateClusterQueueAllowedNamespaces(fixture.Ctx, sourceQueueName, nil)).NotTo(HaveOccurred())
+		job = e2eutil.CreateJob(fixture.Ctx, jobSpec())
+		Expect(e2eutil.WaitNamespaceQueueJobReady(fixture.Ctx, job)).NotTo(HaveOccurred())
+	})
+
 	It("protects a parent NamespaceQueue from deletion while it has children", func() {
 		fixture := e2eutil.NewNamespaceQueueFixture()
 		queueName := fixture.CreateClusterQueue([]string{fixture.Ctx.Namespace})
