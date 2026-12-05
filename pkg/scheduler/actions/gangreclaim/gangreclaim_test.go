@@ -26,10 +26,16 @@ import (
 	schedulingapi "volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
+	"volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/scheduler/actions/utils"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/plugins/capacity"
+	"volcano.sh/volcano/pkg/scheduler/plugins/conformance"
+	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
+	"volcano.sh/volcano/pkg/scheduler/uthelper"
+	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
 func TestPickDomainsFromGradients_MaxDomainsAndDedup(t *testing.T) {
@@ -283,6 +289,98 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
 	assert.Len(t, victims, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
+}
+
+func TestGangReclaimRespectsPreemptionPolicy(t *testing.T) {
+	options.Default()
+
+	preemptable := map[string]string{v1beta1.PodPreemptable: "true"}
+	tests := []struct {
+		name          string
+		minAvailable  int32
+		pods          []*v1.Pod
+		expectEvicted []string
+	}{
+		{
+			name:         "PreemptLowerPriority reclaims from the overused queue",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod("c1", "victim", "n1", v1.PodRunning, api.BuildResourceList("2", "2Gi"), "pg1", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy("c1", "reclaimer", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "pg2", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{"c1/victim"},
+		},
+		{
+			name:         "default preemptionPolicy reclaims from the overused queue",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod("c1", "victim", "n1", v1.PodRunning, api.BuildResourceList("2", "2Gi"), "pg1", preemptable, nil),
+				util.BuildPod("c1", "reclaimer", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "pg2", nil, nil),
+			},
+			expectEvicted: []string{"c1/victim"},
+		},
+		{
+			name:         "Never does not reclaim",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod("c1", "victim", "n1", v1.PodRunning, api.BuildResourceList("2", "2Gi"), "pg1", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy("c1", "reclaimer", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "pg2", nil, nil, v1.PreemptNever),
+			},
+			expectEvicted: []string{},
+		},
+		{
+			name:         "mixed policy gang does not reclaim for a Never task",
+			minAvailable: 2,
+			pods: []*v1.Pod{
+				util.BuildPod("c1", "victim1", "n1", v1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", preemptable, nil),
+				util.BuildPod("c1", "victim2", "n1", v1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy("c1", "never", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "pg2", nil, nil, v1.PreemptNever),
+				util.BuildPodWithPreemptionPolicy("c1", "lower", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "pg2", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{},
+		},
+	}
+
+	trueValue := true
+	tiers := []conf.Tier{{
+		Plugins: []conf.PluginOption{
+			{Name: conformance.PluginName},
+			{Name: gang.PluginName, EnabledJobStarving: &trueValue, EnabledJobPipelined: &trueValue},
+			{Name: capacity.PluginName, EnabledQueueOrder: &trueValue, EnablePreemptive: &trueValue},
+		},
+	}}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			test := uthelper.TestCommonStruct{
+				Name: tt.name,
+				Plugins: map[string]framework.PluginBuilder{
+					conformance.PluginName: conformance.New,
+					gang.PluginName:        gang.New,
+					capacity.PluginName:    capacity.New,
+				},
+				PodGroups: []*v1beta1.PodGroup{
+					util.BuildPodGroup("pg1", "c1", "q1", 1, nil, v1beta1.PodGroupRunning),
+					util.BuildPodGroup("pg2", "c1", "q2", tt.minAvailable, nil, v1beta1.PodGroupInqueue),
+				},
+				Pods: tt.pods,
+				Nodes: []*v1.Node{
+					util.BuildNode("n1", api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
+				},
+				Queues: []*v1beta1.Queue{
+					util.BuildQueueWithResourcesQuantity("q1", api.BuildResourceList("0", "0Gi"), nil),
+					util.BuildQueueWithResourcesQuantity("q2", api.BuildResourceList("2", "2Gi"), nil),
+				},
+				ExpectEvictNum: len(tt.expectEvicted),
+				ExpectEvicted:  tt.expectEvicted,
+			}
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(i); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func testTask(jobID api.JobID, name, node string, status api.TaskStatus, priority int32, milliCPU float64) *api.TaskInfo {
