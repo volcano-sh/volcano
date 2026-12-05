@@ -20,9 +20,13 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
+	"k8s.io/klog/v2/ktesting"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
@@ -147,7 +151,76 @@ func TestResourceFitNodeHint(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := resourceFitNodeHint(job, rejection, test.oldObj, test.newObj)
+			got, err := (&ResourceFitHintProvider{}).resourceFitNodeHint(job, rejection, test.oldObj, test.newObj)
+			if err != nil {
+				t.Fatalf("resourceFitNodeHint() error = %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("resourceFitNodeHint() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// TestResourceFitNodeHintWithDRAExtendedResource covers KEP-5004: a node without allocatable for an
+// extended resource that is mapped to a DeviceClass can fit the rejected task, so node events must wake it.
+func TestResourceFitNodeHintWithDRAExtendedResource(t *testing.T) {
+	const gpu v1.ResourceName = "nvidia.com/gpu"
+	pod := podWithCPU("target", "1")
+	pod.Spec.Containers[0].Resources.Requests[gpu] = resource.MustParse("1")
+	task := api.NewTaskInfo(pod)
+	job := api.NewJobInfo("job", task)
+	rejection := unschedulable.Rejection{Tasks: []api.TaskID{task.UID}}
+
+	mapGPU := []v1.ResourceName{gpu}
+	draOnlyNode := nodeWithResources("2", "1Gi")
+	gpuNode := nodeWithResources("2", "1Gi")
+	gpuNode.Status.Allocatable[gpu] = resource.MustParse("1")
+
+	tests := []struct {
+		name   string
+		mapped []v1.ResourceName
+		oldObj any
+		newObj any
+		want   unschedulable.HintResult
+	}{
+		{
+			name:   "new DRA-only node can fit the pod once the DRA resource is excluded",
+			mapped: mapGPU,
+			newObj: draOnlyNode,
+			want:   unschedulable.HintWakeup,
+		},
+		{
+			name:   "new DRA-only node without a DeviceClass mapping cannot fit the pod",
+			newObj: draOnlyNode,
+			want:   unschedulable.HintSkip,
+		},
+		{
+			name:   "new node advertising the resource still fits through normal accounting",
+			mapped: mapGPU,
+			newObj: gpuNode,
+			want:   unschedulable.HintWakeup,
+		},
+		{
+			name:   "CPU increase on a DRA-only node wakes the pod",
+			mapped: mapGPU,
+			oldObj: nodeWithResources("0", "1Gi"),
+			newObj: draOnlyNode,
+			want:   unschedulable.HintWakeup,
+		},
+		{
+			name:   "CPU increase on a DRA-only node without a DeviceClass mapping is skipped",
+			oldObj: nodeWithResources("0", "1Gi"),
+			newObj: draOnlyNode,
+			want:   unschedulable.HintSkip,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &ResourceFitHintProvider{DRAResolver: newTestDRAResolver(t, test.mapped...)}
+
+			got, err := provider.resourceFitNodeHint(job, rejection, test.oldObj, test.newObj)
 			if err != nil {
 				t.Fatalf("resourceFitNodeHint() error = %v", err)
 			}
@@ -170,7 +243,7 @@ func TestResourceFitHintsWakeWhenRejectedTaskIsMissing(t *testing.T) {
 		{
 			name: "new Node",
 			hint: func(rejection unschedulable.Rejection) unschedulable.HintResult {
-				return newNodeFitHint(job, rejection, twoCPUs)
+				return newNodeFitHint(job, rejection, nil, nil, twoCPUs)
 			},
 		},
 		{
@@ -182,7 +255,7 @@ func TestResourceFitHintsWakeWhenRejectedTaskIsMissing(t *testing.T) {
 		{
 			name: "Node allocatable increase",
 			hint: func(rejection unschedulable.Rejection) unschedulable.HintResult {
-				return allocatableIncreaseHint(job, rejection, oneCPU, twoCPUs)
+				return allocatableIncreaseHint(job, rejection, nil, nil, oneCPU, twoCPUs)
 			},
 		},
 	}
@@ -236,4 +309,19 @@ func nodeWithOversubscriptionCPU(cpu, oversubscriptionMilliCPU string) *v1.Node 
 	node := nodeWithResources(cpu, "1Gi")
 	node.Annotations = map[string]string{api.OversubscriptionCPU: oversubscriptionMilliCPU}
 	return node
+}
+
+// newTestDRAResolver returns the DeviceClass resolver used by the DRA manager, populated with one
+// DeviceClass per extended resource name in mapped.
+func newTestDRAResolver(t *testing.T, mapped ...v1.ResourceName) fwk.DeviceClassResolver {
+	logger, _ := ktesting.NewTestContext(t)
+	resolver := extendedresourcecache.NewExtendedResourceCache(logger)
+	for _, name := range mapped {
+		resourceName := string(name)
+		resolver.OnAdd(&resourceapi.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "class-" + resourceName},
+			Spec:       resourceapi.DeviceClassSpec{ExtendedResourceName: &resourceName},
+		}, true)
+	}
+	return resolver
 }

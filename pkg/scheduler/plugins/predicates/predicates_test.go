@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,8 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/restartallcontainers"
+	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
+	"k8s.io/klog/v2/ktesting"
 	k8sframework "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	schedframework "k8s.io/kubernetes/pkg/scheduler/framework"
@@ -1701,4 +1704,85 @@ func TestDiscardRestoresEvictedTaskDeviceState(t *testing.T) {
 	}
 	assert.Equal(t, []int{1}, holders, "a restored victim keeps the device its annotation names")
 	assert.Equal(t, "1", task.Pod.Annotations[gpushare.GPUIndex], "a restored victim is not reassigned to another device")
+}
+
+func (p *fakeReservePlugin) PreBindPreFlight(_ context.Context, _ k8sframework.CycleState, _ *apiv1.Pod, _ string) (*k8sframework.PreBindPreFlightResult, *k8sframework.Status) {
+	return &k8sframework.PreBindPreFlightResult{AllowParallel: true}, nil
+}
+
+func (p *fakeReservePlugin) PreBind(_ context.Context, _ k8sframework.CycleState, _ *apiv1.Pod, _ string) *k8sframework.Status {
+	*p.calls = append(*p.calls, "prebind-"+p.name)
+	return p.status
+}
+
+// TestPreBindWithDRAExtendedResource covers KEP-5004: a pod that requests an extended resource
+// mapped to a DeviceClass has no resourceClaims, but the DRA plugin must still run in PreBind
+// to create the ResourceClaim for it.
+func TestPreBindWithDRAExtendedResource(t *testing.T) {
+	const gpu = "example.com/gpu"
+	gpuRequest := api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: gpu, Value: "1"})
+
+	tests := []struct {
+		name                string
+		mapped              []apiv1.ResourceName
+		request             apiv1.ResourceList
+		expectPreBindCalled bool
+	}{
+		{
+			name:                "extended resource mapped to a DeviceClass runs PreBind",
+			mapped:              []apiv1.ResourceName{gpu},
+			request:             gpuRequest,
+			expectPreBindCalled: true,
+		},
+		{
+			name:    "extended resource without a DeviceClass skips PreBind",
+			request: gpuRequest,
+		},
+		{
+			name:    "pod without extended resources skips PreBind",
+			mapped:  []apiv1.ResourceName{gpu},
+			request: api.BuildResourceList("1", "1Gi"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, true)
+
+			var calls []string
+			pp := New(nil).(*PredicatesPlugin)
+			pp.draResolver = newTestDRAResolver(t, tt.mapped...)
+			pp.PreBindPlugins = map[string]k8sframework.PreBindPlugin{
+				dynamicresources.Name: &fakeReservePlugin{name: dynamicresources.Name, calls: &calls},
+			}
+			pp.PreBindOrder = []string{dynamicresources.Name}
+
+			pod := util.BuildPod("ns", "p1", "node-1", apiv1.PodPending, tt.request, "pg", nil, nil)
+			bindCtx := &cache.BindContext{TaskInfo: api.NewTaskInfo(pod), Extensions: map[string]cache.BindContextExtension{}}
+			pp.SetupBindContextExtension(schedframework.NewCycleState(), bindCtx)
+			assert.NoError(t, pp.PreBind(context.Background(), bindCtx))
+
+			if tt.expectPreBindCalled {
+				assert.Equal(t, []string{"prebind-" + dynamicresources.Name}, calls)
+			} else {
+				assert.Empty(t, calls)
+			}
+		})
+	}
+}
+
+// newTestDRAResolver returns the DeviceClass resolver used by the DRA manager, populated with one
+// DeviceClass per extended resource name in mapped.
+func newTestDRAResolver(t *testing.T, mapped ...apiv1.ResourceName) k8sframework.DeviceClassResolver {
+	logger, _ := ktesting.NewTestContext(t)
+	resolver := extendedresourcecache.NewExtendedResourceCache(logger)
+	for _, name := range mapped {
+		resourceName := string(name)
+		resolver.OnAdd(&resourceapi.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "class-" + resourceName},
+			Spec:       resourceapi.DeviceClassSpec{ExtendedResourceName: &resourceName},
+		}, true)
+	}
+	return resolver
 }

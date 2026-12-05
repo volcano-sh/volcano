@@ -30,7 +30,12 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 )
 
-type ResourceFitHintProvider struct{}
+// ResourceFitHintProvider wakes Jobs rejected by resource fit when Pod or Node events may make them fit.
+// DRAResolver maps extended resources to DeviceClasses (KEP-5004); resources delegated to DRA on a
+// Node are not compared with its allocatable. A nil DRAResolver disables this.
+type ResourceFitHintProvider struct {
+	DRAResolver fwk.DeviceClassResolver
+}
 
 func (p *ResourceFitHintProvider) EventsToRegister(context.Context) ([]unschedulable.EventWithHint, error) {
 	podActionType := fwk.Delete
@@ -48,13 +53,13 @@ func (p *ResourceFitHintProvider) EventsToRegister(context.Context) ([]unschedul
 			Event:       fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.UpdateNodeAllocatable | fwk.UpdateNodeAnnotation},
 			JobKeysFn:   resourcefit.NodeGrowthJobKeys,
 			EventKeysFn: resourcefit.NodeGrowthEventKeys,
-			HintFn:      resourceFitNodeHint,
+			HintFn:      p.resourceFitNodeHint,
 		},
 		{
 			Event:       fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Add},
 			JobKeysFn:   resourcefit.NodeAddJobKeys,
 			EventKeysFn: resourcefit.NodeAddEventKeys,
-			HintFn:      resourceFitNodeHint,
+			HintFn:      p.resourceFitNodeHint,
 		},
 	}, nil
 }
@@ -97,7 +102,7 @@ func resourceFitPodHint(job *api.JobInfo, rejection unschedulable.Rejection, old
 	return resourceReleaseHint(job, rejection, api.GetPodResourceRequest(oldPod), api.GetPodResourceRequest(newPod)), nil
 }
 
-func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
+func (p *ResourceFitHintProvider) resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
 	newNode, ok := newObj.(*v1.Node)
 	if !ok || newNode == nil {
 		return unschedulable.HintWakeup, fmt.Errorf("expected new object to be *v1.Node, got %T", newObj)
@@ -105,7 +110,7 @@ func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, ol
 	// 1. A newly added Node triggers a retry when its allocatable resources can
 	// satisfy at least one rejected task's initial resource request.
 	if oldObj == nil {
-		return newNodeFitHint(job, rejection, api.NewNodeAllocatable(newNode)), nil
+		return newNodeFitHint(job, rejection, newNode, p.DRAResolver, api.NewNodeAllocatable(newNode)), nil
 	}
 	oldNode, ok := oldObj.(*v1.Node)
 	if !ok || oldNode == nil {
@@ -114,13 +119,14 @@ func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, ol
 
 	// 2. A Node update triggers a retry only when requested allocatable
 	// resources increase.
-	return allocatableIncreaseHint(job, rejection, api.NewNodeAllocatable(oldNode), api.NewNodeAllocatable(newNode)), nil
+	return allocatableIncreaseHint(job, rejection, newNode, p.DRAResolver, api.NewNodeAllocatable(oldNode), api.NewNodeAllocatable(newNode)), nil
 }
 
 // newNodeFitHint reports whether a newly added Node's allocatable resources can
-// satisfy at least one rejected task's initial resource request. Missing Job,
+// satisfy at least one rejected task's initial resource request. Extended
+// resources delegated to DRA on newNode (KEP-5004) are not compared. Missing Job,
 // rejection, or resource data returns HintWakeup.
-func newNodeFitHint(job *api.JobInfo, rejection unschedulable.Rejection, newAllocatable *api.Resource) unschedulable.HintResult {
+func newNodeFitHint(job *api.JobInfo, rejection unschedulable.Rejection, newNode *v1.Node, draResolver fwk.DeviceClassResolver, newAllocatable *api.Resource) unschedulable.HintResult {
 	if job == nil || len(rejection.Tasks) == 0 || newAllocatable == nil {
 		return unschedulable.HintWakeup
 	}
@@ -132,7 +138,7 @@ func newNodeFitHint(job *api.JobInfo, rejection unschedulable.Rejection, newAllo
 		if task.InitResreq == nil {
 			return unschedulable.HintWakeup
 		}
-		if task.InitResreq.LessEqual(newAllocatable, api.Zero) {
+		if task.InitResreq.WithoutDRADelegatedResources(newNode, draResolver).LessEqual(newAllocatable, api.Zero) {
 			return unschedulable.HintWakeup
 		}
 	}
@@ -180,8 +186,9 @@ func resourceReleaseHint(job *api.JobInfo, rejection unschedulable.Rejection, ol
 // A task triggers HintWakeup only when it fits within newAllocatable and one of
 // its requested resource dimensions increased. The event does not include the task state required to calculate
 // FutureIdle, so the next scheduling cycle performs the complete resource-fit
-// check. Missing Job, rejection, or resource data returns HintWakeup.
-func allocatableIncreaseHint(job *api.JobInfo, rejection unschedulable.Rejection, oldAllocatable, newAllocatable *api.Resource) unschedulable.HintResult {
+// check. Extended resources delegated to DRA on newNode (KEP-5004) are not
+// compared. Missing Job, rejection, or resource data returns HintWakeup.
+func allocatableIncreaseHint(job *api.JobInfo, rejection unschedulable.Rejection, newNode *v1.Node, draResolver fwk.DeviceClassResolver, oldAllocatable, newAllocatable *api.Resource) unschedulable.HintResult {
 	if job == nil || len(rejection.Tasks) == 0 || oldAllocatable == nil || newAllocatable == nil {
 		return unschedulable.HintWakeup
 	}
@@ -193,7 +200,8 @@ func allocatableIncreaseHint(job *api.JobInfo, rejection unschedulable.Rejection
 		if task.InitResreq == nil {
 			return unschedulable.HintWakeup
 		}
-		if task.InitResreq.LessEqual(newAllocatable, api.Zero) && requestedResourceIncreased(task.InitResreq, oldAllocatable, newAllocatable) {
+		request := task.InitResreq.WithoutDRADelegatedResources(newNode, draResolver)
+		if request.LessEqual(newAllocatable, api.Zero) && requestedResourceIncreased(request, oldAllocatable, newAllocatable) {
 			return unschedulable.HintWakeup
 		}
 	}

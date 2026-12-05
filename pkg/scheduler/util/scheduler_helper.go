@@ -313,21 +313,25 @@ func GetRealNodesByHyperNode(hyperNodes map[string]sets.Set[string], allNodes ma
 	return resultList, resultSet
 }
 
-// ValidateVictims returns an error if the resources of the victims can't satisfy the preemptor
-func ValidateVictims(preemptor *api.TaskInfo, node *api.NodeInfo, victims []*api.TaskInfo) error {
+// ValidateVictims returns an error if the resources of the victims can't satisfy the preemptor.
+// Extended resources delegated to DRA on the node (KEP-5004) are not part of node idle, so they
+// are left out of both the preemptor's request and the victims' released resources; whether the
+// DRA devices fit is decided by the DRA predicate. A nil draResolver disables this.
+func ValidateVictims(preemptor *api.TaskInfo, node *api.NodeInfo, victims []*api.TaskInfo, draResolver fwk.DeviceClassResolver) error {
 	// Victims should not be judged to be empty here.
 	// It is possible to complete the scheduling of the preemptor without evicting the task.
 	// In the first round, a large task (CPU: 8) is expelled, and a small task is scheduled (CPU: 2)
 	// When the following rounds of victims are empty, it is still allowed to schedule small tasks (CPU: 2)
 	futureIdle := node.FutureIdle()
 	for _, victim := range victims {
-		futureIdle.Add(victim.Resreq)
+		futureIdle.Add(victim.Resreq.WithoutDRADelegatedResources(node.Node, draResolver))
 	}
 	// Every resource of the preemptor needs to be less or equal than corresponding
 	// idle resource after preemption.
-	if !preemptor.InitResreq.LessEqual(futureIdle, api.Zero) {
+	request := preemptor.InitResreq.WithoutDRADelegatedResources(node.Node, draResolver)
+	if !request.LessEqual(futureIdle, api.Zero) {
 		return fmt.Errorf("not enough resources: requested <%v>, but future idle <%v>",
-			preemptor.InitResreq, futureIdle)
+			request, futureIdle)
 	}
 	return nil
 }
