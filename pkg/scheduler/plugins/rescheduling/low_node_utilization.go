@@ -199,7 +199,9 @@ func isContinueEvictPods(usage *NodeUtilization, totalAllocatableResource map[v1
 	}
 
 	for _, amount := range totalAllocatableResource {
-		if amount.CmpInt64(0) == 0 {
+		// Each victim's request is subtracted from the room left on the low
+		// nodes, so the room usually goes from positive straight to negative.
+		if amount.Sign() <= 0 {
 			return false
 		}
 	}
