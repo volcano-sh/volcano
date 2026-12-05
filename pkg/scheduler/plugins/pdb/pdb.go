@@ -130,9 +130,8 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 		return pdbFilterFn(preemptees), util.Permit
 	}
 
-	// 3. register VictimTasksFns, ReclaimableFn, PreemptableFn and UnifiedEvictableFn
-	victimsFns := []api.VictimTasksFn{pdbFilterFn}
-	ssn.AddVictimTasksFns(pp.Name(), victimsFns)
+	// 3. register VictimTasksFilterFn, ReclaimableFn, PreemptableFn and UnifiedEvictableFn
+	ssn.AddVictimTasksFilterFn(pp.Name(), pdbFilterFn)
 	ssn.AddReclaimableFn(pp.Name(), wrappedPdbFilterFn)
 	ssn.AddPreemptableFn(pp.Name(), wrappedPdbFilterFn)
 	// gangpreempt and gangreclaim filter victims only through UnifiedEvictableFn.
