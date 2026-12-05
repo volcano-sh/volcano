@@ -999,12 +999,15 @@ func (sc *SchedulerCache) UpdateSnapshot(snapshot *k8sutil.Snapshot) error {
 	klog.V(5).Infof("the snapshot is %v", snapshot)
 
 	snapshotGeneration := snapshot.GetGeneration()
-	// currentNodeNames record the names of nodes that exist in the cache for later deletion of nodes that do not exist in the snapshot.
-	currentNodeNames := make(map[string]bool)
+	// Nodes missing from readyNodeNames are removed from the snapshot. A deleted node can be
+	// back in sc.Nodes as a NotReady placeholder created by addTask, so only Ready nodes count.
+	readyNodeNames := make(map[string]bool)
 	var nodesToUpdate []*schedulingapi.NodeInfo
 
 	for _, node := range sc.Nodes {
-		currentNodeNames[node.info.Name] = true
+		if node.info.Ready() {
+			readyNodeNames[node.info.Name] = true
+		}
 	}
 
 	// Traverse the doubly linked list starting from the head, only processing nodes whose Generation is greater than the previous snapshot's Generation.
@@ -1030,7 +1033,7 @@ func (sc *SchedulerCache) UpdateSnapshot(snapshot *k8sutil.Snapshot) error {
 		snapshot.SetGeneration(sc.headNode.info.Generation)
 	}
 	// Remove deleted nodes and rebuild node lists in place
-	snapshot.RemoveDeletedNodesFromSnapshot(currentNodeNames)
+	snapshot.RemoveDeletedNodesFromSnapshot(readyNodeNames)
 	klog.V(2).Infof("Snapshot updated: generation=%d, total nodes num=%d, updated nodes num=%d",
 		snapshot.GetGeneration(), len(snapshot.GetFwkNodeInfoMap()), len(nodesToUpdate))
 	return nil
