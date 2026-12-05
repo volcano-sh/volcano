@@ -17,6 +17,9 @@ limitations under the License.
 package gangreclaim
 
 import (
+	"slices"
+
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/actions/utils"
@@ -145,6 +148,14 @@ func (gr *Action) UnInitialize() {}
 func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.Statement, queue *api.QueueInfo, job *api.JobInfo) map[api.SubJobID]string {
 	pending := utils.CollectPendingTasksForGangEviction(ssn, job)
 	if len(pending) == 0 {
+		return nil
+	}
+	// The pending tasks are placed together with the evictions, so one task
+	// that must not preempt blocks reclaiming for the whole gang.
+	if slices.ContainsFunc(pending, func(task *api.TaskInfo) bool {
+		return task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
+	}) {
+		klog.V(3).Infof("Job <%s/%s> has a task with preemptionPolicy Never, skip reclaim", job.Namespace, job.Name)
 		return nil
 	}
 	if queue != nil && !ssn.Preemptive(queue, pending) {
