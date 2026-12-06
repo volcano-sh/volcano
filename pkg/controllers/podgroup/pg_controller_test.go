@@ -1415,3 +1415,89 @@ func TestNoPodGroupCreatedForWhenKubeGroupNameAnnotationExists(t *testing.T) {
 		assert.Equal(t, 1, len(pgList.Items), "Expected 1 PodGroup, found %d: %v", len(pgList.Items), names)
 	})
 }
+
+func TestAddReplicaSetReadsPodsFromInformerCache(t *testing.T) {
+	namespace := "test"
+	rsUID := types.UID("rs-uid-cache")
+	pgName := vcbatch.PodgroupNamePrefix + string(rsUID)
+
+	tests := []struct {
+		name     string
+		selector *metav1.LabelSelector
+	}{
+		{
+			name:     "selector with matchLabels",
+			selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "rs1"}},
+		},
+		{
+			name: "selector with only matchExpressions",
+			selector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"rs1"}},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newFakeController()
+			rs := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "rs1",
+					Namespace: namespace,
+					UID:       rsUID,
+					Annotations: map[string]string{
+						scheduling.VolcanoGroupMinMemberAnnotationKey: "2",
+					},
+				},
+				Spec: appsv1.ReplicaSetSpec{
+					Replicas: ptr.To[int32](2),
+					Selector: tt.selector,
+				},
+			}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "rs1-pod",
+					Namespace: namespace,
+					Labels:    map[string]string{"app": "rs1"},
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs1", UID: rsUID, Controller: ptr.To(true)},
+					},
+				},
+				Spec: v1.PodSpec{SchedulerName: "volcano"},
+			}
+			// A pod of another workload in the same namespace must not be picked.
+			otherPod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "a-other-pod",
+					Namespace: namespace,
+					Labels:    map[string]string{"app": "other"},
+				},
+				Spec: v1.PodSpec{SchedulerName: "volcano"},
+			}
+
+			_, err := c.kubeClient.AppsV1().ReplicaSets(namespace).Create(context.TODO(), rs, metav1.CreateOptions{})
+			assert.NoError(t, err)
+			for _, p := range []*v1.Pod{pod, otherPod} {
+				_, err = c.kubeClient.CoreV1().Pods(namespace).Create(context.TODO(), p, metav1.CreateOptions{})
+				assert.NoError(t, err)
+				assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(p))
+			}
+
+			kubeClient := c.kubeClient.(*kubeclient.Clientset)
+			kubeClient.ClearActions()
+			c.addReplicaSet(rs)
+
+			for _, action := range kubeClient.Actions() {
+				assert.False(t, action.Matches("list", "pods"), "addReplicaSet should list pods from the informer cache, not the apiserver")
+			}
+			podGroup, err := c.vcClient.SchedulingV1beta1().PodGroups(namespace).Get(context.TODO(), pgName, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, int32(2), podGroup.Spec.MinMember)
+			pgList, err := c.vcClient.SchedulingV1beta1().PodGroups(namespace).List(context.TODO(), metav1.ListOptions{})
+			assert.NoError(t, err)
+			assert.Len(t, pgList.Items, 1)
+		})
+	}
+}
