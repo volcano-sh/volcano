@@ -508,6 +508,160 @@ func TestEnqueueAndAllocatable(t *testing.T) {
 	}
 }
 
+// TestEnqueueWithGateReservations checks that enqueue counts the gate reservations that
+// allocation counts (pods whose queue allocation gate was removed but that are still
+// Pending), so it does not admit a PodGroup whose pods allocation would then refuse.
+func TestEnqueueWithGateReservations(t *testing.T) {
+	n1 := util.BuildNode("n1", api.BuildResourceList("4", "8Gi", []api.ScalarResource{{Name: "pods", Value: "20"}}...), nil)
+
+	// reservedPod is a Pending pod whose queue allocation gate was already removed.
+	reservedPod := func(name, pg, cpu string) *corev1.Pod {
+		pod := util.BuildPod("ns1", name, "", corev1.PodPending, api.BuildResourceList(cpu, "100Mi"), pg, nil, nil)
+		pod.Annotations[schedulingv1beta1.QueueAllocationGateKey] = "true"
+		return pod
+	}
+	pendingPod := func(name, pg, cpu string) *corev1.Pod {
+		return util.BuildPod("ns1", name, "", corev1.PodPending, api.BuildResourceList(cpu, "100Mi"), pg, nil, nil)
+	}
+	podGroup := func(name, queue string, phase schedulingv1beta1.PodGroupPhase, minCPU string) *schedulingv1beta1.PodGroup {
+		pg := util.BuildPodGroup(name, "ns1", queue, 1, nil, phase)
+		minResources := api.BuildResourceList(minCPU, "100Mi")
+		pg.Spec.MinResources = &minResources
+		return pg
+	}
+	// orphan is a Spark-like job whose driver failed: its PodGroup stays Running with no
+	// allocated task, so inqueue ignores it, but its executor keeps a gate reservation.
+	orphan := func(queue, executorCPU string) ([]*corev1.Pod, *schedulingv1beta1.PodGroup) {
+		driver := util.BuildPod("ns1", "orphan-driver", "n1", corev1.PodFailed, api.BuildResourceList("200m", "100Mi"), "pg-orphan", nil, nil)
+		return []*corev1.Pod{driver, reservedPod("orphan-executor", "pg-orphan", executorCPU)},
+			podGroup("pg-orphan", queue, schedulingv1beta1.PodGroupRunning, "1")
+	}
+
+	queueLimit := api.BuildResourceList("1", "8Gi")
+	q1 := util.BuildQueueWithResourcesQuantity("q1", nil, queueLimit)
+	hierarchy := []*schedulingv1beta1.Queue{
+		buildQueueWithParents("root", "", nil, nil),
+		buildQueueWithParents("parent", "root", nil, queueLimit),
+		buildQueueWithParents("leaf-a", "parent", nil, nil),
+		buildQueueWithParents("leaf-b", "parent", nil, nil),
+	}
+
+	orphanPods, orphanPG := orphan("q1", "800m")
+	smallOrphanPods, smallOrphanPG := orphan("q1", "500m")
+	leafOrphanPods, leafOrphanPG := orphan("leaf-a", "800m")
+
+	tests := []struct {
+		uthelper.TestCommonStruct
+		hierarchy bool
+		gateOff   bool
+	}{
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:         "reservation of a job inqueue ignores keeps out a PodGroup that does not fit",
+			Pods:         append([]*corev1.Pod{pendingPod("new", "pg-new", "500m")}, orphanPods...),
+			PodGroups:    []*schedulingv1beta1.PodGroup{orphanPG, podGroup("pg-new", "q1", schedulingv1beta1.PodGroupPending, "500m")},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupPending},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:         "reservation of a job inqueue ignores leaves room for a PodGroup that fits",
+			Pods:         append([]*corev1.Pod{pendingPod("new", "pg-new", "200m")}, orphanPods...),
+			PodGroups:    []*schedulingv1beta1.PodGroup{orphanPG, podGroup("pg-new", "q1", schedulingv1beta1.PodGroupPending, "200m")},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupInqueue},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name: "reservation inside an admitted job's minResources is not counted twice",
+			Pods: []*corev1.Pod{reservedPod("a-0", "pg-a", "800m"), pendingPod("new", "pg-new", "200m")},
+			PodGroups: []*schedulingv1beta1.PodGroup{
+				podGroup("pg-a", "q1", schedulingv1beta1.PodGroupInqueue, "800m"),
+				podGroup("pg-new", "q1", schedulingv1beta1.PodGroupPending, "200m"),
+			},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupInqueue},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name: "reservations beyond an admitted job's minResources are counted",
+			Pods: []*corev1.Pod{
+				reservedPod("a-0", "pg-a", "200m"), reservedPod("a-1", "pg-a", "200m"),
+				reservedPod("a-2", "pg-a", "200m"), reservedPod("a-3", "pg-a", "200m"),
+				pendingPod("new", "pg-new", "500m"),
+			},
+			PodGroups: []*schedulingv1beta1.PodGroup{
+				podGroup("pg-a", "q1", schedulingv1beta1.PodGroupInqueue, "200m"),
+				podGroup("pg-new", "q1", schedulingv1beta1.PodGroupPending, "500m"),
+			},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupPending},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:         "Pending PodGroup that kept a reservation does not count it on top of its minResources",
+			Pods:         []*corev1.Pod{reservedPod("self-0", "pg-self", "600m")},
+			PodGroups:    []*schedulingv1beta1.PodGroup{podGroup("pg-self", "q1", schedulingv1beta1.PodGroupPending, "600m")},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-self": scheduling.PodGroupInqueue},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:      "Pending PodGroup counts the larger of its minResources and its own reservation",
+			Pods:      append([]*corev1.Pod{reservedPod("self-0", "pg-self", "600m")}, smallOrphanPods...),
+			PodGroups: []*schedulingv1beta1.PodGroup{smallOrphanPG, podGroup("pg-self", "q1", schedulingv1beta1.PodGroupPending, "300m")},
+			Queues:    []*schedulingv1beta1.Queue{q1},
+			// 600m own reservation + 500m orphan reservation exceeds 1000m; 300m + 500m would not.
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-self": scheduling.PodGroupPending},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name: "PodGroup enqueued earlier in the cycle does not count its reservation twice",
+			// pg-a-self is ordered first; once admitted, its 600m reservation is covered by its
+			// minResources, so pg-b still fits: 600m + 400m.
+			Pods: []*corev1.Pod{reservedPod("self-0", "pg-a-self", "600m"), pendingPod("b-0", "pg-b", "400m")},
+			PodGroups: []*schedulingv1beta1.PodGroup{
+				podGroup("pg-a-self", "q1", schedulingv1beta1.PodGroupPending, "600m"),
+				podGroup("pg-b", "q1", schedulingv1beta1.PodGroupPending, "400m"),
+			},
+			Queues: []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"ns1/pg-a-self": scheduling.PodGroupInqueue,
+				"ns1/pg-b":      scheduling.PodGroupInqueue,
+			},
+		}},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:         "reservation in one leaf counts at the shared parent",
+			Pods:         append([]*corev1.Pod{pendingPod("new", "pg-new", "500m")}, leafOrphanPods...),
+			PodGroups:    []*schedulingv1beta1.PodGroup{leafOrphanPG, podGroup("pg-new", "leaf-b", schedulingv1beta1.PodGroupPending, "500m")},
+			Queues:       hierarchy,
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupPending},
+		}, hierarchy: true},
+		{TestCommonStruct: uthelper.TestCommonStruct{
+			Name:         "feature gate off: reservations are not counted",
+			Pods:         append([]*corev1.Pod{pendingPod("new", "pg-new", "500m")}, orphanPods...),
+			PodGroups:    []*schedulingv1beta1.PodGroup{orphanPG, podGroup("pg-new", "q1", schedulingv1beta1.PodGroupPending, "500m")},
+			Queues:       []*schedulingv1beta1.Queue{q1},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{"ns1/pg-new": scheduling.PodGroupInqueue},
+		}, gateOff: true},
+	}
+
+	for i, test := range tests {
+		t.Run(test.Name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulingGatesQueueAdmission, !test.gateOff)
+			trueValue := true
+			tiers := []conf.Tier{{Plugins: []conf.PluginOption{{
+				Name:               PluginName,
+				EnabledAllocatable: &trueValue,
+				EnabledOverused:    &trueValue,
+				EnabledJobEnqueued: &trueValue,
+				EnabledHierarchy:   &test.hierarchy,
+			}}}}
+			test.Plugins = map[string]framework.PluginBuilder{PluginName: New}
+			test.Nodes = []*corev1.Node{n1}
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{enqueue.New()})
+			if err := test.CheckAll(i); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func Test_capacityPlugin_OnSessionOpenWithHierarchy(t *testing.T) {
 	plugins := map[string]framework.PluginBuilder{PluginName: New, predicates.PluginName: predicates.New, gang.PluginName: gang.New}
 	trueValue := true
