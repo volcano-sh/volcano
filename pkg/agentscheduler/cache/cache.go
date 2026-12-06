@@ -1000,7 +1000,8 @@ func (sc *SchedulerCache) UpdateSnapshot(snapshot *k8sutil.Snapshot) error {
 
 	snapshotGeneration := snapshot.GetGeneration()
 	// Nodes missing from readyNodeNames are removed from the snapshot. A deleted node can be
-	// back in sc.Nodes as a NotReady placeholder created by addTask, so only Ready nodes count.
+	// back in sc.Nodes as a placeholder created by addTask. NotReady here means only that
+	// placeholder state: no v1.Node in the cache (UnInitialized), so only Ready nodes count.
 	readyNodeNames := make(map[string]bool)
 	var nodesToUpdate []*schedulingapi.NodeInfo
 
