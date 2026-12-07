@@ -32,8 +32,6 @@ const (
 	MaxDomainsKey = "maxDomains"
 	// AllowWholeBundleKey toggles whether whole-job ("whole-bundle") victim bundles may be selected.
 	AllowWholeBundleKey = "allowWholeBundle"
-	// VictimOrderPolicyKey selects safe-first or priority-first victim bundle ordering.
-	VictimOrderPolicyKey = "victimOrderPolicy"
 	// defaultMaxDomains is used when maxDomains is unset or invalid (<= 0).
 	defaultMaxDomains = 8
 	// defaultWholeBundleOn is the default for allowWholeBundle.
@@ -74,14 +72,7 @@ func (gp *Action) parseArguments(ssn *framework.Session) {
 		gp.maxDomains = defaultMaxDomains
 	}
 	arguments.GetBool(&gp.allowWholeBundle, AllowWholeBundleKey)
-	configuredPolicy := string(utils.VictimOrderSafeFirst)
-	arguments.GetString(&configuredPolicy, VictimOrderPolicyKey)
-	policy, valid := utils.ParseVictimOrderPolicy(configuredPolicy)
-	if !valid {
-		klog.Warningf("Invalid %s value %q for action %s, falling back to %q",
-			VictimOrderPolicyKey, configuredPolicy, gp.Name(), utils.VictimOrderSafeFirst)
-	}
-	gp.victimOrderPolicy = policy
+	gp.victimOrderPolicy = utils.VictimOrderFromArguments(arguments, gp.Name())
 
 	// Honor allocate's predicateErrorCacheEnable for the per-sub-job simulation, defaulting to
 	// enabled when allocate is not configured.

@@ -295,24 +295,6 @@ func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {
 	assert.Equal(t, api.TaskID("b"), bundles[1].Tasks[0].UID)
 }
 
-func TestParseVictimOrderPolicy(t *testing.T) {
-	tests := []struct {
-		value string
-		want  VictimOrderPolicy
-		valid bool
-	}{
-		{value: string(VictimOrderSafeFirst), want: VictimOrderSafeFirst, valid: true},
-		{value: string(VictimOrderPriorityFirst), want: VictimOrderPriorityFirst, valid: true},
-		{value: "unknown", want: VictimOrderSafeFirst, valid: false},
-	}
-
-	for _, test := range tests {
-		policy, valid := ParseVictimOrderPolicy(test.value)
-		assert.Equal(t, test.want, policy)
-		assert.Equal(t, test.valid, valid)
-	}
-}
-
 func TestSortBundlesForPreempt_VictimOrderPolicy(t *testing.T) {
 	lowPriorityJob := &api.JobInfo{UID: "low", Priority: 10}
 	highPriorityJob := &api.JobInfo{UID: "high", Priority: 50}

@@ -59,9 +59,9 @@ func TestParseArguments(t *testing.T) {
 			{
 				Name: "gangreclaim",
 				Arguments: map[string]interface{}{
-					MaxDomainsKey:        5,
-					AllowWholeBundleKey:  false,
-					VictimOrderPolicyKey: string(utils.VictimOrderPriorityFirst),
+					MaxDomainsKey:              5,
+					AllowWholeBundleKey:        false,
+					utils.VictimOrderPolicyKey: string(utils.VictimOrderPriorityFirst),
 				},
 			},
 		},
@@ -106,7 +106,7 @@ func TestParseArguments_InvalidVictimOrderPolicyFallsBackToDefault(t *testing.T)
 			{
 				Name: "gangreclaim",
 				Arguments: map[string]interface{}{
-					VictimOrderPolicyKey: "invalid",
+					utils.VictimOrderPolicyKey: "invalid",
 				},
 			},
 		},

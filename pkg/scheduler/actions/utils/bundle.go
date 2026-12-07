@@ -22,7 +22,10 @@ import (
 	"slices"
 	"sort"
 
+	"k8s.io/klog/v2"
+
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/framework"
 )
 
 type BundleType int
@@ -44,14 +47,19 @@ const (
 	VictimOrderPriorityFirst VictimOrderPolicy = "priority-first"
 )
 
-// ParseVictimOrderPolicy validates a configured gang-aware victim ordering policy.
-func ParseVictimOrderPolicy(value string) (VictimOrderPolicy, bool) {
-	policy := VictimOrderPolicy(value)
-	switch policy {
+const VictimOrderPolicyKey = "victimOrderPolicy"
+
+// VictimOrderFromArguments reads the shared gang preemption and reclaim policy.
+func VictimOrderFromArguments(arguments framework.Arguments, action string) VictimOrderPolicy {
+	value := string(VictimOrderSafeFirst)
+	arguments.GetString(&value, VictimOrderPolicyKey)
+	switch policy := VictimOrderPolicy(value); policy {
 	case VictimOrderSafeFirst, VictimOrderPriorityFirst:
-		return policy, true
+		return policy
 	default:
-		return VictimOrderSafeFirst, false
+		klog.Warningf("Invalid %s value %q for action %s, falling back to %q",
+			VictimOrderPolicyKey, value, action, VictimOrderSafeFirst)
+		return VictimOrderSafeFirst
 	}
 }
 
@@ -350,37 +358,22 @@ func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, policy VictimO
 }
 
 func bundleLess(l, r *Bundle, need *api.Resource, policy VictimOrderPolicy, lessVictimJobFn func(l, r *api.JobInfo) bool) bool {
-	if cmp := compareBundlePolicy(l, r, policy, lessVictimJobFn); cmp != 0 {
-		return cmp < 0
+	if policy == VictimOrderPriorityFirst && l.Job != nil && r.Job != nil && l.Job.UID != r.Job.UID {
+		if l.Job.Priority != r.Job.Priority {
+			return l.Job.Priority < r.Job.Priority
+		}
+	}
+	if l.Type != r.Type {
+		return l.Type < r.Type
+	}
+	if order := compareVictimJobs(l.Job, r.Job, lessVictimJobFn); order != 0 {
+		return order < 0
 	}
 	iroi, jroi := bundleROI(l, need), bundleROI(r, need)
 	if iroi != jroi {
 		return iroi > jroi
 	}
 	return stableBundleLess(l, r)
-}
-
-func compareBundlePolicy(l, r *Bundle, policy VictimOrderPolicy, lessVictimJobFn func(l, r *api.JobInfo) bool) int {
-	if policy == VictimOrderPriorityFirst {
-		if cmp := compareJobPriority(l, r); cmp != 0 {
-			return cmp
-		}
-	}
-	if cmp := compareBundleType(l, r); cmp != 0 {
-		return cmp
-	}
-	return compareVictimJobs(l.Job, r.Job, lessVictimJobFn)
-}
-
-func compareBundleType(l, r *Bundle) int {
-	return cmp.Compare(l.Type, r.Type)
-}
-
-func compareJobPriority(l, r *Bundle) int {
-	if l == nil || r == nil || l.Job == nil || r.Job == nil || l.Job.UID == r.Job.UID {
-		return 0
-	}
-	return cmp.Compare(l.Job.Priority, r.Job.Priority)
 }
 
 func compareVictimJobs(l, r *api.JobInfo, lessVictimJobFn func(l, r *api.JobInfo) bool) int {
@@ -404,10 +397,7 @@ func compareVictimQueues(l, r *Bundle, lessQueueFn func(l, r *api.QueueInfo) boo
 			return cmp
 		}
 	}
-	if lq.UID < rq.UID {
-		return -1
-	}
-	return 1
+	return cmp.Compare(lq.UID, rq.UID)
 }
 
 func compareLess(lBeforeR, rBeforeL bool) int {
