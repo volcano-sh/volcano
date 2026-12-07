@@ -669,6 +669,19 @@ func TestTaskSchedulingReasonNomination(t *testing.T) {
 			lastTx:         &TransactionContext{Status: Pipelined, NodeName: "node1", EvictionOccurred: true},
 			wantNomination: "",
 		},
+		{
+			name:           "zero-victim plan retains nomination",
+			live:           TransactionContext{Status: Pipelined, NodeName: "node1", PreserveNomination: true},
+			wantNomination: "node1",
+		},
+		{
+			name: "ordinary pipeline publishes no nomination",
+			live: TransactionContext{Status: Pipelined, NodeName: "node1"},
+		},
+		{
+			name: "rolled-back plan publishes no nomination",
+			live: TransactionContext{Status: Pending, NodeName: "node1", PreserveNomination: true},
+		},
 	}
 
 	for _, tt := range tests {
