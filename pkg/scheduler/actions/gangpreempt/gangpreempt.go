@@ -148,6 +148,10 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 		if len(domainNodes) == 0 {
 			continue
 		}
+		domainIdle := utils.SumIdleAndReleasing(domainNodes)
+		if !jobNeed.LessEqual(domainIdle, api.Zero) {
+			continue
+		}
 		jobHN := ssn.HyperNodes[domain]
 		if jobHN == nil {
 			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
@@ -162,6 +166,15 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 			}
 			stmt.Merge(placement)
 			return subJobHyperNodes
+		}
+	}
+
+	// Only select new victims after every candidate domain has failed to place
+	// the job using resources already idle or releasing in this session.
+	for _, domain := range domains {
+		domainNodes := ssn.RealNodesList[domain]
+		if len(domainNodes) == 0 {
+			continue
 		}
 		domainBundles := gp.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, domain)
 		if len(domainBundles) == 0 {
@@ -179,6 +192,10 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 
 			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
 
+			jobHN := ssn.HyperNodes[domain]
+			if jobHN == nil {
+				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
+			}
 			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, attemptVictims, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
 			if !ok {
 				continue
