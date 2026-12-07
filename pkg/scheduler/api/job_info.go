@@ -91,6 +91,16 @@ type TransactionContext struct {
 	Status                TaskStatus
 }
 
+// NominatedNodeName returns the planned node while a task waits for allocation.
+// A pipelined task needs a nomination after an eviction, or when its plan reuses
+// resources released by an earlier eviction without evicting additional tasks.
+func (tc TransactionContext) NominatedNodeName() string {
+	if tc.Status == Pipelined && (tc.EvictionOccurred || tc.PreserveNomination) {
+		return tc.NodeName
+	}
+	return ""
+}
+
 // Clone returns a clone of TransactionContext
 func (ctx *TransactionContext) Clone() *TransactionContext {
 	if ctx == nil {
@@ -1028,9 +1038,7 @@ func (ji *JobInfo) TaskSchedulingReason(tid TaskID) (reason, msg, nominatedNodeN
 		)
 		// Derive the nomination from the live transaction, not the LastTransaction snapshot used for the message above.
 		liveCtx := taskInfo.GetTransactionContext()
-		if liveCtx.Status == Pipelined && liveCtx.NodeName != "" && (liveCtx.EvictionOccurred || liveCtx.PreserveNomination) {
-			nominatedNodeName = liveCtx.NodeName
-		}
+		nominatedNodeName = liveCtx.NominatedNodeName()
 		return PodReasonUnschedulable, msg, nominatedNodeName
 	case Pending:
 		var nodeSummary string

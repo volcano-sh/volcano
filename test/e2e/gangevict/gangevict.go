@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -116,6 +117,122 @@ func createGangJob(ctx *e2eutil.TestContext, name, queue, pri string, req v1.Res
 		},
 	}
 	return e2eutil.CreateJob(ctx, spec)
+}
+
+// verifyZeroVictimReuse exercises the same resource-reuse scenario within a
+// queue (preempt) or across queues (reclaim). Hold victims in Terminating so
+// both requesters must wait for releasing resources rather than fresh Idle.
+func verifyZeroVictimReuse(ctx *e2eutil.TestContext, prefix, victimQueue, targetQueue, victimPriority, targetPriority string) {
+	var victims []*batchv1alpha1.Job
+	originalPods := make(map[string][]v1.Pod)
+	originalUIDs := sets.New[string]()
+	for _, suffix := range []string{"a", "b"} {
+		victim := e2eutil.CreateJob(ctx, &e2eutil.JobSpec{
+			Name: prefix + "-victim-" + suffix, Queue: victimQueue, Pri: victimPriority, Min: 2,
+			Tasks: []e2eutil.TaskSpec{{
+				Img: e2eutil.DefaultNginxImage, Req: e2eutil.CPU1Mem1, Min: 2, Rep: 2,
+				Labels: map[string]string{schedulingv1beta1.PodPreemptable: "true"},
+				// Ignore SIGTERM to keep a real releasing-resource window until
+				// kubelet enforces the grace period; a grace period alone does not
+				// stop nginx from exiting immediately on SIGTERM.
+				Command:               "trap '' TERM; while true; do sleep 1; done",
+				DefaultGracefulPeriod: ptr.To(int64(60)),
+			}},
+		})
+		Expect(e2eutil.WaitTasksReady(ctx, victim, 2)).To(Succeed())
+		pods, err := ctx.Kubeclient.CoreV1().Pods(victim.Namespace).List(context.TODO(), metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods.Items {
+			if metav1.IsControlledBy(&pod, victim) {
+				Expect(pod.DeletionTimestamp).To(BeNil())
+				Expect(pod.Status.Phase).To(Equal(v1.PodRunning))
+				originalPods[victim.Name] = append(originalPods[victim.Name], pod)
+				originalUIDs.Insert(string(pod.UID))
+			}
+		}
+		Expect(originalPods[victim.Name]).To(HaveLen(2))
+		victims = append(victims, victim)
+	}
+
+	By("Submitting two smaller requesters concurrently while the cluster is full")
+	requesters := make([]*batchv1alpha1.Job, 2)
+	var submitted sync.WaitGroup
+	for i := range requesters {
+		submitted.Add(1)
+		go func(i int) {
+			defer submitted.Done()
+			defer GinkgoRecover()
+			requesters[i] = createGangJob(ctx, fmt.Sprintf("%s-requester-%d", prefix, i), targetQueue, targetPriority, e2eutil.CPU1Mem1, 1, 1, false)
+		}(i)
+	}
+	submitted.Wait()
+	for _, job := range requesters {
+		Expect(job).NotTo(BeNil())
+	}
+
+	By("Waiting for both requesters to receive node nominations before victims exit")
+	Eventually(func() (bool, error) {
+		for _, job := range requesters {
+			pods, err := ctx.Kubeclient.CoreV1().Pods(job.Namespace).List(context.TODO(), metav1.ListOptions{})
+			if err != nil {
+				return false, err
+			}
+			nominated := false
+			for _, pod := range pods.Items {
+				if metav1.IsControlledBy(&pod, job) && pod.Status.NominatedNodeName != "" {
+					nominated = true
+				}
+			}
+			if !nominated {
+				return false, nil
+			}
+		}
+		return true, nil
+	}, 45*time.Second, 200*time.Millisecond).Should(BeTrue())
+	for _, job := range requesters {
+		Expect(e2eutil.WaitTasksReady(ctx, job, 1)).To(Succeed())
+	}
+
+	By("Checking eviction events against original Pod UIDs so replacements cannot hide extra evictions")
+	var evicted sets.Set[string]
+	Eventually(func() (int, error) {
+		events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+		if err != nil {
+			return 0, err
+		}
+		evicted = sets.New[string]()
+		for _, event := range events.Items {
+			uid := string(event.InvolvedObject.UID)
+			if event.Reason == "Evict" && originalUIDs.Has(uid) {
+				evicted.Insert(uid)
+			}
+		}
+		return evicted.Len(), nil
+	}, 30*time.Second, time.Second).Should(Equal(2))
+	var survivor *batchv1alpha1.Job
+	for _, job := range victims {
+		count := 0
+		for _, pod := range originalPods[job.Name] {
+			if evicted.Has(string(pod.UID)) {
+				count++
+			}
+		}
+		Expect(count).To(Or(Equal(0), Equal(2)), "evictions must belong to one whole gang")
+		if count == 0 {
+			Expect(survivor).To(BeNil(), "exactly one gang must survive untouched")
+			survivor = job
+		}
+	}
+	Expect(survivor).NotTo(BeNil())
+	Consistently(func(g Gomega) {
+		for _, original := range originalPods[survivor.Name] {
+			pod, err := ctx.Kubeclient.CoreV1().Pods(original.Namespace).Get(context.TODO(), original.Name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pod.UID).To(Equal(original.UID))
+			g.Expect(pod.DeletionTimestamp).To(BeNil())
+			g.Expect(pod.Status.Phase).To(Equal(v1.PodRunning))
+		}
+	}, 10*time.Second, time.Second).Should(Succeed())
 }
 
 // roleSpec describes one role of a multi-role gang job. minAvailable is the
@@ -577,6 +694,15 @@ var _ = Describe("GangPreempt E2E Test", func() {
 		bReady := countReadyTasks(ctx, victimB)
 		Expect((aReady == 0 && bReady == 2) || (aReady == 2 && bReady == 0)).To(BeTrue(),
 			"expected exactly one gang broken: victimA=%d, victimB=%d", aReady, bReady)
+	})
+
+	It("GP-9: zero-victim placement reuses a whole gang's remaining releasing capacity", func() {
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{gpQueue}, NodesNumLimit: 4, NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{gpQueue: deservedCPU(4)},
+			PriorityClasses:  map[string]int32{gpHighPri: gpHighPriVal, gpLowPri: gpLowPriVal},
+		})
+		verifyZeroVictimReuse(ctx, "gp-zero", gpQueue, gpQueue, gpLowPri, gpHighPri)
 	})
 
 	// GP-4: Whole-bundle preemption breaks both gangs when needed for large preemptor.
@@ -1219,6 +1345,17 @@ var _ = Describe("GangReclaim E2E Test", func() {
 		bReady := countReadyTasks(ctx, victimB)
 		Expect((aReady == 0 && bReady == 2) || (aReady == 2 && bReady == 0)).To(BeTrue(),
 			"expected exactly one gang broken: victimA=%d, victimB=%d", aReady, bReady)
+	})
+
+	It("GR-8: zero-victim placement reuses a reclaimed gang's remaining releasing capacity", func() {
+		const trainQueue, inferQueue = "gr-zero-train", "gr-zero-infer"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{trainQueue, inferQueue}, NodesNumLimit: 4, NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{trainQueue: deservedCPU(2), inferQueue: deservedCPU(2)},
+			PriorityClasses:  map[string]int32{grLowPri: grLowPriVal},
+		})
+		// Equal priorities isolate cross-queue reclaim from priority-based preemption.
+		verifyZeroVictimReuse(ctx, "gr-zero", trainQueue, inferQueue, grLowPri, grLowPri)
 	})
 
 	// GR-3: Basic gang reclaim from overusing queue.
