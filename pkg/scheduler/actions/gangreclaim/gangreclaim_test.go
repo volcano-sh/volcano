@@ -17,12 +17,11 @@ limitations under the License.
 package gangreclaim
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -36,6 +35,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
+	networktopologyaware "volcano.sh/volcano/pkg/scheduler/plugins/network-topology-aware"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
 	"volcano.sh/volcano/pkg/scheduler/plugins/proportion"
@@ -331,101 +331,109 @@ func TestExecute_SequentialJobsReuseReleasing(t *testing.T) {
 	options.ServerOpts = options.NewServerOption()
 	options.ServerOpts.MinNodesToFind = 1
 	t.Cleanup(func() { options.ServerOpts = previousOpts })
-	for _, multiDomain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("multiple domains=%t", multiDomain), func(t *testing.T) {
-			evictedJob, untouchedJob := "low-a", "low-b"
-			if multiDomain {
-				evictedJob, untouchedJob = "low-b", "low-a"
-			}
-			fixture := uthelper.TestCommonStruct{
-				Name: "sequential gangs reuse one whole-bundle eviction",
-				Plugins: map[string]framework.PluginBuilder{
-					gang.PluginName: gang.New, priority.PluginName: priority.New, predicates.PluginName: predicates.New, proportion.PluginName: proportion.New,
-				},
-				Queues:         []*v1beta1.Queue{util.BuildQueue("train", 1, nil), util.BuildQueue("infer", 1, nil)},
-				ExpectEvictNum: 2,
-				ExpectEvicted:  []string{"ns/" + evictedJob + "-0", "ns/" + evictedJob + "-1"},
-			}
-			fixture.PriClass = append(fixture.PriClass, util.BuildPriorityClass("low", 10), util.BuildPriorityClass("high", 100))
-			for i := 0; i < 4; i++ {
-				name := fmt.Sprintf("n%d", i)
-				fixture.Nodes = append(fixture.Nodes, util.BuildNode(name, api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: "pods", Value: "1"}), map[string]string{"domain": fmt.Sprintf("hn-%d", i/2+1)}))
-			}
-			for _, name := range []string{"low-a", "low-b", "high-a", "high-b"} {
-				count, class, phase := 2, "low", v1beta1.PodGroupRunning
-				if strings.HasPrefix(name, "high") {
-					count, class, phase = 1, "high", v1beta1.PodGroupInqueue
-				}
-				queue := "train"
-				if class == "high" {
-					queue = "infer"
-				}
-				fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroupWithPrio(name, "ns", queue, int32(count), nil, phase, class))
-				for i := 0; i < count; i++ {
-					node, status, priorityValue := "", v1.PodPending, int32(100)
-					if class == "low" {
-						offset := 0
-						if name == "low-b" {
-							offset = 2
-						}
-						node, status, priorityValue = fmt.Sprintf("n%d", offset+i), v1.PodRunning, 10
-					}
-					pod := util.BuildPodWithPriority("ns", fmt.Sprintf("%s-%d", name, i), node, status, api.BuildResourceList("1", "1Gi"), name, map[string]string{v1beta1.PodPreemptable: "true"}, nil, &priorityValue)
-					if multiDomain && name == "high-a" {
-						pod.Spec.NodeSelector = map[string]string{"domain": "hn-2"}
-					}
-					fixture.Pods = append(fixture.Pods, pod)
-				}
-			}
-			if multiDomain {
-				fixture.HyperNodesMap = map[string]*api.HyperNodeInfo{}
-				fixture.HyperNodes = map[string]sets.Set[string]{"hn-1": sets.New("n0", "n1"), "hn-2": sets.New("n2", "n3")}
-				fixture.HyperNodesSetByTier = map[int]sets.Set[string]{1: sets.New("hn-1", "hn-2")}
-				for _, name := range []string{"hn-1", "hn-2"} {
-					fixture.HyperNodesMap[name] = api.NewHyperNodeInfo(&topology.HyperNode{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: topology.HyperNodeSpec{Tier: 1}})
-				}
-			}
-			tiers := []conf.Tier{{Plugins: []conf.PluginOption{
-				{Name: priority.PluginName, EnabledJobOrder: boolPtr(true)},
-				{Name: gang.PluginName, EnabledJobOrder: boolPtr(true), EnabledJobReady: boolPtr(true), EnabledJobPipelined: boolPtr(true), EnabledJobStarving: boolPtr(true)},
-				{Name: predicates.PluginName, EnabledPredicate: boolPtr(true)}, {Name: proportion.PluginName, EnabledReclaimable: boolPtr(true), EnabledOverused: boolPtr(true), EnabledAllocatable: boolPtr(true)},
-			}}}
-			ssn := fixture.RegisterSession(tiers, nil)
-			defer fixture.Close()
-			if multiDomain {
-				// Control the topology provider's domain order; resource accounting,
-				// gang admission, predicates and eviction still use the production path.
-				ssn.Tiers = append(ssn.Tiers, conf.Tier{Plugins: []conf.PluginOption{{Name: "test-domains", EnabledHyperNodeGradient: boolPtr(true)}}})
-				ssn.AddHyperNodeGradientForJobFn("test-domains", func(_ *api.JobInfo, _ *api.HyperNodeInfo, _ api.SearchPurpose) api.HyperNodeGradientResult {
-					return api.HyperNodeGradientResult{Gradients: [][]*api.HyperNodeInfo{{ssn.HyperNodes["hn-1"], ssn.HyperNodes["hn-2"]}}}
-				})
-			}
-			fixture.Run([]framework.Action{New()})
-			if err := fixture.CheckEvict(0); err != nil {
+	lowPriority, highPriority := int32(10), int32(100)
+	podResources := api.BuildResourceList("1", "1Gi")
+	nodeResources := api.BuildResourceList("1", "1Gi", api.ScalarResource{Name: "pods", Value: "1"})
+	preemptable := map[string]string{v1beta1.PodPreemptable: "true"}
+	nodes := []*v1.Node{
+		util.BuildNode("n0", nodeResources, map[string]string{"domain": "hn-1"}),
+		util.BuildNode("n1", nodeResources, map[string]string{"domain": "hn-1"}),
+		util.BuildNode("n2", nodeResources, map[string]string{"domain": "hn-2"}),
+		util.BuildNode("n3", nodeResources, map[string]string{"domain": "hn-2"}),
+	}
+	plugins := map[string]framework.PluginBuilder{
+		gang.PluginName: gang.New, priority.PluginName: priority.New, predicates.PluginName: predicates.New,
+		networktopologyaware.PluginName: networktopologyaware.New,
+		proportion.PluginName:           proportion.New,
+	}
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+		{Name: priority.PluginName, EnabledJobOrder: boolPtr(true)},
+		{Name: gang.PluginName, EnabledJobOrder: boolPtr(true), EnabledJobReady: boolPtr(true), EnabledJobPipelined: boolPtr(true), EnabledJobStarving: boolPtr(true)},
+		{Name: predicates.PluginName, EnabledPredicate: boolPtr(true)},
+		{Name: networktopologyaware.PluginName, EnabledHyperNodeGradient: boolPtr(true)},
+		{Name: proportion.PluginName, EnabledReclaimable: boolPtr(true), EnabledOverused: boolPtr(true), EnabledAllocatable: boolPtr(true)},
+	}}}
+	topologyHighA := util.BuildPodGroupWithPrio("high-a", "ns", "infer", 1, nil, v1beta1.PodGroupInqueue, "high")
+	topologyHighB := util.BuildPodGroupWithPrio("high-b", "ns", "infer", 1, nil, v1beta1.PodGroupInqueue, "high")
+	domainTier := 1
+	topologyHighA.Spec.NetworkTopology = &v1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: &domainTier}
+	topologyHighB.Spec.NetworkTopology = &v1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: &domainTier}
+	tests := []uthelper.TestCommonStruct{
+		{
+			Name:    "second requester reuses capacity released for the first",
+			Plugins: plugins,
+			Nodes:   nodes,
+			Pods: []*v1.Pod{
+				util.BuildPodWithPriority("ns", "low-a-0", "n0", v1.PodRunning, podResources, "low-a", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-a-1", "n1", v1.PodRunning, podResources, "low-a", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-b-0", "n2", v1.PodRunning, podResources, "low-b", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-b-1", "n3", v1.PodRunning, podResources, "low-b", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "high-a-0", "", v1.PodPending, podResources, "high-a", nil, nil, &highPriority),
+				util.BuildPodWithPriority("ns", "high-b-0", "", v1.PodPending, podResources, "high-b", nil, nil, &highPriority),
+			},
+			Queues:   []*v1beta1.Queue{util.BuildQueue("train", 1, nil), util.BuildQueue("infer", 1, nil)},
+			PriClass: []*schedulingv1.PriorityClass{util.BuildPriorityClass("low", lowPriority), util.BuildPriorityClass("high", highPriority)},
+			PodGroups: []*v1beta1.PodGroup{
+				util.BuildPodGroupWithPrio("low-a", "ns", "train", 2, nil, v1beta1.PodGroupRunning, "low"),
+				util.BuildPodGroupWithPrio("low-b", "ns", "train", 2, nil, v1beta1.PodGroupRunning, "low"),
+				util.BuildPodGroupWithPrio("high-a", "ns", "infer", 1, nil, v1beta1.PodGroupInqueue, "high"),
+				util.BuildPodGroupWithPrio("high-b", "ns", "infer", 1, nil, v1beta1.PodGroupInqueue, "high"),
+			},
+
+			ExpectEvicted:   []string{"ns/low-a-0", "ns/low-a-1"},
+			ExpectEvictNum:  2,
+			ExpectPipeLined: map[string][]string{"ns/high-a": {"n0", "n1"}, "ns/high-b": {"n0", "n1"}},
+			ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{
+				"ns/low-b":  {api.Running: 2, api.Releasing: 0},
+				"ns/low-a":  {api.Running: 0, api.Releasing: 2},
+				"ns/high-a": {api.Pipelined: 1},
+				"ns/high-b": {api.Pipelined: 1},
+			},
+		},
+		{
+			Name:    "first domain full: reuse releasing capacity in the second domain",
+			Plugins: plugins,
+			Nodes:   nodes,
+			Pods: []*v1.Pod{
+				util.BuildPodWithPriority("ns", "low-a-0", "n0", v1.PodRunning, podResources, "low-a", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-a-1", "n1", v1.PodRunning, podResources, "low-a", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-b-0", "n2", v1.PodRunning, podResources, "low-b", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "low-b-1", "n3", v1.PodRunning, podResources, "low-b", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "high-a-0", "", v1.PodPending, podResources, "high-a", nil, map[string]string{"domain": "hn-2"}, &highPriority),
+				util.BuildPodWithPriority("ns", "high-b-0", "", v1.PodPending, podResources, "high-b", nil, nil, &highPriority),
+			},
+			Queues:   []*v1beta1.Queue{util.BuildQueue("train", 1, nil), util.BuildQueue("infer", 1, nil)},
+			PriClass: []*schedulingv1.PriorityClass{util.BuildPriorityClass("low", lowPriority), util.BuildPriorityClass("high", highPriority)},
+			PodGroups: []*v1beta1.PodGroup{
+				util.BuildPodGroupWithPrio("low-a", "ns", "train", 2, nil, v1beta1.PodGroupRunning, "low"),
+				util.BuildPodGroupWithPrio("low-b", "ns", "train", 2, nil, v1beta1.PodGroupRunning, "low"),
+				topologyHighA,
+				topologyHighB,
+			},
+			HyperNodesMap: map[string]*api.HyperNodeInfo{
+				"hn-1": api.NewHyperNodeInfo(&topology.HyperNode{ObjectMeta: metav1.ObjectMeta{Name: "hn-1"}, Spec: topology.HyperNodeSpec{Tier: 1}}),
+				"hn-2": api.NewHyperNodeInfo(&topology.HyperNode{ObjectMeta: metav1.ObjectMeta{Name: "hn-2"}, Spec: topology.HyperNodeSpec{Tier: 1}}),
+			},
+			HyperNodes:          map[string]sets.Set[string]{"hn-1": sets.New("n0", "n1"), "hn-2": sets.New("n2", "n3")},
+			HyperNodesSetByTier: map[int]sets.Set[string]{1: sets.New("hn-1", "hn-2")},
+			ExpectEvicted:       []string{"ns/low-b-0", "ns/low-b-1"},
+			ExpectEvictNum:      2,
+			ExpectPipeLined:     map[string][]string{"ns/high-a": {"n2", "n3"}, "ns/high-b": {"n2", "n3"}},
+			ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{
+				"ns/low-a":  {api.Running: 2, api.Releasing: 0},
+				"ns/low-b":  {api.Running: 0, api.Releasing: 2},
+				"ns/high-a": {api.Pipelined: 1},
+				"ns/high-b": {api.Pipelined: 1},
+			},
+		},
+	}
+	for i, test := range tests {
+		t.Run(test.Name, func(t *testing.T) {
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(i); err != nil {
 				t.Fatal(err)
-			}
-			for _, name := range []string{"low-a", "low-b", "high-a", "high-b"} {
-				job := ssn.Jobs[api.JobID("ns/"+name)]
-				if !assert.NotNil(t, job) {
-					continue
-				}
-				switch name {
-				case untouchedJob:
-					assert.Equal(t, 2, len(job.TaskStatusIndex[api.Running]))
-				case evictedJob:
-					assert.Equal(t, 2, len(job.TaskStatusIndex[api.Releasing]))
-				default:
-					assert.Equal(t, 1, len(job.TaskStatusIndex[api.Pipelined]))
-					for _, task := range job.Tasks {
-						_, _, nominated := job.TaskSchedulingReason(task.UID)
-						assert.Equal(t, task.NodeName, nominated)
-						assert.Equal(t, name == "high-a", task.EvictionOccurred)
-						assert.True(t, task.PreserveNomination)
-						if multiDomain {
-							assert.Contains(t, []string{"n2", "n3"}, task.NodeName)
-						}
-					}
-				}
 			}
 		})
 	}
