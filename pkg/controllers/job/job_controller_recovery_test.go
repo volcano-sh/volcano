@@ -205,15 +205,23 @@ func TestAbsentJobRequestsDrainThroughWorker(t *testing.T) {
 }
 
 func TestOrdinaryPodEventsKeepPolicySemantics(t *testing.T) {
+	const exitCode int32 = 3
 	for _, tc := range []struct {
 		name                      string
 		add, changed, sameVersion bool
+		outOfSync                 bool
+		phase                     v1.PodPhase
 		want                      bus.Event
 	}{
-		{"initial-add", true, false, false, bus.PodPendingEvent},
-		{"failure-transition", false, true, false, bus.PodFailedEvent},
-		{"unchanged-failure", false, false, false, bus.OutOfSyncEvent},
-		{"same-resource-version", false, true, true, ""},
+		// Pods first seen after a controller restart keep the event of their phase.
+		{"initial-add-pending", true, false, false, false, v1.PodPending, bus.PodPendingEvent},
+		{"initial-add-failed", true, false, false, false, v1.PodFailed, bus.PodFailedEvent},
+		{"initial-add-succeeded", true, false, false, false, v1.PodSucceeded, bus.TaskCompletedEvent},
+		// A Pod already being killed by the controller does not trigger its policy again.
+		{"initial-add-failed-out-of-sync", true, false, false, true, v1.PodFailed, bus.OutOfSyncEvent},
+		{"failure-transition", false, true, false, false, v1.PodFailed, bus.PodFailedEvent},
+		{"unchanged-failure", false, false, false, false, v1.PodFailed, bus.OutOfSyncEvent},
+		{"same-resource-version", false, true, true, false, v1.PodFailed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, q := hotfixController(t)
@@ -222,12 +230,19 @@ func TestOrdinaryPodEventsKeepPolicySemantics(t *testing.T) {
 				t.Fatal(err)
 			}
 			old := hotfixPod(job, "pod")
-			old.Status.Phase = v1.PodFailed
+			old.Status.Phase = tc.phase
 			if tc.changed {
 				old.Status.Phase = v1.PodRunning
 			}
 			current := old.DeepCopy()
-			current.Status.Phase = v1.PodFailed
+			current.Status.Phase = tc.phase
+			if tc.outOfSync {
+				current.Annotations[jobhelpers.OutOfSyncKey] = "true"
+			}
+			if tc.phase == v1.PodFailed {
+				current.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "container",
+					State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: exitCode}}}}
+			}
 			if !tc.sameVersion {
 				current.ResourceVersion = "2"
 			}
@@ -252,6 +267,9 @@ func TestOrdinaryPodEventsKeepPolicySemantics(t *testing.T) {
 			q.Done(item)
 			if item.(apis.Request).Event != tc.want {
 				t.Fatalf("event=%s, want %s", item.(apis.Request).Event, tc.want)
+			}
+			if tc.want == bus.PodFailedEvent && item.(apis.Request).ExitCode != exitCode {
+				t.Fatalf("exitCode=%d, want %d", item.(apis.Request).ExitCode, exitCode)
 			}
 		})
 	}
