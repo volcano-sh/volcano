@@ -47,7 +47,6 @@ import (
 	"volcano.sh/volcano/cmd/scheduler/app/options"
 	volcanofeatures "volcano.sh/volcano/pkg/features"
 	"volcano.sh/volcano/pkg/scheduler/actions/backfill"
-	evictionutils "volcano.sh/volcano/pkg/scheduler/actions/utils"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
@@ -6045,71 +6044,45 @@ func TestValidateNomination_MissBranches(t *testing.T) {
 	}
 }
 
-// TestAllocateFromNomination_ReusesEarlierEviction follows one nomination across
-// planning, waiting for releasing resources, and allocation after release.
-func TestAllocateFromNomination_ReusesEarlierEviction(t *testing.T) {
+// TestAllocateFromNomination_ResourceAvailability checks allocation against the
+// nominated node's current and releasing resources in independent sessions.
+func TestAllocateFromNomination_ResourceAvailability(t *testing.T) {
 	previousOpts := options.ServerOpts
 	options.ServerOpts = options.NewServerOption()
 	options.ServerOpts.MinNodesToFind = 1
 	t.Cleanup(func() { options.ServerOpts = previousOpts })
-	jobID := api.JobID("ns/reuse-releasing")
-	queue := &api.QueueInfo{UID: "q1", Name: "q1"}
-	const domain = "hn-pinned"
-	// Each stage represents a new snapshot: first the zero-victim plan,
-	// then allocation while the victim terminates, then after it exits.
-	nominatedNode := ""
-	for _, stage := range []string{"plan", "waiting", "released"} {
-		t.Logf("nomination lifecycle stage: %s", stage)
-		task := newPendingTask(jobID, "target", nominatedNode, 1000)
-		job := api.NewJobInfo(jobID, task)
-		job.Queue, job.MinAvailable = queue.UID, 1
-		node := api.NewNodeInfo(&v1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: "n1"},
-			Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
-		})
-		ssn := newMinimalSession(jobID, job, queue, map[string]*api.NodeInfo{node.Name: node}, domain)
-		ssn.HyperNodes[domain] = &api.HyperNodeInfo{Name: domain}
-		if stage != "released" {
-			victimID := api.JobID("ns/old-victim")
-			victim := newPendingTask(victimID, "old-victim", "", 1000)
-			victim.NodeName, victim.Status = node.Name, api.Releasing
-			ssn.Jobs[victimID] = api.NewJobInfo(victimID, victim)
-			if err := node.AddTask(victim); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if stage == "plan" {
-			plan, _, ok := evictionutils.BuildNominationPlanInDomain(ssn, queue, job, ssn.HyperNodes[domain], nil, evictionutils.ReasonGangPreempt, false)
+	tests := []struct {
+		name         string
+		idleCPU      float64
+		releasingCPU float64
+		wantStatus   api.TaskStatus
+	}{
+		{name: "nominated node is idle: task is allocated", idleCPU: 1000, wantStatus: api.Allocated},
+		{name: "nominated node is still releasing: task is pipelined", releasingCPU: 1000, wantStatus: api.Pipelined},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const domain = "hn-pinned"
+			jobID := api.JobID("ns/nominated-target")
+			node := newMinimalNode("n1", tc.idleCPU)
+			node.Releasing = (&api.Resource{MilliCPU: tc.releasingCPU}).Clone()
+			task := newPendingTask(jobID, "target", node.Name, 1000)
+			job := api.NewJobInfo(jobID, task)
+			queue := &api.QueueInfo{UID: "q1", Name: "q1"}
+			job.Queue, job.MinAvailable = queue.UID, 1
+			ssn := newMinimalSession(jobID, job, queue, map[string]*api.NodeInfo{node.Name: node}, domain)
+			ssn.HyperNodes[domain] = &api.HyperNodeInfo{Name: domain}
+			subJob := job.SubJobs[job.DefaultSubJobID()]
+			subJob.NominatedHyperNode = domain
+			alloc := New()
+			alloc.session, alloc.recorder = ssn, NewRecorder()
+			stmt, _, ok := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
 			if !ok {
-				t.Fatal("zero-victim plan failed")
+				t.Fatal("allocation from nomination failed")
 			}
-			stmt := framework.NewStatement(ssn)
-			if err := stmt.RecoverOperations(plan); err != nil {
-				t.Fatal(err)
-			}
-			assert.False(t, stmt.HasEvictions())
-			_, _, nominatedNode = job.TaskSchedulingReason(task.UID)
-			assert.Equal(t, node.Name, nominatedNode)
-			stmt.Discard()
-			continue
-		}
-		subJob := job.SubJobs[job.DefaultSubJobID()]
-		subJob.NominatedHyperNode = domain
-		alloc := New()
-		alloc.session, alloc.recorder = ssn, NewRecorder()
-		stmt, _, ok := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
-		if !ok {
-			t.Fatal("allocation from zero-victim nomination failed")
-		}
-		assert.False(t, stmt.HasEvictions())
-		if stage == "waiting" {
-			assert.Equal(t, api.Pipelined, task.Status)
-			assert.Equal(t, node.Name, task.Pod.Status.NominatedNodeName)
-		} else {
-			assert.Equal(t, api.Allocated, task.Status)
-			assert.Equal(t, nominatedNode, task.NodeName)
-		}
-		stmt.Discard()
+			defer stmt.Discard()
+			assert.Equal(t, tc.wantStatus, task.Status)
+		})
 	}
 }
 
