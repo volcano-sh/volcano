@@ -148,6 +148,33 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, job, gr.maxDomains)
+	// Reuse existing capacity in any candidate domain before reclaiming more.
+	for _, domain := range domains {
+		nodes := ssn.RealNodesList[domain]
+		if len(nodes) == 0 {
+			continue
+		}
+		domainIdle := utils.SumIdleAndReleasing(nodes)
+		if !jobNeed.LessEqual(domainIdle, api.Zero) {
+			continue
+		}
+		jobHN := ssn.HyperNodes[domain]
+		if jobHN == nil {
+			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
+		}
+		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, nil, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
+		if !ok {
+			continue
+		}
+		placement := framework.NewStatement(ssn)
+		if err := placement.RecoverOperations(plan); err != nil {
+			placement.Discard()
+			return nil
+		}
+		stmt.Merge(placement)
+		return subJobHyperNodes
+	}
+
 	for _, domain := range domains {
 		nodes := ssn.RealNodesList[domain]
 		if len(nodes) == 0 {
