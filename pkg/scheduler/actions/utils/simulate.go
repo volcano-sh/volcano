@@ -269,6 +269,9 @@ func runSimulateTrialAtHyperNode(
 			klog.ErrorS(err, "Simulate pipeline failed", "task", task.Name)
 			return nil, false
 		}
+		// Every nomination plan needs per-task node hints, including a plan
+		// that reuses earlier evictions without selecting new victims.
+		task.PreserveNomination = true
 	}
 
 	if len(trial.Operations()) == 0 {
