@@ -85,6 +85,14 @@ func TestOperateQueue(t *testing.T) {
 				"the value must be greater than 0", ActionUpdate, "abnormal-case-invalid-weight"),
 		},
 		{
+			Name:      "Abnormal Case Update Queue Failed For Negative Weight",
+			QueueName: "abnormal-case-negative-weight",
+			Action:    ActionUpdate,
+			Weight:    -1,
+			ExpectValue: fmt.Errorf("when %s queue %s, weight must be specified, "+
+				"the value must be greater than 0", ActionUpdate, "abnormal-case-negative-weight"),
+		},
+		{
 			Name:        "Abnormal Case Operate Queue Failed For Name Not Specified",
 			QueueName:   "",
 			ExpectValue: fmt.Errorf("queue name must be specified"),

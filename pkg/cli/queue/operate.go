@@ -81,7 +81,7 @@ func OperateQueue(ctx context.Context) error {
 	case ActionClose:
 		action = v1alpha1.CloseQueueAction
 	case ActionUpdate:
-		if operateQueueFlags.Weight == 0 {
+		if operateQueueFlags.Weight <= 0 {
 			return fmt.Errorf("when %s queue %s, weight must be specified, "+
 				"the value must be greater than 0", ActionUpdate, operateQueueFlags.Name)
 		}
