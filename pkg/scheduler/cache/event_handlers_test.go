@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	kcache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -135,6 +136,76 @@ func TestSchedulerCache_addEventHandler(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return len(jobCache.CachedRejections(job)) == 0
 	}, wait.ForeverTestTimeout, 10*time.Millisecond)
+}
+
+// TestSchedulerCache_SyncTask verifies that a late syncTask result does not
+// overwrite a newer Pod that the informer already applied to the cache, which
+// would otherwise resurrect a removed scheduling gate and leave the Pod Pending.
+func TestSchedulerCache_SyncTask(t *testing.T) {
+	const (
+		namespace = "team-a"
+		name      = "worker-0"
+		groupName = "pg1"
+	)
+	jobID := schedulingapi.JobID(namespace + "/" + groupName)
+
+	buildGatedPod := func(resourceVersion string) *v1.Pod {
+		pod := buildPod(namespace, name, "", v1.PodPending, schedulingapi.BuildResourceList("1000m", "1G"), nil, map[string]string{})
+		pod.Annotations = map[string]string{schedulingv1.KubeGroupNameAnnotationKey: groupName}
+		pod.ResourceVersion = resourceVersion
+		pod.Spec.SchedulingGates = []v1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+		return pod
+	}
+	withoutGates := func(pod *v1.Pod) *v1.Pod {
+		pod = pod.DeepCopy()
+		pod.Spec.SchedulingGates = nil
+		return pod
+	}
+
+	tests := []struct {
+		name         string
+		enqueuedPod  *v1.Pod
+		cachedPod    *v1.Pod
+		apiPod       *v1.Pod
+		wantRV       string
+		wantSchGated bool
+	}{
+		{
+			name:         "stale resync result is rejected",
+			enqueuedPod:  buildGatedPod("100"),
+			cachedPod:    withoutGates(buildGatedPod("101")),
+			apiPod:       buildGatedPod("100"),
+			wantRV:       "101",
+			wantSchGated: false,
+		},
+		{
+			name:         "resync with unchanged cache version is applied",
+			enqueuedPod:  buildGatedPod("100"),
+			cachedPod:    buildGatedPod("100"),
+			apiPod:       withoutGates(buildGatedPod("101")),
+			wantRV:       "101",
+			wantSchGated: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := NewDefaultMockSchedulerCache("volcano")
+			t.Cleanup(func() { ShutdownMockSchedulerCache(sc) })
+
+			sc.AddPod(tt.cachedPod)
+			sc.kubeClient = kubefake.NewSimpleClientset(tt.apiPod)
+
+			require.NoError(t, sc.syncTask(schedulingapi.NewTaskInfo(tt.enqueuedPod)))
+
+			job := sc.Jobs[jobID]
+			require.NotNil(t, job)
+			task := job.Tasks[schedulingapi.TaskID(tt.enqueuedPod.UID)]
+			require.NotNil(t, task)
+			assert.Equal(t, tt.wantRV, task.Pod.ResourceVersion)
+			assert.Equal(t, tt.wantSchGated, task.SchGated)
+		})
+	}
 }
 
 func TestSchedulerCache_updateTask(t *testing.T) {
