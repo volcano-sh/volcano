@@ -1019,6 +1019,15 @@ func (ssn *Session) SharedDRAManager() fwk.SharedDRAManager {
 	return ssn.cache.SharedDRAManager()
 }
 
+// DRAExtendedResourceResolver returns the DeviceClass resolver of the shared DRA manager when
+// extended resources may be backed by DRA (KEP-5004), and nil otherwise.
+func (ssn *Session) DRAExtendedResourceResolver() fwk.DeviceClassResolver {
+	if ssn == nil || ssn.cache == nil {
+		return nil
+	}
+	return api.DRAExtendedResourceResolver(ssn.SharedDRAManager())
+}
+
 // GetMetricsConf returns the metrics server related configuration from cache
 func (ssn *Session) GetMetricsConf() map[string]string {
 	return ssn.cache.GetMetricsConf()

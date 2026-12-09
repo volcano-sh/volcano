@@ -98,6 +98,17 @@ type NodeInfo struct {
 
 	// BindGeneration is used to check conflict before binding
 	BindGeneration int64
+
+	// draResolver maps extended resource names to DeviceClasses (KEP-5004). Extended resources
+	// that are delegated to DRA on this node are not part of its allocatable, so they are kept
+	// out of Idle/Used/Releasing/Pipelined. nil disables delegation.
+	draResolver fwk.DeviceClassResolver
+}
+
+// SetDRAExtendedResourceResolver sets the resolver used to keep DRA-delegated extended
+// resources out of this node's resource accounting. Call it before tasks are added.
+func (ni *NodeInfo) SetDRAExtendedResourceResolver(resolver fwk.DeviceClassResolver) {
+	ni.draResolver = resolver
 }
 
 // PodGroupOldState records podgroup old state
@@ -218,6 +229,7 @@ func (ni *NodeInfo) RefreshNumaSchedulerInfoByCrd() {
 // Clone used to clone nodeInfo Object
 func (ni *NodeInfo) Clone() *NodeInfo {
 	res := NewNodeInfo(ni.Node)
+	res.draResolver = ni.draResolver
 
 	for _, p := range ni.Tasks {
 		res.AddTask(p)
@@ -426,31 +438,40 @@ func (ni *NodeInfo) setNode(node *v1.Node) {
 	ni.Used = EmptyResource()
 
 	for _, ti := range ni.Tasks {
+		req := ni.accountedResreq(ti)
 		switch ti.Status {
 		case Releasing:
-			ni.allocateIdleResource(ti)
-			ni.Releasing.Add(ti.Resreq)
-			ni.Used.Add(ti.Resreq)
+			ni.allocateIdleResource(ti, req)
+			ni.Releasing.Add(req)
+			ni.Used.Add(req)
 		case Pipelined:
-			ni.Pipelined.Add(ti.Resreq)
+			ni.Pipelined.Add(req)
 		default:
-			ni.allocateIdleResource(ti)
-			ni.Used.Add(ti.Resreq)
+			ni.allocateIdleResource(ti, req)
+			ni.Used.Add(req)
 			ni.addResource(ti.Pod)
 		}
 	}
 }
 
-func (ni *NodeInfo) allocateIdleResource(ti *TaskInfo) {
-	ok, resources := ti.Resreq.LessEqualWithResourcesName(ni.Idle, Zero)
+// accountedResreq returns the part of ti.Resreq that is accounted in this node's
+// Idle/Used/Releasing/Pipelined. Extended resources delegated to DRA (KEP-5004) are left out
+// because they are not part of node allocatable. ti.Resreq itself is not changed, so tasks
+// stored on the node (and used as preemption/reclaim victims) keep their full request.
+func (ni *NodeInfo) accountedResreq(ti *TaskInfo) *Resource {
+	return ti.Resreq.WithoutDRADelegatedResources(ni.Node, ni.draResolver)
+}
+
+func (ni *NodeInfo) allocateIdleResource(ti *TaskInfo, req *Resource) {
+	ok, resources := req.LessEqualWithResourcesName(ni.Idle, Zero)
 	if ok {
-		ni.Idle.sub(ti.Resreq)
+		ni.Idle.sub(req)
 		return
 	}
 
-	ni.Idle.sub(ti.Resreq)
+	ni.Idle.sub(req)
 	klog.ErrorS(nil, "Idle resources turn into negative after allocated",
-		"nodeName", ni.Name, "task", klog.KObj(ti.Pod), "resources", resources, "idle", ni.Idle.String(), "req", ti.Resreq.String())
+		"nodeName", ni.Name, "task", klog.KObj(ti.Pod), "resources", resources, "idle", ni.Idle.String(), "req", req.String())
 }
 
 // AddTask is used to add a task in nodeInfo object
@@ -473,24 +494,25 @@ func (ni *NodeInfo) AddTask(task *TaskInfo) error {
 	ti := task.Clone()
 
 	if ni.Node != nil {
+		req := ni.accountedResreq(ti)
 		switch ti.Status {
 		case Releasing:
-			ni.allocateIdleResource(ti)
-			ni.Releasing.Add(ti.Resreq)
-			ni.Used.Add(ti.Resreq)
+			ni.allocateIdleResource(ti, req)
+			ni.Releasing.Add(req)
+			ni.Used.Add(req)
 		case Pipelined:
-			ni.Pipelined.Add(ti.Resreq)
+			ni.Pipelined.Add(req)
 		case Binding:
 			// When task in Binding status, it will bind to node, we should double-check whether idle resources are enough to put task before bind to apiserver.
-			if ok, resNames := ti.Resreq.LessEqualWithResourcesName(ni.Idle, Zero); !ok {
-				return fmt.Errorf("node %s resources %v are not enough to put task <%s/%s>, idle: %s, req: %s", ni.Name, resNames, ti.Namespace, ti.Name, ni.Idle.String(), ti.Resreq.String())
+			if ok, resNames := req.LessEqualWithResourcesName(ni.Idle, Zero); !ok {
+				return fmt.Errorf("node %s resources %v are not enough to put task <%s/%s>, idle: %s, req: %s", ni.Name, resNames, ti.Namespace, ti.Name, ni.Idle.String(), req.String())
 			}
-			ni.allocateIdleResource(ti)
-			ni.Used.Add(ti.Resreq)
+			ni.allocateIdleResource(ti, req)
+			ni.Used.Add(req)
 			ni.addResource(ti.Pod)
 		default:
-			ni.allocateIdleResource(ti)
-			ni.Used.Add(ti.Resreq)
+			ni.allocateIdleResource(ti, req)
+			ni.Used.Add(req)
 			ni.addResource(ti.Pod)
 		}
 	}
@@ -515,16 +537,17 @@ func (ni *NodeInfo) RemoveTask(ti *TaskInfo) {
 	}
 
 	if ni.Node != nil {
+		req := ni.accountedResreq(task)
 		switch task.Status {
 		case Releasing:
-			ni.Releasing.Sub(task.Resreq)
-			ni.Idle.Add(task.Resreq)
-			ni.Used.Sub(task.Resreq)
+			ni.Releasing.Sub(req)
+			ni.Idle.Add(req)
+			ni.Used.Sub(req)
 		case Pipelined:
-			ni.Pipelined.Sub(task.Resreq)
+			ni.Pipelined.Sub(req)
 		default:
-			ni.Idle.Add(task.Resreq)
-			ni.Used.Sub(task.Resreq)
+			ni.Idle.Add(req)
+			ni.Used.Sub(req)
 			ni.subResource(ti.Pod)
 		}
 	}

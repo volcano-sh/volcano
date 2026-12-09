@@ -75,6 +75,15 @@ type capacityPlugin struct {
 	dynamicResourceAllocationEnable bool
 	// draConsumableCapacityEnable controls whether Capacity dimensions inside DRA are enforced
 	draConsumableCapacityEnable bool
+	// draResolver maps extended resources to DeviceClasses (KEP-5004). Extended resources that
+	// are backed by DRA are not part of the cluster total, so they are left out of queue accounting.
+	draResolver fwk.DeviceClassResolver
+}
+
+// withoutDRADelegated returns r without the extended resources backed by DRA (KEP-5004),
+// which are not part of the cluster total and therefore of any queue's capacity.
+func (cp *capacityPlugin) withoutDRADelegated(r *api.Resource) *api.Resource {
+	return r.WithoutClusterDRADelegatedResources(cp.totalResource, cp.draResolver)
 }
 
 type queueAttr struct {
@@ -444,6 +453,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 
 	// Prepare scheduling data for this session.
 	cp.totalResource.Add(ssn.TotalResource)
+	cp.draResolver = ssn.DRAExtendedResourceResolver()
 
 	klog.V(4).Infof("The total resource is <%v>", cp.totalResource)
 
@@ -546,7 +556,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 				klog.V(5).Infof("[capacity] Reclaimee <%s/%s> is a victim from queue <%s> for reclaimer <%s/%s>. "+
 					"Allocated: <%v>, Deserved: <%v>, Reclaimee Resreq: <%v>, Reclaimable on dimensions: %v.",
 					reclaimee.Namespace, reclaimee.Name, attr.queueID, reclaimer.Namespace, reclaimer.Name,
-					allocated, attr.deserved, reclaimee.Resreq, dims)
+					allocated, attr.deserved, cp.withoutDRADelegated(reclaimee.Resreq), dims)
 			} else {
 				klog.V(5).Infof("%s.", reason)
 			}
@@ -590,7 +600,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 					klog.V(5).Infof("[capacity] Reclaimee <%s/%s> is a victim from ancestor queue <%s> for reclaimer <%s/%s>. "+
 						"Allocated: <%v>, Deserved: <%v>, Reclaimee Resreq: <%v>, Reclaimable on dimensions: %v.",
 						reclaimee.Namespace, reclaimee.Name, ancestorAttr.name, reclaimer.Namespace, reclaimer.Name,
-						ancestorAllocated, ancestorAttr.deserved, reclaimee.Resreq, dims)
+						ancestorAllocated, ancestorAttr.deserved, cp.withoutDRADelegated(reclaimee.Resreq), dims)
 				}
 			}
 
@@ -598,9 +608,9 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 
-			allocated.Sub(reclaimee.Resreq)
+			allocated.Sub(cp.withoutDRADelegated(reclaimee.Resreq))
 			for _, ancestorAllocated := range ancestorAllocations {
-				ancestorAllocated.Sub(reclaimee.Resreq)
+				ancestorAllocated.Sub(cp.withoutDRADelegated(reclaimee.Resreq))
 			}
 			victims = append(victims, reclaimee)
 			klog.V(5).Infof("[capacity] Current victims: %+v.", victims)
@@ -638,13 +648,13 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 			if isVictim, _ := cp.isImmediateVictim(reclaimee, attr.deserved); isVictim {
-				allocated.Sub(reclaimee.Resreq)
+				allocated.Sub(cp.withoutDRADelegated(reclaimee.Resreq))
 				victims = append(victims, reclaimee)
 				continue
 			}
-			reclaimable, _ := allocated.GreaterPartlyWithRelevantDimensions(attr.deserved, reclaimee.Resreq)
+			reclaimable, _ := allocated.GreaterPartlyWithRelevantDimensions(attr.deserved, cp.withoutDRADelegated(reclaimee.Resreq))
 			if reclaimable {
-				allocated.Sub(reclaimee.Resreq)
+				allocated.Sub(cp.withoutDRADelegated(reclaimee.Resreq))
 				victims = append(victims, reclaimee)
 			}
 		}
@@ -669,7 +679,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		totalReq := api.EmptyResource()
 		for _, task := range candidates {
 			if task != nil {
-				totalReq.Add(task.Resreq)
+				totalReq.Add(cp.withoutDRADelegated(task.Resreq))
 			}
 		}
 		futureUsed := attr.allocated.Clone().Add(totalReq)
@@ -798,7 +808,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		if job.PodGroup.Spec.MinResources == nil && !(cp.dynamicResourceAllocationEnable && attr.dra != nil && job.GetMinDRAResources() != nil) {
 			return
 		}
-		deductedResources := job.DeductSchGatedResources(job.GetMinResources())
+		deductedResources := cp.withoutDRADelegated(job.DeductSchGatedResources(job.GetMinResources()))
 		attr.inqueue.Add(deductedResources)
 		var minDRAReq map[string]*api.DRAResource
 		if cp.dynamicResourceAllocationEnable && attr.dra != nil {
@@ -853,7 +863,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		if attr == nil {
 			return fmt.Errorf("[capacity] queue %s not found", job.Queue)
 		}
-		attr.allocated.Add(taskToAdd.Resreq)
+		attr.allocated.Add(cp.withoutDRADelegated(taskToAdd.Resreq))
 		if cp.dynamicResourceAllocationEnable && attr.dra != nil && taskToAdd.DRAResreq != nil {
 			addTaskDRAAllocated(attr, taskToAdd)
 		}
@@ -861,7 +871,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		if hierarchyEnabled {
 			for _, ancestorID := range attr.ancestors {
 				ancestorAttr := state.queueAttrs[ancestorID]
-				ancestorAttr.allocated.Add(taskToAdd.Resreq)
+				ancestorAttr.allocated.Add(cp.withoutDRADelegated(taskToAdd.Resreq))
 				if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && taskToAdd.DRAResreq != nil {
 					addTaskDRAAllocated(ancestorAttr, taskToAdd)
 				}
@@ -883,7 +893,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		if attr == nil {
 			return fmt.Errorf("[capacity] queue %s not found", job.Queue)
 		}
-		attr.allocated.Sub(taskToRemove.Resreq)
+		attr.allocated.Sub(cp.withoutDRADelegated(taskToRemove.Resreq))
 		if cp.dynamicResourceAllocationEnable && attr.dra != nil && taskToRemove.DRAResreq != nil {
 			removeTaskDRAAllocated(attr, taskToRemove)
 		}
@@ -891,7 +901,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		if hierarchyEnabled {
 			for _, ancestorID := range attr.ancestors {
 				ancestorAttr := state.queueAttrs[ancestorID]
-				ancestorAttr.allocated.Sub(taskToRemove.Resreq)
+				ancestorAttr.allocated.Sub(cp.withoutDRADelegated(taskToRemove.Resreq))
 				if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && taskToRemove.DRAResreq != nil {
 					removeTaskDRAAllocated(ancestorAttr, taskToRemove)
 				}
@@ -955,7 +965,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Add(event.Task.Resreq)
+			attr.allocated.Add(cp.withoutDRADelegated(event.Task.Resreq))
 			if cp.dynamicResourceAllocationEnable && attr.dra != nil && event.Task.DRAResreq != nil {
 				addTaskDRAAllocated(attr, event.Task)
 			}
@@ -965,7 +975,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 			if hierarchyEnabled {
 				for _, ancestorID := range attr.ancestors {
 					ancestorAttr := cp.queueOpts[ancestorID]
-					ancestorAttr.allocated.Add(event.Task.Resreq)
+					ancestorAttr.allocated.Add(cp.withoutDRADelegated(event.Task.Resreq))
 					if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && event.Task.DRAResreq != nil {
 						addTaskDRAAllocated(ancestorAttr, event.Task)
 					}
@@ -993,7 +1003,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Sub(event.Task.Resreq)
+			attr.allocated.Sub(cp.withoutDRADelegated(event.Task.Resreq))
 			if cp.dynamicResourceAllocationEnable && attr.dra != nil && event.Task.DRAResreq != nil {
 				removeTaskDRAAllocated(attr, event.Task)
 			}
@@ -1003,7 +1013,7 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 			if hierarchyEnabled {
 				for _, ancestorID := range attr.ancestors {
 					ancestorAttr := cp.queueOpts[ancestorID]
-					ancestorAttr.allocated.Sub(event.Task.Resreq)
+					ancestorAttr.allocated.Sub(cp.withoutDRADelegated(event.Task.Resreq))
 					if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && event.Task.DRAResreq != nil {
 						removeTaskDRAAllocated(ancestorAttr, event.Task)
 					}
@@ -1122,15 +1132,15 @@ func (cp *capacityPlugin) buildQueueAttrs(ssn *framework.Session) {
 		for status, tasks := range job.TaskStatusIndex {
 			if api.AllocatedStatus(status) {
 				for _, t := range tasks {
-					attr.allocated.Add(t.Resreq)
-					attr.request.Add(t.Resreq)
+					attr.allocated.Add(cp.withoutDRADelegated(t.Resreq))
+					attr.request.Add(cp.withoutDRADelegated(t.Resreq))
 					if cp.dynamicResourceAllocationEnable && attr.dra != nil && t.DRAResreq != nil {
 						addTaskDRAAllocated(attr, t)
 					}
 				}
 			} else if status == api.Pending {
 				for _, t := range tasks {
-					attr.request.Add(t.Resreq)
+					attr.request.Add(cp.withoutDRADelegated(t.Resreq))
 				}
 			}
 		}
@@ -1143,7 +1153,7 @@ func (cp *capacityPlugin) buildQueueAttrs(ssn *framework.Session) {
 			// Without this deduction, the same resources appear in both attr.allocated and attr.inqueue.
 			if job.PodGroup.Spec.MinResources != nil {
 				inqueued := util.GetInqueueResource(job, job.Allocated)
-				attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+				attr.inqueue.Add(cp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 			}
 		}
 
@@ -1154,9 +1164,9 @@ func (cp *capacityPlugin) buildQueueAttrs(ssn *framework.Session) {
 			job.PodGroup.Spec.MinResources != nil &&
 			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
 			inqueued := util.GetInqueueResource(job, job.Allocated)
-			attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+			attr.inqueue.Add(cp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 		}
-		attr.elastic.Add(job.GetElasticResources())
+		attr.elastic.Add(cp.withoutDRADelegated(job.GetElasticResources()))
 		klog.V(5).Infof("Queue %s allocated <%s> request <%s> inqueue <%s> elastic <%s>",
 			attr.name, attr.allocated.String(), attr.request.String(), attr.inqueue.String(), attr.elastic.String())
 	}
@@ -1259,15 +1269,15 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 		for status, tasks := range job.TaskStatusIndex {
 			if api.AllocatedStatus(status) {
 				for _, t := range tasks {
-					attr.allocated.Add(t.Resreq)
-					attr.request.Add(t.Resreq)
+					attr.allocated.Add(cp.withoutDRADelegated(t.Resreq))
+					attr.request.Add(cp.withoutDRADelegated(t.Resreq))
 					if cp.dynamicResourceAllocationEnable && attr.dra != nil && t.DRAResreq != nil {
 						addTaskDRAAllocated(attr, t)
 					}
 				}
 			} else if status == api.Pending {
 				for _, t := range tasks {
-					attr.request.Add(t.Resreq)
+					attr.request.Add(cp.withoutDRADelegated(t.Resreq))
 				}
 			}
 		}
@@ -1277,7 +1287,7 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 			// so tasks in Allocated/Binding state are not counted in both attr.allocated and attr.inqueue.
 			if job.PodGroup.Spec.MinResources != nil {
 				inqueued := util.GetInqueueResource(job, job.Allocated)
-				attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+				attr.inqueue.Add(cp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 			}
 		}
 
@@ -1288,9 +1298,9 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 			job.PodGroup.Spec.MinResources != nil &&
 			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
 			inqueued := util.GetInqueueResource(job, job.Allocated)
-			attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+			attr.inqueue.Add(cp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 		}
-		attr.elastic.Add(job.GetElasticResources())
+		attr.elastic.Add(cp.withoutDRADelegated(job.GetElasticResources()))
 
 		allocatedDelta := attr.allocated.Clone().Sub(oldAllocated)
 		requestDelta := attr.request.Clone().Sub(oldRequest)
@@ -1624,7 +1634,7 @@ func (cp *capacityPlugin) addTaskToReservedCache(queueID api.QueueID, task *api.
 		return
 	}
 	cp.queueGateReservedTasks[queueID][task.UID] = task
-	cp.addReservedSubtree(queueID, task.Resreq)
+	cp.addReservedSubtree(queueID, cp.withoutDRADelegated(task.Resreq))
 	klog.V(4).Infof("Added task <%s/%s> to reserved cache for queue <%s>", task.Namespace, task.Name, queueID)
 }
 
@@ -1636,7 +1646,7 @@ func (cp *capacityPlugin) removeTaskFromReservedCache(queueID api.QueueID, taskI
 	}
 	delete(cp.queueGateReservedTasks[queueID], taskID)
 	if task != nil {
-		cp.subReservedSubtree(queueID, task.Resreq)
+		cp.subReservedSubtree(queueID, cp.withoutDRADelegated(task.Resreq))
 	}
 	if len(cp.queueGateReservedTasks[queueID]) == 0 {
 		delete(cp.queueGateReservedTasks, queueID)
@@ -1719,8 +1729,8 @@ func (cp *capacityPlugin) queueAllocatableWithReserved(attr *queueAttr, candidat
 	}
 	// Exclude the candidate from reserved if already counted (it is added in futureUsed below).
 	if isCandidateReserved {
-		if candidate.Resreq.LessEqual(reserved, api.Zero) {
-			reserved = reserved.Clone().Sub(candidate.Resreq)
+		if cp.withoutDRADelegated(candidate.Resreq).LessEqual(reserved, api.Zero) {
+			reserved = reserved.Clone().Sub(cp.withoutDRADelegated(candidate.Resreq))
 		} else {
 			// Skip exclusion on the (snapshot-prevented) underflow rather than panic in Resource.Sub.
 			klog.Warningf("[capacity] queue <%v>: reserved subtree <%v> does not cover reserved candidate <%v> request <%v>; skipping candidate exclusion",
@@ -1729,8 +1739,8 @@ func (cp *capacityPlugin) queueAllocatableWithReserved(attr *queueAttr, candidat
 	}
 
 	// Include reserved resources in capacity check
-	futureUsed := attr.allocated.Clone().Add(reserved).Add(candidate.Resreq)
-	allocatable, _ := futureUsed.LessEqualWithDimensionAndResourcesName(attr.realCapability, candidate.Resreq)
+	futureUsed := attr.allocated.Clone().Add(reserved).Add(cp.withoutDRADelegated(candidate.Resreq))
+	allocatable, _ := futureUsed.LessEqualWithDimensionAndResourcesName(attr.realCapability, cp.withoutDRADelegated(candidate.Resreq))
 
 	if !allocatable {
 		klog.V(3).Infof("Queue <%v>: realCapability <%v>, allocated <%v>, reserved <%v>; Candidate <%v>: resource request <%v>",
@@ -1763,7 +1773,7 @@ func (cp *capacityPlugin) checkQueueAllocatableHierarchically(ssn *framework.Ses
 
 func (cp *capacityPlugin) jobEnqueueable(queue *api.QueueInfo, job *api.JobInfo) (bool, []string) {
 	attr := cp.queueOpts[queue.UID]
-	minReq := job.GetMinResources()
+	minReq := cp.withoutDRADelegated(job.GetMinResources())
 
 	klog.V(5).Infof("job %s min resource <%s>, queue %s capability <%s> allocated <%s> inqueue <%s> elastic <%s>",
 		job.Name, minReq.String(), queue.Name, attr.realCapability.String(), attr.allocated.String(), attr.inqueue.String(), attr.elastic.String())
@@ -1939,7 +1949,7 @@ func (cp *capacityPlugin) checkGuaranteeConstraint(
 	reclaimee *api.TaskInfo,
 	guarantee *api.Resource,
 ) (bool, *api.Resource) {
-	exceptReclaimee := allocated.Clone().Sub(reclaimee.Resreq)
+	exceptReclaimee := allocated.Clone().Sub(cp.withoutDRADelegated(reclaimee.Resreq))
 	reclaimable := guarantee.LessEqual(exceptReclaimee, api.Zero)
 	return reclaimable, exceptReclaimee
 }
@@ -1975,7 +1985,7 @@ func (cp *capacityPlugin) checkDeservedExceedance(
 	reclaimer *api.TaskInfo,
 	queueName string,
 ) (bool, []string, string) {
-	reclaimable, dims := allocated.GreaterPartlyWithRelevantDimensions(deserved, reclaimee.Resreq)
+	reclaimable, dims := allocated.GreaterPartlyWithRelevantDimensions(deserved, cp.withoutDRADelegated(reclaimee.Resreq))
 	if !reclaimable {
 		reason := fmt.Sprintf(
 			"[capacity] Queue <%v> allocated resources are not greater than deserved on any relevant dimension of reclaimee. "+

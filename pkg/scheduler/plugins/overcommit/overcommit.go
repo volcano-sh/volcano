@@ -19,6 +19,7 @@ package overcommit
 import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -44,6 +45,15 @@ type overcommitPlugin struct {
 	idleResource     *api.Resource
 	inqueueResource  *api.Resource
 	overCommitFactor float64
+	// draResolver maps extended resources to DeviceClasses (KEP-5004). Extended resources that
+	// are backed by DRA are not part of the cluster total, so they are left out of the checks.
+	draResolver fwk.DeviceClassResolver
+}
+
+// withoutDRADelegated returns r without the extended resources backed by DRA (KEP-5004),
+// which are not part of the cluster total.
+func (op *overcommitPlugin) withoutDRADelegated(r *api.Resource) *api.Resource {
+	return r.WithoutClusterDRADelegatedResources(op.totalResource, op.draResolver)
 }
 
 // New function returns overcommit plugin object
@@ -83,6 +93,7 @@ func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 	}
 
 	op.totalResource.Add(ssn.TotalResource)
+	op.draResolver = ssn.DRAExtendedResourceResolver()
 	// calculate idle resources of total cluster, overcommit resources included
 	used := api.EmptyResource()
 	for _, node := range ssn.Nodes {
@@ -95,7 +106,7 @@ func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 		if job.PodGroup.Status.Phase == scheduling.PodGroupInqueue && job.PodGroup.Spec.MinResources != nil {
 			// deduct the resources of scheduling gated tasks in a job when calculating inqueued resources
 			// so that it will not block other jobs from being inqueued.
-			op.inqueueResource.Add(job.DeductSchGatedResources(job.GetMinResources()))
+			op.inqueueResource.Add(op.withoutDRADelegated(job.DeductSchGatedResources(job.GetMinResources())))
 			continue
 		}
 		// calculate inqueue resource for running jobs
@@ -105,7 +116,7 @@ func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 			job.PodGroup.Spec.MinResources != nil &&
 			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
 			inqueued := util.GetInqueueResource(job, job.Allocated)
-			op.inqueueResource.Add(job.DeductSchGatedResources(inqueued))
+			op.inqueueResource.Add(op.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 		}
 	}
 
@@ -120,7 +131,7 @@ func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 		}
 
 		//TODO: if allow 1 more job to be inqueue beyond overcommit-factor, large job may be inqueue and create pods
-		jobMinReq := job.GetMinResources()
+		jobMinReq := op.withoutDRADelegated(job.GetMinResources())
 		couldInqueue, resourceNames := inqueue.Add(jobMinReq).LessEqualWithDimensionAndResourcesName(idle, jobMinReq)
 		if couldInqueue { // only compare the requested resource
 			klog.V(4).Infof("Sufficient resources, permit job <%s/%s> to be inqueue", job.Namespace, job.Name)
@@ -139,7 +150,7 @@ func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 			return
 		}
 		jobMinReq := job.GetMinResources()
-		op.inqueueResource.Add(job.DeductSchGatedResources(jobMinReq))
+		op.inqueueResource.Add(op.withoutDRADelegated(job.DeductSchGatedResources(jobMinReq)))
 	})
 }
 

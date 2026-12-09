@@ -53,6 +53,15 @@ type proportionPlugin struct {
 	queueOpts      map[api.QueueID]*queueAttr
 	// Arguments given for the plugin
 	pluginArguments framework.Arguments
+	// draResolver maps extended resources to DeviceClasses (KEP-5004). Extended resources that
+	// are backed by DRA are not part of the cluster total, so they are left out of queue accounting.
+	draResolver fwk.DeviceClassResolver
+}
+
+// withoutDRADelegated returns r without the extended resources backed by DRA (KEP-5004),
+// which are not part of the cluster total and therefore of any queue's capacity.
+func (pp *proportionPlugin) withoutDRADelegated(r *api.Resource) *api.Resource {
+	return r.WithoutClusterDRADelegatedResources(pp.totalResource, pp.draResolver)
 }
 
 type queueAttr struct {
@@ -91,6 +100,7 @@ func (pp *proportionPlugin) Name() string {
 func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 	// Prepare scheduling data for this session.
 	pp.totalResource.Add(ssn.TotalResource)
+	pp.draResolver = ssn.DRAExtendedResourceResolver()
 
 	// Register this plugin as a HintProvider so quota-rejected Jobs are woken by
 	// queue/podgroup/pod events.
@@ -150,12 +160,12 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		for status, tasks := range job.TaskStatusIndex {
 			if api.AllocatedStatus(status) {
 				for _, t := range tasks {
-					attr.allocated.Add(t.Resreq)
-					attr.request.Add(t.Resreq)
+					attr.allocated.Add(pp.withoutDRADelegated(t.Resreq))
+					attr.request.Add(pp.withoutDRADelegated(t.Resreq))
 				}
 			} else if status == api.Pending {
 				for _, t := range tasks {
-					attr.request.Add(t.Resreq)
+					attr.request.Add(pp.withoutDRADelegated(t.Resreq))
 				}
 			}
 		}
@@ -168,7 +178,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		if job.PodGroup.Status.Phase == scheduling.PodGroupInqueue {
 			if job.PodGroup.Spec.MinResources != nil {
 				inqueued := util.GetInqueueResource(job, job.Allocated)
-				attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+				attr.inqueue.Add(pp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 			}
 		}
 
@@ -180,9 +190,9 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
 			inqueued := util.GetInqueueResource(job, job.Allocated)
 			// deduct scheduling gated tasks from inqueue resources
-			attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
+			attr.inqueue.Add(pp.withoutDRADelegated(job.DeductSchGatedResources(inqueued)))
 		}
-		attr.elastic.Add(job.GetElasticResources())
+		attr.elastic.Add(pp.withoutDRADelegated(job.GetElasticResources()))
 		klog.V(5).Infof("Queue %s allocated <%s> request <%s> inqueue <%s> elastic <%s>",
 			attr.name, attr.allocated.String(), attr.request.String(), attr.inqueue.String(), attr.elastic.String())
 	}
@@ -315,7 +325,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 			allocated := allocations[job.Queue]
 
 			if !allocated.LessEqual(attr.deserved, api.Zero) {
-				allocated.Sub(reclaimee.Resreq)
+				allocated.Sub(pp.withoutDRADelegated(reclaimee.Resreq))
 				victims = append(victims, reclaimee)
 			}
 		}
@@ -347,7 +357,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		totalReq := api.EmptyResource()
 		for _, task := range candidates {
 			if task != nil {
-				totalReq.Add(task.Resreq)
+				totalReq.Add(pp.withoutDRADelegated(task.Resreq))
 			}
 		}
 
@@ -377,8 +387,9 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 			return false
 		}
 
-		futureUsed := attr.allocated.Clone().Add(candidate.Resreq)
-		allocatable, _ := futureUsed.LessEqualWithDimensionAndResourcesName(attr.deserved, candidate.Resreq)
+		candidateReq := pp.withoutDRADelegated(candidate.Resreq)
+		futureUsed := attr.allocated.Clone().Add(candidateReq)
+		allocatable, _ := futureUsed.LessEqualWithDimensionAndResourcesName(attr.deserved, candidateReq)
 		if !allocatable {
 			klog.V(3).Infof("Queue <%v>: deserved <%v>, allocated <%v>; Candidate <%v>: resource request <%v>",
 				queue.Name, attr.deserved, attr.allocated, candidate.Name, candidate.Resreq)
@@ -427,7 +438,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 			klog.V(4).Infof("job %s MinResources is null.", job.Name)
 			return util.Permit
 		}
-		minReq := job.GetMinResources()
+		minReq := pp.withoutDRADelegated(job.GetMinResources())
 
 		klog.V(5).Infof("job %s min resource <%s>, queue %s capability <%s> allocated <%s> inqueue <%s> elastic <%s>",
 			job.Name, minReq.String(), queue.Name, attr.realCapability.String(), attr.allocated.String(), attr.inqueue.String(), attr.elastic.String())
@@ -454,7 +465,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		}
 		// deduct the resources of scheduling gated tasks in a job when calculating inqueued resources
 		// so that it will not block other jobs from being inqueued.
-		attr.inqueue.Add(job.DeductSchGatedResources(job.GetMinResources()))
+		attr.inqueue.Add(pp.withoutDRADelegated(job.DeductSchGatedResources(job.GetMinResources())))
 	})
 
 	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule *api.TaskInfo, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
@@ -471,7 +482,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		if attr == nil {
 			return fmt.Errorf("[proportion] queue %s not found", job.Queue)
 		}
-		attr.allocated.Add(taskToAdd.Resreq)
+		attr.allocated.Add(pp.withoutDRADelegated(taskToAdd.Resreq))
 		updateQueueAttrShare(attr)
 		return nil
 	})
@@ -490,7 +501,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 		if attr == nil {
 			return fmt.Errorf("[proportion] queue %s not found", job.Queue)
 		}
-		attr.allocated.Sub(taskToRemove.Resreq)
+		attr.allocated.Sub(pp.withoutDRADelegated(taskToRemove.Resreq))
 		updateQueueAttrShare(attr)
 		return nil
 	})
@@ -510,7 +521,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Add(event.Task.Resreq)
+			attr.allocated.Add(pp.withoutDRADelegated(event.Task.Resreq))
 			metrics.UpdateQueueAllocated(attr.name, attr.allocated.MilliCPU, attr.allocated.Memory, attr.allocated.ScalarResources)
 
 			pp.updateShare(attr)
@@ -531,7 +542,7 @@ func (pp *proportionPlugin) OnSessionOpen(ssn *framework.Session) {
 					event.Task.Namespace, event.Task.Name, job.Queue)
 				return
 			}
-			attr.allocated.Sub(event.Task.Resreq)
+			attr.allocated.Sub(pp.withoutDRADelegated(event.Task.Resreq))
 			metrics.UpdateQueueAllocated(attr.name, attr.allocated.MilliCPU, attr.allocated.Memory, attr.allocated.ScalarResources)
 
 			pp.updateShare(attr)
