@@ -85,30 +85,36 @@ func (pg *pgcontroller) addReplicaSet(obj interface{}) {
 	// In the rolling upgrade scenario, the addReplicasSet(replicas=0) event may be received before
 	// the updateReplicaSet(replicas=1) event. In this event, need to create PodGroup for the pod.
 	if *rs.Spec.Replicas > 0 {
-		selector := metav1.LabelSelector{MatchLabels: rs.Spec.Selector.MatchLabels}
-		podList, err := pg.kubeClient.CoreV1().Pods(rs.Namespace).List(context.TODO(),
-			metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(&selector)})
+		// Read pods from the informer cache rather than the apiserver: this
+		// handler runs for every add and update of every ReplicaSet in the
+		// cluster, including ones that are not scheduled by Volcano.
+		selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)
+		if err != nil {
+			klog.Errorf("Failed to convert label selector for ReplicaSet %s: %v", klog.KObj(rs), err)
+			return
+		}
+		pods, err := pg.podLister.Pods(rs.Namespace).List(selector)
 		if err != nil {
 			klog.Errorf("Failed to list pods for ReplicaSet %s: %v", klog.KObj(rs), err)
 			return
 		}
-		if podList != nil && len(podList.Items) > 0 {
-			pod := podList.Items[0]
-			klog.V(4).Infof("Try to create or update podgroup for pod %s", klog.KObj(&pod))
+		if len(pods) > 0 {
+			pod := pods[0]
+			klog.V(4).Infof("Try to create or update podgroup for pod %s", klog.KObj(pod))
 			if !slices.Contains(pg.schedulerNames, pod.Spec.SchedulerName) {
-				klog.V(4).Infof("Pod %s field SchedulerName is not matched", klog.KObj(&pod))
+				klog.V(4).Infof("Pod %s field SchedulerName is not matched", klog.KObj(pod))
 				return
 			}
 			// If the pod is already associated with a podgroup, skip creating a new one.
 			if pgName := pod.Annotations[scheduling.KubeGroupNameAnnotationKey]; pgName != "" {
-				klog.V(4).Infof("Pod %s is already associated with a podgroup %s", klog.KObj(&pod), pgName)
+				klog.V(4).Infof("Pod %s is already associated with a podgroup %s", klog.KObj(pod), pgName)
 				return
 			}
 			// In the upgrade scenario, need to synchronize and update the podgroup-related information.
 			// For example, if you update `scheduling.volcano.sh/group-min-member: "2"`, the podgroup's `minMember` needs to be updated to 2.
-			err := pg.createOrUpdateNormalPodPG(&pod)
+			err := pg.createOrUpdateNormalPodPG(pod)
 			if err != nil {
-				klog.Errorf("Failed to create or update PodGroup for pod %s: %v", klog.KObj(&pod), err)
+				klog.Errorf("Failed to create or update PodGroup for pod %s: %v", klog.KObj(pod), err)
 			}
 		}
 	}
