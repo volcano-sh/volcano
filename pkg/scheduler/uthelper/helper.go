@@ -25,6 +25,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -78,6 +79,7 @@ type TestCommonStruct struct {
 	PVs                       []*v1.PersistentVolume
 	PVCs                      []*v1.PersistentVolumeClaim
 	SCs                       []*storagev1.StorageClass
+	PDBs                      []*policyv1.PodDisruptionBudget
 	// DRA related resources
 	ResourceSlices []*resourcev1.ResourceSlice
 	DeviceClasses  []*resourcev1.DeviceClass
@@ -150,6 +152,9 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	}
 	for _, pvc := range test.PVCs {
 		kubeClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Create(context.Background(), pvc, metav1.CreateOptions{})
+	}
+	for _, pdb := range test.PDBs {
+		kubeClient.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Create(context.Background(), pdb, metav1.CreateOptions{})
 	}
 	for _, dc := range test.DeviceClasses {
 		kubeClient.ResourceV1().DeviceClasses().Create(context.Background(), dc, metav1.CreateOptions{})

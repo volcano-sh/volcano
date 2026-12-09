@@ -185,6 +185,12 @@ func (ssn *Session) AddVictimTasksFns(name string, fns []api.VictimTasksFn) {
 	ssn.victimTasksFns[name] = fns
 }
 
+// AddVictimTasksFilterFn adds a function that removes the tasks it does not allow to evict
+// from the victims selected by VictimTasksFns.
+func (ssn *Session) AddVictimTasksFilterFn(name string, fn api.VictimTasksFn) {
+	ssn.victimTasksFilterFns[name] = fn
+}
+
 // AddJobStarvingFns add jobStarvingFns function
 func (ssn *Session) AddJobStarvingFns(name string, fn api.ValidateFn) {
 	ssn.jobStarvingFns[name] = fn
@@ -661,10 +667,12 @@ func (ssn *Session) TargetJob(jobs []*api.JobInfo) *api.JobInfo {
 	return nil
 }
 
-// VictimTasks returns the victims selected
+// VictimTasks returns the victims selected by the first tier whose VictimTasksFns select any,
+// without the victims that a VictimTasksFilterFn does not allow to evict.
 func (ssn *Session) VictimTasks(tasks []*api.TaskInfo) map[*api.TaskInfo]bool {
 	// different filters may add the same task to victims, so use a map to remove duplicate tasks.
 	victimSet := make(map[*api.TaskInfo]bool)
+	var victims []*api.TaskInfo
 	for _, tier := range ssn.Tiers {
 		for _, plugin := range tier.Plugins {
 			if !isEnabled(plugin.EnabledVictim) {
@@ -677,13 +685,36 @@ func (ssn *Session) VictimTasks(tasks []*api.TaskInfo) map[*api.TaskInfo]bool {
 			for _, fn := range fns {
 				victimTasks := fn(tasks)
 				for _, victim := range victimTasks {
-					victimSet[victim] = true
+					if !victimSet[victim] {
+						victimSet[victim] = true
+						victims = append(victims, victim)
+					}
 				}
 			}
 		}
-		if len(victimSet) > 0 {
-			return victimSet
+		if len(victims) > 0 {
+			return ssn.filterVictimTasks(victims)
 		}
+	}
+	return victimSet
+}
+
+// filterVictimTasks keeps the victims that every VictimTasksFilterFn allows to evict.
+func (ssn *Session) filterVictimTasks(victims []*api.TaskInfo) map[*api.TaskInfo]bool {
+	for _, tier := range ssn.Tiers {
+		for _, plugin := range tier.Plugins {
+			if !isEnabled(plugin.EnabledVictim) {
+				continue
+			}
+			if fn, found := ssn.victimTasksFilterFns[plugin.Name]; found {
+				victims = fn(victims)
+			}
+		}
+	}
+
+	victimSet := make(map[*api.TaskInfo]bool, len(victims))
+	for _, victim := range victims {
+		victimSet[victim] = true
 	}
 	return victimSet
 }
