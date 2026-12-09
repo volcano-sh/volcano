@@ -316,15 +316,15 @@ func (l *labelDiscoverer) work() {
 		// worker forever and the rate-limited retry below would never run.
 		sent := func() bool {
 			defer l.queue.Done(key)
-			sent, err := l.discovery()
+			delivered, err := l.discovery()
 			if err != nil {
 				klog.ErrorS(err, "Error discover HyperNode")
 				l.queue.AddRateLimited(key)
-				return sent
+				return delivered
 			}
 
 			l.queue.Forget(key)
-			return sent
+			return delivered
 		}()
 		if !sent {
 			continue
