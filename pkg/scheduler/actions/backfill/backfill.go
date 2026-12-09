@@ -82,6 +82,15 @@ func (backfill *Action) Execute(ssn *framework.Session) {
 		}
 
 		predicateNodes, fitErrors := ph.PredicateNodes(task, ssn.NodeList, predicateFunc, backfill.enablePredicateErrorCache, ssn.NodesInShard)
+
+		// Let the enabled batch predicate plugins filter the surviving candidates in one
+		// chained pass; their rejection statuses are merged into the fit errors.
+		if len(predicateNodes) != 0 {
+			batchFitErrors := api.NewFitErrors()
+			predicateNodes, batchFitErrors = ph.BatchPredicateNodes(task, predicateNodes, ssn.BatchPredicateFn)
+			fitErrors = batchFitErrors.Merge(fitErrors)
+		}
+
 		if len(predicateNodes) == 0 {
 			job.NodesFitErrors[task.UID] = fitErrors
 			if fitErrors != nil && ssn.RejectionTrackingEnabled() {

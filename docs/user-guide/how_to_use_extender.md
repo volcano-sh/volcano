@@ -40,6 +40,7 @@ data:
           extender.onSessionOpenVerb: onSessionOpen
           extender.onSessionCloseVerb: onSessionClose
           extender.predicateVerb: predicate
+          extender.batchPredicateVerb: batchPredicate
           extender.prioritizeVerb: prioritize
           extender.preemptableVerb: preemptable
           extender.reclaimableVerb: reclaimable

@@ -110,6 +110,11 @@ func (ssn *Session) AddPrePredicateFn(name string, pf api.PrePredicateFn) {
 	ssn.prePredicateFns[name] = pf
 }
 
+// AddBatchPredicateFn add Batch Predicate function
+func (ssn *Session) AddBatchPredicateFn(name string, pf api.BatchPredicateFn) {
+	ssn.batchPredicateFns[name] = pf
+}
+
 // AddBestNodeFn add BestNode function
 func (ssn *Session) AddBestNodeFn(name string, pf api.BestNodeFn) {
 	ssn.bestNodeFns[name] = pf
@@ -1011,6 +1016,55 @@ func (ssn *Session) PrePredicateFn(task *api.TaskInfo) error {
 		}
 	}
 	return nil
+}
+
+// BatchPredicateFn invoke batch predicate function of the plugins. Plugins are chained
+// tier by tier: every enabled batchPredicateFn filters the surviving candidates further
+// and the per-node rejection statuses are accumulated across plugins. The walk
+// short-circuits as soon as no candidate survives or a plugin reports a whole-batch
+// failure, in which case the returned survivors are nil and must be ignored.
+func (ssn *Session) BatchPredicateFn(task *api.TaskInfo, candidates []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+	survivors := candidates
+	statusByNode := map[string][]*api.Status{}
+
+	for _, tier := range ssn.Tiers {
+		for _, plugin := range tier.Plugins {
+			if !isEnabled(plugin.EnabledBatchPredicate) {
+				continue
+			}
+			pfn, found := ssn.batchPredicateFns[plugin.Name]
+			if !found {
+				continue
+			}
+			kept, statuses, err := pfn(task, survivors)
+			if err != nil {
+				klog.V(4).InfoS("Batch predicate failed", "plugin", plugin.Name,
+					"task", klog.KRef(task.Namespace, task.Name), "err", err)
+				return nil, statusByNode, err
+			}
+			for node, sts := range statuses {
+				if len(sts) == 0 {
+					continue
+				}
+				statusByNode[node] = append(statusByNode[node], sts...)
+			}
+			keptNames := sets.New[string]()
+			for _, node := range kept {
+				keptNames.Insert(node.Name)
+			}
+			filtered := make([]*api.NodeInfo, 0, len(kept))
+			for _, node := range survivors {
+				if keptNames.Has(node.Name) {
+					filtered = append(filtered, node)
+				}
+			}
+			survivors = filtered
+			if len(survivors) == 0 {
+				return survivors, statusByNode, nil
+			}
+		}
+	}
+	return survivors, statusByNode, nil
 }
 
 // BestNodeFn invoke bestNode function of the plugins
