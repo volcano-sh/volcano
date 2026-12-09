@@ -38,6 +38,44 @@ requirement to decide how to combine these functions. That's why `tier` is requi
 | 6   | elect    | N        | Select a workload satisfying some conditions. It is designed to work with resource reservation for target workload. Will deprecated at future releases.                                                                                                               |
 | 7   | reserve  | N        | Select a series of nodes and reserve resource. It is designed to work with resource reservation for target workload. Will deprecated at future releases.                                                                                                              |
 
+### Gang-aware preemption and reclamation
+
+In `volcano-scheduler-configmap` in the `volcano-system` namespace, use
+`gangpreempt` for preemption within a queue and `gangreclaim` for reclaiming
+resources from other queues. Choose the gang-aware actions in place of
+`preempt` and `reclaim` in the action list.
+
+Both actions accept `victimOrderPolicy` under their own `configurations` entry.
+A Safe bundle contains Pods the workload can lose without breaking its gang.
+A Whole bundle contains the remaining candidate Pods whose eviction can break
+the gang.
+
+| Policy | Order within a victim queue |
+|--------|-----------------------------|
+| `safe-first` (default) | Safe before Whole, then workloads in reverse scheduler job order. |
+| `priority-first` | Lower workload priority first. At equal priority, Safe comes before Whole, followed by reverse scheduler job order. |
+
+With `priority-first`, a lower-priority workload's Whole bundle can be
+considered before a higher-priority workload's Safe bundle. With either policy,
+`gangreclaim` ranks victim queues before applying the policy within each queue.
+Set `allowWholeBundle: false` on an action to exclude Whole bundles.
+
+Keep your scheduler's `tiers` section. For capacity-based queue reclamation,
+use the [capacity plugin](how_to_use_capacity_plugin.md) in place of
+`proportion`. Add the `configurations` entries for the actions you enable.
+This example uses `priority-first` for both actions.
+
+```yaml
+actions: "enqueue, allocate, backfill, gangreclaim, gangpreempt"
+configurations:
+  - name: gangpreempt
+    arguments:
+      victimOrderPolicy: priority-first
+  - name: gangreclaim
+    arguments:
+      victimOrderPolicy: priority-first
+```
+
 ## Tiers and Plugins
 * `Plugin` provides implementation details about scheduling algorithms by registering a series of functions. These functions
 will be called during actions are executed.
