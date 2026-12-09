@@ -6046,6 +6046,48 @@ func TestValidateNomination_MissBranches(t *testing.T) {
 	}
 }
 
+// TestAllocateFromNomination_ResourceAvailability checks allocation against the
+// nominated node's current and releasing resources in independent sessions.
+func TestAllocateFromNomination_ResourceAvailability(t *testing.T) {
+	previousOpts := options.ServerOpts
+	options.ServerOpts = options.NewServerOption()
+	options.ServerOpts.MinNodesToFind = 1
+	t.Cleanup(func() { options.ServerOpts = previousOpts })
+	tests := []struct {
+		name         string
+		idleCPU      float64
+		releasingCPU float64
+		wantStatus   api.TaskStatus
+	}{
+		{name: "nominated node is idle: task is allocated", idleCPU: 1000, wantStatus: api.Allocated},
+		{name: "nominated node is still releasing: task is pipelined", releasingCPU: 1000, wantStatus: api.Pipelined},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const domain = "hn-pinned"
+			jobID := api.JobID("ns/nominated-target")
+			node := newMinimalNode("n1", tc.idleCPU)
+			node.Releasing = (&api.Resource{MilliCPU: tc.releasingCPU}).Clone()
+			task := newPendingTask(jobID, "target", node.Name, 1000)
+			job := api.NewJobInfo(jobID, task)
+			queue := &api.QueueInfo{UID: "q1", Name: "q1"}
+			job.Queue, job.MinAvailable = queue.UID, 1
+			ssn := newMinimalSession(jobID, job, queue, map[string]*api.NodeInfo{node.Name: node}, domain)
+			ssn.HyperNodes[domain] = &api.HyperNodeInfo{Name: domain}
+			subJob := job.SubJobs[job.DefaultSubJobID()]
+			subJob.NominatedHyperNode = domain
+			alloc := New()
+			alloc.session, alloc.recorder = ssn, NewRecorder()
+			stmt, _, ok := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
+			if !ok {
+				t.Fatal("allocation from nomination failed")
+			}
+			defer stmt.Discard()
+			assert.Equal(t, tc.wantStatus, task.Status)
+		})
+	}
+}
+
 // TestAllocateFromNomination_HappyPath tests the happy path of allocateFromNomination.
 func TestAllocateFromNomination_HappyPath(t *testing.T) {
 	jobID := api.JobID("ns/job-quickpath")
