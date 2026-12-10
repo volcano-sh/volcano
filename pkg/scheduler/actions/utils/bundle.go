@@ -245,36 +245,25 @@ func SelectBundles(bundles []*Bundle, need *api.Resource, allowWhole bool) []*Bu
 	return selected
 }
 
-// SortBundlesForPreempt first orders by type and plugin-defined victim job order, then
-// reorders by bundle type, ascending job priority, descending ROI, descending
-// creation time and stable IDs. The second pass lets ROI override the complete
-// job order for bundles of the same type and priority.
+// SortBundlesForPreempt orders SAFE before WHOLE, then applies reversed plugin
+// job order, ROI (higher first), creation time (newer first), and stable IDs.
+// lessVictimJobFn must compare plugin results only, without JobOrderFn's time/UID
+// fallback, so ROI can break plugin ties. Plugin decisions, including DRF, take
+// precedence over ROI. The same comparator is used before and after approval.
 func SortBundlesForPreempt(bundles []*Bundle, need *api.Resource, lessVictimJobFn func(l, r *api.JobInfo) bool) {
-	if lessVictimJobFn != nil {
-		sort.SliceStable(bundles, func(i, j int) bool {
-			if bundles[i].Type != bundles[j].Type {
-				return bundles[i].Type < bundles[j].Type
-			}
-			lj, rj := bundles[i].Job, bundles[j].Job
-			if lj == nil || rj == nil || lj.UID == rj.UID {
-				return false
-			}
-			ij := lessVictimJobFn(lj, rj)
-			ji := lessVictimJobFn(rj, lj)
-			return ij != ji && ij
-		})
-	}
-
 	sort.SliceStable(bundles, func(i, j int) bool {
 		if bundles[i].Type != bundles[j].Type {
 			return bundles[i].Type < bundles[j].Type
 		}
 		lj, rj := bundles[i].Job, bundles[j].Job
-		if lj != nil && rj != nil && lj.Priority != rj.Priority {
-			return lj.Priority < rj.Priority
+		if lessVictimJobFn != nil && lj != nil && rj != nil && lj.UID != rj.UID {
+			ij := lessVictimJobFn(lj, rj)
+			ji := lessVictimJobFn(rj, lj)
+			if ij != ji {
+				return ij
+			}
 		}
-		iroi := bundleROI(bundles[i], need)
-		jroi := bundleROI(bundles[j], need)
+		iroi, jroi := bundleROI(bundles[i], need), bundleROI(bundles[j], need)
 		if iroi != jroi {
 			return iroi > jroi
 		}
