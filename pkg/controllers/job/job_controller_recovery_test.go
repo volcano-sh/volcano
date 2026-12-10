@@ -210,22 +210,26 @@ func TestOrdinaryPodEventsKeepPolicySemantics(t *testing.T) {
 		name                      string
 		add, changed, sameVersion bool
 		outOfSync                 bool
+		replicas                  int32
 		phase                     v1.PodPhase
 		want                      bus.Event
 	}{
 		// Pods first seen after a controller restart keep the event of their phase.
-		{"initial-add-pending", true, false, false, false, v1.PodPending, bus.PodPendingEvent},
-		{"initial-add-failed", true, false, false, false, v1.PodFailed, bus.PodFailedEvent},
-		{"initial-add-succeeded", true, false, false, false, v1.PodSucceeded, bus.TaskCompletedEvent},
+		{"initial-add-pending", true, false, false, false, 1, v1.PodPending, bus.PodPendingEvent},
+		{"initial-add-failed", true, false, false, false, 1, v1.PodFailed, bus.PodFailedEvent},
+		{"initial-add-succeeded", true, false, false, false, 1, v1.PodSucceeded, bus.TaskCompletedEvent},
+		// The task is not complete while its other replica has not succeeded.
+		{"initial-add-succeeded-task-incomplete", true, false, false, false, 2, v1.PodSucceeded, bus.PodPendingEvent},
 		// A Pod already being killed by the controller does not trigger its policy again.
-		{"initial-add-failed-out-of-sync", true, false, false, true, v1.PodFailed, bus.OutOfSyncEvent},
-		{"failure-transition", false, true, false, false, v1.PodFailed, bus.PodFailedEvent},
-		{"unchanged-failure", false, false, false, false, v1.PodFailed, bus.OutOfSyncEvent},
-		{"same-resource-version", false, true, true, false, v1.PodFailed, ""},
+		{"initial-add-failed-out-of-sync", true, false, false, true, 1, v1.PodFailed, bus.OutOfSyncEvent},
+		{"failure-transition", false, true, false, false, 1, v1.PodFailed, bus.PodFailedEvent},
+		{"unchanged-failure", false, false, false, false, 1, v1.PodFailed, bus.OutOfSyncEvent},
+		{"same-resource-version", false, true, true, false, 1, v1.PodFailed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, q := hotfixController(t)
 			job := hotfixJob("job")
+			job.Spec.Tasks[0].Replicas = tc.replicas
 			if err := c.cache.Add(job); err != nil {
 				t.Fatal(err)
 			}
@@ -268,8 +272,12 @@ func TestOrdinaryPodEventsKeepPolicySemantics(t *testing.T) {
 			if item.(apis.Request).Event != tc.want {
 				t.Fatalf("event=%s, want %s", item.(apis.Request).Event, tc.want)
 			}
-			if tc.want == bus.PodFailedEvent && item.(apis.Request).ExitCode != exitCode {
-				t.Fatalf("exitCode=%d, want %d", item.(apis.Request).ExitCode, exitCode)
+			wantExitCode := int32(0)
+			if tc.want == bus.PodFailedEvent {
+				wantExitCode = exitCode
+			}
+			if item.(apis.Request).ExitCode != wantExitCode {
+				t.Fatalf("exitCode=%d, want %d", item.(apis.Request).ExitCode, wantExitCode)
 			}
 		})
 	}

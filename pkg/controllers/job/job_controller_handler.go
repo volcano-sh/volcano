@@ -200,19 +200,16 @@ func (cc *jobcontroller) addPod(obj interface{}) {
 	// controller restart. Report its phase so its lifecycle policies still run.
 	event := bus.PodPendingEvent
 	var exitCode int32
-	switch pod.Status.Phase {
-	case v1.PodFailed:
+	switch {
+	case jobhelpers.IsOutOfSyncPod(pod):
+		event = bus.OutOfSyncEvent
+	case pod.Status.Phase == v1.PodFailed:
 		event = bus.PodFailedEvent
 		if len(pod.Status.ContainerStatuses) > 0 && pod.Status.ContainerStatuses[0].State.Terminated != nil {
 			exitCode = pod.Status.ContainerStatuses[0].State.Terminated.ExitCode
 		}
-	case v1.PodSucceeded:
-		if cc.cache.TaskCompleted(jobUid, taskName) {
-			event = bus.TaskCompletedEvent
-		}
-	}
-	if jobhelpers.IsOutOfSyncPod(pod) {
-		event = bus.OutOfSyncEvent
+	case pod.Status.Phase == v1.PodSucceeded && cc.cache.TaskCompleted(jobUid, taskName):
+		event = bus.TaskCompletedEvent
 	}
 
 	req := apis.Request{
