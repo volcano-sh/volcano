@@ -146,6 +146,16 @@ Both sorting passes use the same comparator family, but on different inputs. The
 
 The comparator applies a fixed order. It prefers safe bundles over whole bundles, then applies queue-level fairness or priority depending on action type. For remaining ties, it applies an efficiency metric that compares local gain in the chosen HyperNode against global disruption of the victim job.
 
+For `gangPreempt`, each sorting pass uses one comparator with this precedence:
+
+1. Bundle type: SAFE before WHOLE.
+2. Reversed enabled plugin Job order (priority, gang, DRF, etc.), using `JobOrderCompareFn` without the creation-time/UID fallback.
+3. ROI: higher first, only when plugin comparisons tie.
+4. Creation time: newer first.
+5. Job UID in ascending order, followed by task IDs for bundles of the same Job.
+
+DRF therefore takes precedence over ROI when its Job ordering is enabled and shares differ. Disabling `drf.enableJobOrder` removes that comparison from all Job ordering paths, not just victim selection. The two passes described above refer to sorting before and after eviction-plugin approval, not sorting twice to override plugin decisions.
+
 A practical way to read the efficiency metric is "how much local relief do we get per unit of global disruption."
 
 For each resource dimension the preemptor actually requests (for example CPU, memory, or GPU), the scheduler compares two quantities from the candidate bundle. `Local` is what the bundle frees inside the current HyperNode, which is the immediate gain for this eviction attempt. `Global` is the total disruption cost of selecting that bundle at cluster scope. For a safe bundle, `Global` is usually the sum of the resources of the evicted tasks. For a whole bundle, `Global` includes the full gang-level disruption implied by breaking that victim job.

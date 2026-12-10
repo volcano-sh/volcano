@@ -593,12 +593,13 @@ func TestExecute_SequentialJobsReuseReleasing(t *testing.T) {
 				util.BuildPodGroupWithPrio("high-b", "ns", "q1", 1, nil, v1beta1.PodGroupInqueue, "high"),
 			},
 
-			ExpectEvicted:   []string{"ns/low-b-0", "ns/low-b-1"},
+			// Equal plugin order, ROI and creation time use ascending Job UID.
+			ExpectEvicted:   []string{"ns/low-a-0", "ns/low-a-1"},
 			ExpectEvictNum:  2,
-			ExpectPipeLined: map[string][]string{"ns/high-a": {"n2", "n3"}, "ns/high-b": {"n2", "n3"}},
+			ExpectPipeLined: map[string][]string{"ns/high-a": {"n0", "n1"}, "ns/high-b": {"n0", "n1"}},
 			ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{
-				"ns/low-a":  {api.Running: 2, api.Releasing: 0},
-				"ns/low-b":  {api.Running: 0, api.Releasing: 2},
+				"ns/low-a":  {api.Running: 0, api.Releasing: 2},
+				"ns/low-b":  {api.Running: 2, api.Releasing: 0},
 				"ns/high-a": {api.Pipelined: 1},
 				"ns/high-b": {api.Pipelined: 1},
 			},

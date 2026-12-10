@@ -27,6 +27,7 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1120,6 +1121,131 @@ var _ = Describe("GangPreempt E2E Test", func() {
 		})
 	})
 
+})
+
+// ── gangpreempt victim ordering ───────────────────────────────────────
+
+var _ = Describe("GangPreempt ROI Ordering E2E Test", func() {
+	var ctx *e2eutil.TestContext
+	var cmc *e2eutil.ConfigMapCase
+
+	BeforeEach(func() {
+		ctx = nil
+		cmc = e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+	})
+	AfterEach(func() {
+		if ctx != nil {
+			e2eutil.CleanupTestContext(ctx)
+		}
+		Expect(cmc.UndoChanged()).To(Succeed())
+	})
+
+	DescribeTable("plugin order precedes ROI, which breaks plugin ties",
+		func(drfJobOrder bool) {
+			config := strings.Replace(gangEvictConfig, "  - name: drf\n",
+				fmt.Sprintf("  - name: drf\n    enableJobOrder: %t\n", drfJobOrder), 1)
+			Expect(cmc.ChangeBy(applySchedulerConfig(config))).To(Succeed())
+			const queue, lowPriority, highPriority = "roi-q", "roi-low", "roi-high"
+			ctx = e2eutil.InitTestContext(e2eutil.Options{
+				Queues: []string{queue}, NodesNumLimit: 4, NodesResourceLimit: e2eutil.CPU1Mem1,
+				DeservedResource: map[string]v1.ResourceList{queue: deservedCPU(4)},
+				PriorityClasses:  map[string]int32{lowPriority: 10, highPriority: 100},
+			})
+
+			By("Creating the higher-ROI victim first, with no safe surplus")
+			small := createGangJob(ctx, "victim-small-roi", queue, lowPriority, e2eutil.CPU1Mem1, 1, 1, true)
+			Expect(e2eutil.WaitTasksReady(ctx, small, 1)).To(Succeed())
+			// Kubernetes creation timestamps have second precision. Separate
+			// creation so the old timestamp fallback unambiguously prefers large.
+			time.Sleep(time.Second)
+			large := createGangJob(ctx, "victim-large-roi", queue, lowPriority, e2eutil.CPU1Mem1, 3, 3, true)
+			Expect(e2eutil.WaitTasksReady(ctx, large, 3)).To(Succeed())
+
+			pods, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			var smallPod *v1.Pod
+			var largePods []v1.Pod
+			for _, pod := range pods.Items {
+				if metav1.IsControlledBy(&pod, small) {
+					smallPod = pod.DeepCopy()
+				}
+				if metav1.IsControlledBy(&pod, large) {
+					largePods = append(largePods, pod)
+				}
+			}
+			Expect(smallPod).NotTo(BeNil())
+			Expect(largePods).To(HaveLen(3))
+			smallGroup, err := ctx.Vcclient.SchedulingV1beta1().PodGroups(ctx.Namespace).Get(context.TODO(), smallPod.Annotations[schedulingv1beta1.KubeGroupNameAnnotationKey], metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			largeGroup, err := ctx.Vcclient.SchedulingV1beta1().PodGroups(ctx.Namespace).Get(context.TODO(), largePods[0].Annotations[schedulingv1beta1.KubeGroupNameAnnotationKey], metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(smallGroup.CreationTimestamp.Before(&largeGroup.CreationTimestamp)).To(BeTrue())
+
+			By("Requesting one CPU: WHOLE ROI is 1 for small and 1/3 for large")
+			// Both victims have equal priority and no safe bundle. With DRF
+			// disabled, plugins tie and ROI prefers small despite its older creation
+			// time. When enabled, reversed DRF prefers large before ROI is evaluated.
+			preemptor := createGangJob(ctx, "preemptor-roi", queue, highPriority, e2eutil.CPU1Mem1, 1, 1, false)
+			Expect(e2eutil.WaitTasksReady(ctx, preemptor, 1)).To(Succeed())
+
+			evictedPods := []v1.Pod{*smallPod}
+			survivingPods := largePods
+			if drfJobOrder {
+				evictedPods, survivingPods = largePods, []v1.Pod{*smallPod}
+			}
+			By("Verifying every expected original victim Pod was evicted")
+			Eventually(func() (bool, error) {
+				events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+				if err != nil {
+					return false, err
+				}
+				for _, original := range evictedPods {
+					found := false
+					for _, event := range events.Items {
+						if event.Reason == "Evict" && event.InvolvedObject.UID == original.UID {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return false, nil
+					}
+				}
+				return true, nil
+			}, 30*time.Second, time.Second).Should(BeTrue())
+			Eventually(func() (bool, error) {
+				for _, original := range evictedPods {
+					pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), original.Name, metav1.GetOptions{})
+					if apierrors.IsNotFound(err) {
+						continue
+					}
+					if err != nil {
+						return false, err
+					}
+					if pod.UID == original.UID {
+						return false, nil
+					}
+				}
+				return true, nil
+			}, 30*time.Second, time.Second).Should(BeTrue())
+
+			By("Ensuring all unselected original Pods survive without replacement")
+			Consistently(func(g Gomega) {
+				for _, original := range survivingPods {
+					pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), original.Name, metav1.GetOptions{})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(pod.UID).To(Equal(original.UID))
+					g.Expect(pod.DeletionTimestamp).To(BeNil())
+					g.Expect(pod.Status.Phase).To(Equal(v1.PodRunning))
+				}
+				// Replacement victim Pods may reuse spare capacity; the checks
+				// above verify eviction against the original Pod UIDs instead.
+				g.Expect(countReadyTasks(ctx, preemptor)).To(Equal(1))
+			}, 10*time.Second, time.Second).Should(Succeed())
+		},
+		Entry("ROI overrides creation-time fallback with DRF job ordering disabled", false),
+		Entry("DRF victim ordering precedes ROI with DRF job ordering enabled", true),
+	)
 })
 
 // ── gangpreempt with PDB ───────────────────────────────────────────────
