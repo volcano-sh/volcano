@@ -233,28 +233,37 @@ func TestSortBundlesForPreempt_DeterministicTieBreaker(t *testing.T) {
 	}
 }
 
-func TestSortBundlesForPreempt_ReordersVictimJobOrder(t *testing.T) {
-	highROI := &Bundle{
-		Type:      BundleWhole,
-		Job:       &api.JobInfo{UID: "a", Priority: 10},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+func TestSortBundlesForPreempt_PluginOrderBeforeROI(t *testing.T) {
+	tests := []struct {
+		name         string
+		pluginOrders bool
+		want         []api.JobID
+	}{
+		{name: "plugin decision precedes ROI", pluginOrders: true, want: []api.JobID{"a", "z"}},
+		{name: "plugin tie uses ROI before creation time and UID", want: []api.JobID{"z", "a"}},
 	}
-	lowROI := &Bundle{
-		Type:      BundleWhole,
-		Job:       &api.JobInfo{UID: "b", Priority: 10},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			highROI := &Bundle{
+				Type:      BundleWhole,
+				Job:       &api.JobInfo{UID: "z", Priority: 10, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+			}
+			lowROI := &Bundle{
+				Type:      BundleWhole,
+				Job:       &api.JobInfo{UID: "a", Priority: 10, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
+			}
+			bundles := []*Bundle{lowROI, highROI}
+			SortBundlesForPreempt(bundles, &api.Resource{MilliCPU: 1000}, func(l, r *api.JobInfo) bool {
+				// Model a plugin preferring the lower-ROI victim, or returning a tie.
+				return tc.pluginOrders && l.UID < r.UID
+			})
+			assert.Equal(t, tc.want, []api.JobID{bundles[0].Job.UID, bundles[1].Job.UID})
+		})
 	}
-	bundles := []*Bundle{highROI, lowROI}
-	compared := false
-	SortBundlesForPreempt(bundles, &api.Resource{MilliCPU: 1000}, func(l, r *api.JobInfo) bool {
-		compared = true
-		// The initial job order prefers the lower-ROI bundle.
-		return l.UID > r.UID
-	})
-	assert.True(t, compared, "the initial victim job comparison must still run")
-	assert.Equal(t, []*Bundle{highROI, lowROI}, bundles, "the second pass must prioritize ROI")
 }
 
 func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {
