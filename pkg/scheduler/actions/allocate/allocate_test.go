@@ -2597,8 +2597,6 @@ func TestAllocateWithPVC(t *testing.T) {
 		},
 	}
 
-	ignoreProvisioners := sets.New[string]("ignore-provisioner")
-
 	tests := []uthelper.TestCommonStruct{
 		{
 			Name: "static pv matched but node without enough resource",
@@ -2621,7 +2619,6 @@ func TestAllocateWithPVC(t *testing.T) {
 			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
 				"c1/pg1": scheduling.PodGroupInqueue,
 			},
-			IgnoreProvisioners: ignoreProvisioners,
 		},
 		// This test case may have error logs, mainly because of the binding PV and PVC depends on pv-controller.
 		// The mock pv-controller in the UT is too complex and requires accurate timing to trigger the binding of PV and PVC,
@@ -2641,10 +2638,9 @@ func TestAllocateWithPVC(t *testing.T) {
 			Nodes: []*v1.Node{
 				util.BuildNode("n2", api.BuildResourceList("2", "4Gi", []api.ScalarResource{{Name: "pods", Value: "10"}}...), make(map[string]string)),
 			},
-			SCs:                []*storagev1.StorageClass{sc},
-			PVs:                []*v1.PersistentVolume{pv1, pv2},
-			PVCs:               []*v1.PersistentVolumeClaim{pvc1, pvc2},
-			IgnoreProvisioners: ignoreProvisioners,
+			SCs:  []*storagev1.StorageClass{sc},
+			PVs:  []*v1.PersistentVolume{pv1, pv2},
+			PVCs: []*v1.PersistentVolumeClaim{pvc1, pvc2},
 			ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{
 				"c1/pg1": {api.Binding: 2},
 			},
@@ -6044,6 +6040,48 @@ func TestValidateNomination_MissBranches(t *testing.T) {
 			assert.Equal(t, float64(0), score)
 			assert.Equal(t, "", subJob.NominatedHyperNode, "subJob nomination must be cleared on fallback")
 			assert.Equal(t, "", task.Pod.Status.NominatedNodeName, "per-task nomination must be cleared on fallback")
+		})
+	}
+}
+
+// TestAllocateFromNomination_ResourceAvailability checks allocation against the
+// nominated node's current and releasing resources in independent sessions.
+func TestAllocateFromNomination_ResourceAvailability(t *testing.T) {
+	previousOpts := options.ServerOpts
+	options.ServerOpts = options.NewServerOption()
+	options.ServerOpts.MinNodesToFind = 1
+	t.Cleanup(func() { options.ServerOpts = previousOpts })
+	tests := []struct {
+		name         string
+		idleCPU      float64
+		releasingCPU float64
+		wantStatus   api.TaskStatus
+	}{
+		{name: "nominated node is idle: task is allocated", idleCPU: 1000, wantStatus: api.Allocated},
+		{name: "nominated node is still releasing: task is pipelined", releasingCPU: 1000, wantStatus: api.Pipelined},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const domain = "hn-pinned"
+			jobID := api.JobID("ns/nominated-target")
+			node := newMinimalNode("n1", tc.idleCPU)
+			node.Releasing = (&api.Resource{MilliCPU: tc.releasingCPU}).Clone()
+			task := newPendingTask(jobID, "target", node.Name, 1000)
+			job := api.NewJobInfo(jobID, task)
+			queue := &api.QueueInfo{UID: "q1", Name: "q1"}
+			job.Queue, job.MinAvailable = queue.UID, 1
+			ssn := newMinimalSession(jobID, job, queue, map[string]*api.NodeInfo{node.Name: node}, domain)
+			ssn.HyperNodes[domain] = &api.HyperNodeInfo{Name: domain}
+			subJob := job.SubJobs[job.DefaultSubJobID()]
+			subJob.NominatedHyperNode = domain
+			alloc := New()
+			alloc.session, alloc.recorder = ssn, NewRecorder()
+			stmt, _, ok := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
+			if !ok {
+				t.Fatal("allocation from nomination failed")
+			}
+			defer stmt.Discard()
+			assert.Equal(t, tc.wantStatus, task.Status)
 		})
 	}
 }

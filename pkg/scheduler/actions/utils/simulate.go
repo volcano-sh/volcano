@@ -269,6 +269,9 @@ func runSimulateTrialAtHyperNode(
 			klog.ErrorS(err, "Simulate pipeline failed", "task", task.Name)
 			return nil, false
 		}
+		// Every nomination plan needs per-task node hints, including a plan
+		// that reuses earlier evictions without selecting new victims.
+		task.PreserveNomination = true
 	}
 
 	if len(trial.Operations()) == 0 {
@@ -287,7 +290,10 @@ func simulatePredicate(ssn *framework.Session, task *api.TaskInfo, node *api.Nod
 		statusSets = append(statusSets, &api.Status{Code: api.Unschedulable, Reason: api.WrapInsufficientResourceReason(resources)})
 		return api.NewFitErrWithStatus(task, node, statusSets...)
 	}
-	return ssn.PredicateForPreemptAction(task, node)
+	// Victims have already been tentatively removed and earlier placements
+	// are visible to predicates. Unlike candidate discovery, this final fit
+	// check must reject resolvable failures too (for example, CSI limits).
+	return ssn.PredicateFn(task, node)
 }
 
 // intersectNodesByName returns nodes from primary whose names appear in filter (legacy reclaim/preempt

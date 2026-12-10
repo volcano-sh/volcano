@@ -25,6 +25,7 @@ package framework
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +64,9 @@ const (
 	// Its Tier value is set to the maximum existing Tier + 1 among real HyperNodes. This is recalculated every time a session opens.
 	// If no real HyperNodes exist in the cluster, this virtual top-tier HyperNode will still exist with Tier = 1 and will encompass all Nodes in the cluster.
 	ClusterTopHyperNode = "<cluster-top-hypernode>"
+
+	// rootQueueID is the root of the queue hierarchy, created by the scheduler cache.
+	rootQueueID api.QueueID = "root"
 )
 
 // Session information for the current session
@@ -483,7 +487,6 @@ func addNodeSharableDeviceUsage(ssn *Session, task *api.TaskInfo) {
 
 // updateQueueStatus updates allocated field in queue status on session close.
 func updateQueueStatus(ssn *Session) {
-	rootQueue := api.QueueID("root")
 	// calculate allocated resources on each queue
 	var allocatedResources = make(map[api.QueueID]*api.Resource, len(ssn.Queues))
 	var allocatedDRAResources = make(map[api.QueueID]map[string]*api.DRAResource, len(ssn.Queues))
@@ -501,15 +504,15 @@ func updateQueueStatus(ssn *Session) {
 					// recursively updates the allocated resources of parent queues
 					queue := ssn.Queues[job.Queue].Queue
 					// compatibility unit testing
-					for ssn.Queues[rootQueue] != nil {
-						parent := string(rootQueue)
+					for ssn.Queues[rootQueueID] != nil {
+						parent := string(rootQueueID)
 						if queue.Spec.Parent != "" {
 							parent = queue.Spec.Parent
 						}
 						allocatedResources[api.QueueID(parent)].Add(task.Resreq)
 						addTaskDRAAllocatedByQueue(allocatedDRAResources, allocatedDRAClaimRefs, api.QueueID(parent), task)
 
-						if parent == string(rootQueue) {
+						if parent == string(rootQueueID) {
 							break
 						}
 						queue = ssn.Queues[api.QueueID(queue.Spec.Parent)].Queue
@@ -1157,4 +1160,52 @@ func translateHighestTierNameToAllowed(spec *scheduling.NetworkTopologySpec, nam
 		}
 	}
 	return false, nil
+}
+
+// QueueReclaimableBy reports whether a job in the reclaimer queue can reclaim from jobs in the victim queue.
+// The victim queue and its ancestors below the lowest common ancestor with the reclaimer queue must all
+// be reclaimable, so reclaimable=false on a parent queue protects its subtree from queues outside it.
+func (ssn *Session) QueueReclaimableBy(victim, reclaimer api.QueueID) bool {
+	if victim == reclaimer {
+		return false
+	}
+	if !ssn.Queues[victim].Reclaimable() {
+		return false
+	}
+	reclaimerScope := ssn.queueScope(reclaimer)
+	for _, id := range ssn.queueScope(victim)[1:] {
+		if id == rootQueueID || slices.Contains(reclaimerScope, id) {
+			// Reached the lowest common ancestor. Root is an ancestor of every queue,
+			// even one whose parent is not set yet, so its own flag is never a boundary.
+			return true
+		}
+		if q, found := ssn.Queues[id]; found && !q.Reclaimable() {
+			return false
+		}
+	}
+	return true
+}
+
+// queueScope returns queueID together with its ancestor queues, walking
+// Queue.Spec.Parent through ssn.Queues. Quota-plugin hints use the result to
+// scope Queue-local changes. The walk stops at the root, a missing parent, or a
+// cycle.
+func (ssn *Session) queueScope(queueID api.QueueID) []api.QueueID {
+	scope := []api.QueueID{queueID}
+	seen := map[api.QueueID]struct{}{queueID: {}}
+	current := queueID
+	for {
+		qi, ok := ssn.Queues[current]
+		if !ok || qi.Queue == nil || qi.Queue.Spec.Parent == "" {
+			break
+		}
+		parent := api.QueueID(qi.Queue.Spec.Parent)
+		if _, dup := seen[parent]; dup {
+			break
+		}
+		seen[parent] = struct{}{}
+		scope = append(scope, parent)
+		current = parent
+	}
+	return scope
 }
