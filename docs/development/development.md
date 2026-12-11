@@ -6,7 +6,6 @@ This document helps you get started using the Volcano code base. If you follow t
 - [Building the Volcano manifests](#building-the-volcano-manifests)
 - [Cleaning outputs](#cleaning-outputs)
 - [Running tests](#running-tests)
-  - [CI approval for fork pull requests](#ci-approval-for-fork-pull-requests)
 - [Auto-formatting source code](#auto-formatting-source-code)
 - [Running the verification](#running-the-verification)
 - [Adding dependencies](#adding-dependencies)
@@ -125,28 +124,6 @@ If you want to run e2e tests in an existing cluster with Volcano deployed, run t
 export VC_BIN=<path-to-vcctl-binary> (e.g., .../src/volcano.sh/volcano/_output/bin/)
 KUBECONFIG=${KUBECONFIG} go test ./test/e2e
 ```
-
-### CI approval for fork pull requests
-
-On a first-time contributor's fork PR targeting `master` or a `release-*`
-branch, a maintainer can comment `/ok-to-test` once. The bot adds the
-`ok-to-test` label. The [approval workflow](../../.github/workflows/workflows-approve.yaml)
-then approves CI runs awaiting approval for the current commit. While the
-label is present, each new push triggers the same approval automatically.
-
-GitHub's default event policy blocks `pull_request_target`, which this
-workflow uses. A repository admin can enable it once for the repository
-by applying the [workflow-specific policy](../../.github/policies/approve-workflows.json)
-from the repository root.
-
-```bash
-gh api --method POST repos/volcano-sh/volcano/actions/policies \
-  -H 'X-GitHub-Api-Version: 2026-03-10' \
-  --input .github/policies/approve-workflows.json
-```
-
-On the next push to a fork PR with `ok-to-test`, check that
-`Approve Workflows` runs its approval job and CI starts on the same commit.
 
 ## Auto-Formatting Source Code
 
