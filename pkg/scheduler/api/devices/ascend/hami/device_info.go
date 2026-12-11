@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -475,6 +476,10 @@ func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (dev
 
 		availableDevs := make([]*AscendDevice, 0)
 		for _, dev := range dupDevs {
+			if !matchesDeviceUUID(pod.Annotations, dev) {
+				klog.V(5).InfoS("Ascend device does not match Pod UUID constraints", "pod", klog.KObj(pod), "deviceID", dev.DeviceInfo.ID)
+				continue
+			}
 			selected := false
 			for _, usedDev := range usedDevs {
 				if usedDev.DeviceInfo.ID == dev.DeviceInfo.ID {
@@ -521,6 +526,19 @@ func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (dev
 		podDevs = append(podDevs, conDevs)
 	}
 	return podDevs, nil
+}
+
+func matchesDeviceUUID(annotations map[string]string, dev *AscendDevice) bool {
+	matches := func(value string) bool {
+		return slices.ContainsFunc(strings.Split(value, ","), func(uuid string) bool {
+			return strings.TrimSpace(uuid) == dev.DeviceInfo.ID
+		})
+	}
+	if allow := strings.TrimSpace(annotations[dev.useUUIDAnno]); allow != "" && !matches(allow) {
+		return false
+	}
+	deny := strings.TrimSpace(annotations[dev.noUseUUIDAnno])
+	return deny == "" || !matches(deny)
 }
 
 func hasNetworkID(devices []*AscendDevice) bool {
