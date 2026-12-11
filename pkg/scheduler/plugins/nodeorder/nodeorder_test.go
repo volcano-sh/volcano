@@ -22,6 +22,8 @@ import (
 	"slices"
 	"testing"
 
+	"gopkg.in/yaml.v2"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
@@ -411,6 +413,22 @@ func TestCalculateWeightBalancedResources(t *testing.T) {
 			},
 		},
 		{
+			name: "list entries are trimmed and empty ones skipped",
+			args: framework.Arguments{
+				BalancedResourceResources: []interface{}{" nvidia.com/gpu ", "", "  "},
+			},
+			want: map[v1.ResourceName]int32{
+				v1.ResourceName("nvidia.com/gpu"): 1,
+			},
+		},
+		{
+			name: "unsupported type falls back to defaults",
+			args: framework.Arguments{
+				BalancedResourceResources: 3,
+			},
+			want: defaultResources,
+		},
+		{
 			name: "duplicate resources are deduplicated",
 			args: framework.Arguments{
 				BalancedResourceResources: "nvidia.com/gpu,nvidia.com/gpu",
@@ -426,6 +444,44 @@ func TestCalculateWeightBalancedResources(t *testing.T) {
 			got := calculateWeight(tt.args).balancedAllocationResources
 			if !maps.Equal(got, tt.want) {
 				t.Errorf("balancedAllocationResources = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCalculateWeightBalancedResourcesFromYAML(t *testing.T) {
+	want := map[v1.ResourceName]int32{
+		v1.ResourceName("nvidia.com/gpu"):  1,
+		v1.ResourceName("example.com/foo"): 1,
+	}
+
+	tests := []struct {
+		name string
+		conf string
+	}{
+		{
+			name: "comma separated string",
+			conf: "balancedresource.resources: nvidia.com/gpu, example.com/foo\n",
+		},
+		{
+			name: "flow list",
+			conf: "balancedresource.resources: [nvidia.com/gpu, example.com/foo]\n",
+		},
+		{
+			name: "block list",
+			conf: "balancedresource.resources:\n  - nvidia.com/gpu\n  - example.com/foo\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := framework.Arguments{}
+			if err := yaml.Unmarshal([]byte(tt.conf), &args); err != nil {
+				t.Fatalf("failed to unmarshal config: %v", err)
+			}
+			got := calculateWeight(args).balancedAllocationResources
+			if !maps.Equal(got, want) {
+				t.Errorf("balancedAllocationResources = %v, want %v", got, want)
 			}
 		})
 	}
