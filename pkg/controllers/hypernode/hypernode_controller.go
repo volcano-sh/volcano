@@ -167,6 +167,7 @@ func (hn *hyperNodeController) Initialize(opt *framework.ControllerOption) error
 	hn.hyperNodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    hn.addHyperNode,
 		UpdateFunc: hn.updateHyperNode,
+		DeleteFunc: hn.deleteHyperNode,
 	})
 
 	return nil
