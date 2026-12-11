@@ -86,6 +86,7 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 
 			// A pod with no labels will not match any PDB. So, no need to check.
 			if len(pod.Labels) == 0 {
+				victims = append(victims, task)
 				continue
 			}
 
