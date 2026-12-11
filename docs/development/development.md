@@ -128,15 +128,16 @@ KUBECONFIG=${KUBECONFIG} go test ./test/e2e
 
 ### CI approval for fork pull requests
 
-On fork PRs targeting `master` or a `release-*` branch, the
-[approval workflow](../../.github/workflows/workflows-approve.yaml) checks for
-CI runs awaiting approval when a maintainer adds `ok-to-test` and again when
-the contributor pushes a new commit.
-GitHub's default event policy blocks this workflow at startup because it uses
-`pull_request_target`.
+On a first-time contributor's fork PR targeting `master` or a `release-*`
+branch, a maintainer can comment `/ok-to-test` once. The bot adds the
+`ok-to-test` label. The [approval workflow](../../.github/workflows/workflows-approve.yaml)
+then approves CI runs awaiting approval for the current commit. While the
+label is present, each new push triggers the same approval automatically.
 
-A repository admin enables the [workflow-specific policy](../../.github/policies/approve-workflows.json)
-by running this command once from the repository root.
+GitHub's default event policy blocks `pull_request_target`, which this
+workflow uses. A repository admin can enable it once for the repository
+by applying the [workflow-specific policy](../../.github/policies/approve-workflows.json)
+from the repository root.
 
 ```bash
 gh api --method POST repos/volcano-sh/volcano/actions/policies \
