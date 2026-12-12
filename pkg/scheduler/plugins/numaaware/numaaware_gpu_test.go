@@ -17,6 +17,7 @@ limitations under the License.
 package numaaware
 
 import (
+	"reflect"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/utils/cpuset"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/policy"
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/provider/gpumanager"
 )
@@ -112,7 +114,7 @@ func Test_getNodeNumaNumForTask_gpu_scoring(t *testing.T) {
 		},
 	}
 
-	scores := getNodeNumaNumForTask(nodes, resAssignMap)
+	scores := getNodeNumaNumForTask(nodes, resAssignMap, defaultGPUResources)
 
 	if scores[0].Score != 1 {
 		t.Errorf("node-a failed. got = %d, expect = %d\n", scores[0].Score, 1)
@@ -148,7 +150,7 @@ func Test_getNodeNumaNumForTask_mixed_cpu_gpu(t *testing.T) {
 		},
 	}
 
-	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap)
+	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap, defaultGPUResources)
 	if scores[0].Score != 2 {
 		t.Errorf("mixed node failed. got = %d, expect = %d\n", scores[0].Score, 2)
 	}
@@ -175,7 +177,7 @@ func Test_getNodeNumaNumForTask_no_gpu_detail(t *testing.T) {
 		},
 	}
 
-	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap)
+	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap, defaultGPUResources)
 	if scores[0].Score != 1 {
 		t.Errorf("no-gpu-detail failed. got = %d, expect = %d\n", scores[0].Score, 1)
 	}
@@ -201,7 +203,7 @@ func Test_getNodeNumaNumForTask_gpu_only(t *testing.T) {
 		},
 	}
 
-	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap)
+	scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap, defaultGPUResources)
 	if scores[0].Score != 2 {
 		t.Errorf("gpu-only failed. got = %d, expect = %d\n", scores[0].Score, 2)
 	}
@@ -264,7 +266,7 @@ func Test_getNodeNumaNumForTask_four_numa(t *testing.T) {
 					string(gpumanager.NvidiaGPUResource): testcase.gpus,
 				},
 			}
-			scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap)
+			scores := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssignMap, defaultGPUResources)
 			if scores[0].Score != testcase.expect {
 				t.Errorf("%s failed. got = %d, expect = %d\n", testcase.name, scores[0].Score, testcase.expect)
 			}
@@ -357,8 +359,50 @@ func Test_gpu_hint_allocate_score(t *testing.T) {
 		},
 	}
 
-	scores := getNodeNumaNumForTask([]*api.NodeInfo{nodeAligned, nodeSplit}, resAssign)
+	scores := getNodeNumaNumForTask([]*api.NodeInfo{nodeAligned, nodeSplit}, resAssign, defaultGPUResources)
 	if scores[0].Score >= scores[1].Score {
 		t.Errorf("score ordering failed. aligned=%d >= split=%d\n", scores[0].Score, scores[1].Score)
+	}
+}
+
+var defaultGPUResources = []v1.ResourceName{gpumanager.NvidiaGPUResource}
+
+func TestParseGPUResources(t *testing.T) {
+	tests := []struct {
+		name string
+		args framework.Arguments
+		want []v1.ResourceName
+	}{
+		{name: "default", args: framework.Arguments{}, want: defaultGPUResources},
+		{name: "blank", args: framework.Arguments{GPUResources: " , "}, want: defaultGPUResources},
+		{
+			name: "list",
+			args: framework.Arguments{GPUResources: "nvidia.com/gpu, huawei.com/Ascend910"},
+			want: []v1.ResourceName{"nvidia.com/gpu", "huawei.com/Ascend910"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseGPUResources(tt.args); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("parseGPUResources() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Scoring counts the NUMA nodes of whichever accelerator resource is
+// configured, not only nvidia.com/gpu.
+func TestGetNodeNumaNumForTask_ConfiguredResource(t *testing.T) {
+	const ascend = "huawei.com/Ascend910"
+	gpuDetail := api.GPUDetails{0: {NUMANodeID: 0}, 1: {NUMANodeID: 0}, 2: {NUMANodeID: 1}, 3: {NUMANodeID: 1}}
+	node := &api.NodeInfo{Name: "n", NumaSchedulerInfo: &api.NumatopoInfo{GPUDetail: gpuDetail}}
+	resAssign := map[string]api.ResNumaSets{"n": {ascend: cpuset.New(0, 2)}}
+
+	if got := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssign, defaultGPUResources)[0].Score; got != 0 {
+		t.Errorf("not configured: score = %d, want 0 NUMA nodes counted", got)
+	}
+	configured := []v1.ResourceName{gpumanager.NvidiaGPUResource, ascend}
+	if got := getNodeNumaNumForTask([]*api.NodeInfo{node}, resAssign, configured)[0].Score; got != 2 {
+		t.Errorf("configured: score = %d, want 2 NUMA nodes", got)
 	}
 }

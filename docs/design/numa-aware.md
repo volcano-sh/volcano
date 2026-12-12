@@ -120,11 +120,20 @@ gpuDetail:
   "2": { numa: 1, busID: "0000:3d:00.0", deviceModel: "NVIDIA A100-SXM4-80GB" }
 ```
 
-`resource-exporter` fills it by scanning `/sys/bus/pci/devices` for NVIDIA GPUs and reading each device's `numa_node` from sysfs. For the type definition, refer to [numatopo_types](https://github.com/volcano-sh/apis/blob/master/pkg/apis/nodeinfo/v1alpha1/numatopo_types.go).
+`resource-exporter` fills it by scanning `/sys/bus/pci/devices` for NVIDIA GPUs and reading each device's `numa_node` from sysfs. It publishes the free GPU indices under `numares["nvidia.com/gpu"]`, taking the GPUs in use from the kubelet PodResources API and matching each device ID to a GPU through the UUID and minor number the driver lists in `/proc/driver/nvidia/gpus`. For the type definition, refer to [numatopo_types](https://github.com/volcano-sh/apis/blob/master/pkg/apis/nodeinfo/v1alpha1/numatopo_types.go).
 
 #### Hint provider
 
-numaaware registers a GPU hint provider (`gpuMng`) next to the CPU provider. For a container that requests `nvidia.com/gpu`, it lists the NUMA node combinations whose available GPUs can satisfy the request and marks the one with the fewest NUMA nodes as preferred. It implements the same `HintProvider` interface as the CPU manager, so GPU and CPU hints are merged into one best hint per container.
+numaaware registers a GPU hint provider (`gpuMng`) next to the CPU provider. For a container that requests one of the configured accelerator resources, it lists the NUMA node combinations whose available devices can satisfy the request and marks the one with the fewest NUMA nodes as preferred. It implements the same `HintProvider` interface as the CPU manager, so GPU and CPU hints are merged into one best hint per container.
+
+The provider is not tied to NVIDIA. It handles the extended resources listed in the plugin's `gpu-resources` argument, `nvidia.com/gpu` by default. Another accelerator only needs its exporter to publish `gpuDetail` and the free device indices under its own resource name:
+
+```yaml
+- name: numa-aware
+  arguments:
+    weight: 10
+    gpu-resources: nvidia.com/gpu,huawei.com/Ascend910
+```
 
 #### Allocate
 

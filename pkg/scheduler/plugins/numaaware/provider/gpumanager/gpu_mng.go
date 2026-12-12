@@ -29,18 +29,39 @@ import (
 )
 
 const (
-	// NvidiaGPUResource is the extended resource name for NVIDIA GPUs.
+	// NvidiaGPUResource is the extended resource name for NVIDIA GPUs, and the
+	// default when no GPU resource names are configured.
 	NvidiaGPUResource v1.ResourceName = "nvidia.com/gpu"
 
 	maxNUMANodes = 16
 )
 
+// gpuMng generates NUMA hints for accelerators exposed as extended
+// resources. It is not tied to one vendor: any resource whose device to NUMA
+// mapping the node's exporter publishes in GPUDetail, under the same resource
+// name in numares, is handled the same way.
 type gpuMng struct {
+	resources []v1.ResourceName
 }
 
-// NewProvider return a new provider
-func NewProvider() policy.HintProvider {
-	return &gpuMng{}
+// NewProvider returns a provider for the given accelerator resource names,
+// or for nvidia.com/gpu when none are given.
+func NewProvider(resources ...v1.ResourceName) policy.HintProvider {
+	if len(resources) == 0 {
+		resources = []v1.ResourceName{NvidiaGPUResource}
+	}
+	return &gpuMng{resources: resources}
+}
+
+// requestedResource returns the first configured accelerator resource the
+// container requests, and how many devices it asks for.
+func (mng *gpuMng) requestedResource(container *v1.Container) (v1.ResourceName, int) {
+	for _, name := range mng.resources {
+		if _, ok := container.Resources.Requests[name]; ok {
+			return name, requestedGPUs(container, name)
+		}
+	}
+	return "", 0
 }
 
 // Name return the gpu manager name
@@ -48,17 +69,18 @@ func (mng *gpuMng) Name() string {
 	return "gpuMng"
 }
 
-// requestedGPUs return the integer num of request gpu. A request that is
-// negative or does not fit in an int32 is treated as no request, since no
-// node has that many devices and converting it to int could overflow.
-func requestedGPUs(container *v1.Container) int {
-	gpuQuantity, ok := container.Resources.Requests[NvidiaGPUResource]
+// requestedGPUs return the integer num of devices requested for resource. A
+// request that is negative or does not fit in an int32 is treated as no
+// request, since no node has that many devices and converting it to int
+// could overflow.
+func requestedGPUs(container *v1.Container, resource v1.ResourceName) int {
+	gpuQuantity, ok := container.Resources.Requests[resource]
 	if !ok {
 		return 0
 	}
 	value := gpuQuantity.Value()
 	if value < 0 || value > math.MaxInt32 {
-		klog.Warningf("[gpumanager] container %s requests an invalid GPU count %d, ignoring", container.Name, value)
+		klog.Warningf("[gpumanager] container %s requests an invalid %s count %d, ignoring", container.Name, resource, value)
 		return 0
 	}
 	return int(value)
@@ -118,13 +140,12 @@ func generateGPUTopologyHints(availableGPUs cpuset.CPUSet, gpuDetail api.GPUDeta
 
 func (mng *gpuMng) GetTopologyHints(container *v1.Container,
 	topoInfo *api.NumatopoInfo, resNumaSets api.ResNumaSets) map[string][]policy.TopologyHint {
-	if _, ok := container.Resources.Requests[NvidiaGPUResource]; !ok {
+	resource, requestNum := mng.requestedResource(container)
+	if resource == "" {
 		return nil
 	}
-
-	requestNum := requestedGPUs(container)
 	if requestNum == 0 {
-		klog.Warningf("container %s requests 0 GPUs", container.Name)
+		klog.Warningf("container %s requests 0 %s", container.Name, resource)
 		return nil
 	}
 
@@ -133,31 +154,31 @@ func (mng *gpuMng) GetTopologyHints(container *v1.Container,
 		return nil
 	}
 
-	availableGPUSet, ok := resNumaSets[string(NvidiaGPUResource)]
+	availableGPUSet, ok := resNumaSets[string(resource)]
 	if !ok {
-		klog.Warningf("no GPU resource in resNumaSets")
+		klog.Warningf("no %s in the node's NUMA resources", resource)
 		return nil
 	}
 
-	klog.V(4).Infof("[gpumanager] requested: %d, availableGPUs: %v", requestNum, availableGPUSet)
+	klog.V(4).Infof("[gpumanager] %s requested: %d, available: %v", resource, requestNum, availableGPUSet)
 	return map[string][]policy.TopologyHint{
-		string(NvidiaGPUResource): generateGPUTopologyHints(availableGPUSet, topoInfo.GPUDetail, requestNum),
+		string(resource): generateGPUTopologyHints(availableGPUSet, topoInfo.GPUDetail, requestNum),
 	}
 }
 
 func (mng *gpuMng) Allocate(container *v1.Container, bestHit *policy.TopologyHint,
 	topoInfo *api.NumatopoInfo, resNumaSets api.ResNumaSets) map[string]cpuset.CPUSet {
-	requestNum := requestedGPUs(container)
+	resource, requestNum := mng.requestedResource(container)
 	if requestNum == 0 {
 		return nil
 	}
 
-	availableGPUSet, ok := resNumaSets[string(NvidiaGPUResource)]
+	availableGPUSet, ok := resNumaSets[string(resource)]
 	if !ok {
 		return nil
 	}
 
-	klog.V(4).Infof("[gpumanager] availableGPUs: %v requestNum: %v bestHit: %v", availableGPUSet, requestNum, bestHit)
+	klog.V(4).Infof("[gpumanager] %s available: %v requestNum: %v bestHit: %v", resource, availableGPUSet, requestNum, bestHit)
 
 	result := cpuset.New()
 	if bestHit.NUMANodeAffinity != nil {
@@ -184,7 +205,7 @@ func (mng *gpuMng) Allocate(container *v1.Container, bestHit *policy.TopologyHin
 	}
 
 	return map[string]cpuset.CPUSet{
-		string(NvidiaGPUResource): result,
+		string(resource): result,
 	}
 }
 

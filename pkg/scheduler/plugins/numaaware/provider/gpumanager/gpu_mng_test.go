@@ -362,9 +362,48 @@ func Test_requestedGPUs(t *testing.T) {
 			if tt.request != nil {
 				container.Resources.Requests[NvidiaGPUResource] = *tt.request
 			}
-			if got := requestedGPUs(&container); got != tt.want {
+			if got := requestedGPUs(&container, NvidiaGPUResource); got != tt.want {
 				t.Errorf("requestedGPUs() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// A provider configured for another vendor's resource handles it exactly like
+// nvidia.com/gpu, and ignores resources it wasn't configured for.
+func Test_ConfiguredResourceName(t *testing.T) {
+	const ascend v1.ResourceName = "huawei.com/Ascend910"
+	container := v1.Container{
+		Resources: v1.ResourceRequirements{
+			Requests: v1.ResourceList{
+				ascend: *resource.NewQuantity(4, resource.DecimalSI),
+			},
+		},
+	}
+	resNumaSets := api.ResNumaSets{string(ascend): cpuset.New(0, 1, 2, 3, 4, 5, 6, 7)}
+
+	if hints := NewProvider().GetTopologyHints(&container, &gpuNumaInfo, resNumaSets); hints != nil {
+		t.Errorf("default provider gave hints for %s: %v", ascend, hints)
+	}
+
+	provider := NewProvider(NvidiaGPUResource, ascend)
+	hints := provider.GetTopologyHints(&container, &gpuNumaInfo, resNumaSets)
+	if len(hints[string(ascend)]) == 0 {
+		t.Fatalf("no hints for %s: %v", ascend, hints)
+	}
+	if _, ok := hints[string(NvidiaGPUResource)]; ok {
+		t.Errorf("hints reported under %s for a container that doesn't request it", NvidiaGPUResource)
+	}
+
+	bestHit := &policy.TopologyHint{
+		NUMANodeAffinity: func() bitmask.BitMask {
+			mask, _ := bitmask.NewBitMask(1)
+			return mask
+		}(),
+		Preferred: true,
+	}
+	assigned := provider.Allocate(&container, bestHit, &gpuNumaInfo, resNumaSets)
+	if !equality.Semantic.DeepEqual(assigned[string(ascend)], cpuset.New(4, 5, 6, 7)) {
+		t.Errorf("Allocate = %v, want %s: 4-7 on NUMA 1", assigned, ascend)
 	}
 }

@@ -19,6 +19,7 @@ package numaaware
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
@@ -44,6 +45,9 @@ const (
 	PluginName = "numa-aware"
 	// NumaTopoWeight indicates the weight of numa-aware plugin.
 	NumaTopoWeight = "weight"
+	// GPUResources is a comma-separated list of the extended resource names
+	// handled as NUMA-aligned accelerators. Defaults to nvidia.com/gpu.
+	GPUResources = "gpu-resources"
 )
 
 type numaPlugin struct {
@@ -51,6 +55,7 @@ type numaPlugin struct {
 	// Arguments given for the plugin
 	pluginArguments framework.Arguments
 	hintProviders   []policy.HintProvider
+	gpuResources    []v1.ResourceName
 	assignRes       map[api.TaskID]map[string]api.ResNumaSets // map[taskUID]map[nodename][resourceName]cpuset.CPUSet
 	nodeResSets     map[string]api.ResNumaSets                // map[nodename][resourceName]cpuset.CPUSet
 	taskBindNodeMap map[api.TaskID]string
@@ -66,9 +71,27 @@ func New(arguments framework.Arguments) framework.Plugin {
 		taskPodMetaMap:  make(map[api.TaskID]api.PodMeta),
 	}
 
+	plugin.gpuResources = parseGPUResources(arguments)
 	plugin.hintProviders = append(plugin.hintProviders, cpumanager.NewProvider())
-	plugin.hintProviders = append(plugin.hintProviders, gpumanager.NewProvider())
+	plugin.hintProviders = append(plugin.hintProviders, gpumanager.NewProvider(plugin.gpuResources...))
 	return plugin
+}
+
+// parseGPUResources reads the gpu-resources argument, e.g.
+// "nvidia.com/gpu,huawei.com/Ascend910", falling back to nvidia.com/gpu.
+func parseGPUResources(args framework.Arguments) []v1.ResourceName {
+	var raw string
+	args.GetString(&raw, GPUResources)
+	var out []v1.ResourceName
+	for _, name := range strings.Split(raw, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			out = append(out, v1.ResourceName(name))
+		}
+	}
+	if len(out) == 0 {
+		out = []v1.ResourceName{gpumanager.NvidiaGPUResource}
+	}
+	return out
 }
 
 func (pp *numaPlugin) Name() string {
@@ -180,7 +203,7 @@ func (pp *numaPlugin) OnSessionOpen(ssn *framework.Session) {
 		}
 
 		nodeScores := make(map[string]float64, len(nodeInfo))
-		scoreList := getNodeNumaNumForTask(nodeInfo, pp.assignRes[task.UID])
+		scoreList := getNodeNumaNumForTask(nodeInfo, pp.assignRes[task.UID], pp.gpuResources)
 		util.NormalizeScore(api.DefaultMaxNodeScore, true, scoreList)
 
 		for idx, scoreNode := range scoreList {
@@ -237,18 +260,22 @@ func filterNodeByPolicy(task *api.TaskInfo, node *api.NodeInfo, nodeResSets map[
 	return true, nil
 }
 
-func getNodeNumaNumForTask(nodeInfo []*api.NodeInfo, resAssignMap map[string]api.ResNumaSets) []api.ScoredNode {
+func getNodeNumaNumForTask(nodeInfo []*api.NodeInfo, resAssignMap map[string]api.ResNumaSets, gpuResources []v1.ResourceName) []api.ScoredNode {
 	nodeNumaCnts := make([]api.ScoredNode, len(nodeInfo))
 	workqueue.ParallelizeUntil(context.TODO(), 16, len(nodeInfo), func(index int) {
 		node := nodeInfo[index]
 		assignCpus := resAssignMap[node.Name][string(v1.ResourceCPU)]
 		cpuNumaMask := getNumaMaskForCPUID(assignCpus, node.NumaSchedulerInfo.CPUDetail)
 
-		// Include GPU NUMA nodes in the mask so CPU+GPU locality is scored together.
-		assignGPUs := resAssignMap[node.Name][string(gpumanager.NvidiaGPUResource)]
-		if assignGPUs.Size() > 0 && node.NumaSchedulerInfo.GPUDetail != nil {
-			gpuNumaMask := getNumaMaskForGPUID(assignGPUs, node.NumaSchedulerInfo.GPUDetail)
-			cpuNumaMask.Or(gpuNumaMask)
+		// Include accelerator NUMA nodes in the mask so CPU+GPU locality is
+		// scored together.
+		if node.NumaSchedulerInfo.GPUDetail != nil {
+			for _, res := range gpuResources {
+				assignGPUs := resAssignMap[node.Name][string(res)]
+				if assignGPUs.Size() > 0 {
+					cpuNumaMask.Or(getNumaMaskForGPUID(assignGPUs, node.NumaSchedulerInfo.GPUDetail))
+				}
+			}
 		}
 
 		nodeNumaCnts[index] = api.ScoredNode{
