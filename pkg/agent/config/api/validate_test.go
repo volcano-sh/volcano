@@ -170,3 +170,35 @@ func TestColocationConfigValidate(t *testing.T) {
 		assert.Equal(t, tc.expectedErr, actualErrs)
 	}
 }
+
+func TestOverSubscriptionValidate(t *testing.T) {
+	tests := []struct {
+		name        string
+		types       *string
+		expectedErr []error
+	}{
+		{name: "nil types", types: nil},
+		{name: "empty types", types: utilpointer.String("")},
+		{name: "cpu and memory", types: utilpointer.String("cpu,memory")},
+		{name: "space after comma", types: utilpointer.String("cpu, memory")},
+		{name: "spaces around entries", types: utilpointer.String(" cpu , memory ")},
+		{name: "trailing comma", types: utilpointer.String("cpu,")},
+		{
+			name:        "unsupported type",
+			types:       utilpointer.String("cpu,gpu"),
+			expectedErr: []error{fmt.Errorf(IllegalOverSubscriptionTypes, "gpu")},
+		},
+		{
+			name:        "unsupported type with spaces",
+			types:       utilpointer.String("cpu, gpu "),
+			expectedErr: []error{fmt.Errorf(IllegalOverSubscriptionTypes, "gpu")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := &OverSubscription{OverSubscriptionTypes: tt.types}
+			assert.Equal(t, tt.expectedErr, o.Validate())
+		})
+	}
+}
