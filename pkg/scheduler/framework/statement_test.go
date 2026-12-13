@@ -17,13 +17,21 @@ limitations under the License.
 package framework
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/utils/ptr"
 
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/vgpu"
 	"volcano.sh/volcano/pkg/scheduler/cache"
+	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -467,6 +475,58 @@ func TestDiscardReversesOperations(t *testing.T) {
 			t.Errorf("expected the allocate event of an unevicted task to be marked as a restore")
 		}
 	})
+}
+
+func TestDiscardEvictionRestoresVGPUAccounting(t *testing.T) {
+	previous := vgpu.VGPUEnable
+	vgpu.VGPUEnable = true
+	t.Cleanup(func() { vgpu.VGPUEnable = previous })
+
+	ssn, job, victim, node := newTestSession(t)
+	sharing, ok := vgpu.GetSharingHandler("hami-core")
+	require.True(t, ok)
+	card := vgpu.NewGPUDevice(0, 40960)
+	card.UUID, card.Type, card.Number = "GPU-0", "NVIDIA", 10
+	pool := &vgpu.GPUDevices{Name: node.Name, Sharing: sharing, Device: map[int]*vgpu.GPUDevice{0: card}}
+	node.Others[vgpu.DeviceName] = pool
+	victim.Pod.Annotations[vgpu.AssignedIDsAnnotations] = "GPU-0,NVIDIA,38912,20"
+	require.NoError(t, NewStatement(ssn).Allocate(victim, node))
+	job.UpdateTaskStatus(victim, api.Running)
+
+	pod := util.BuildPod("ns1", "preemptor", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "", nil, nil)
+	pod.Spec.Containers[0].Resources.Limits = v1.ResourceList{
+		"volcano.sh/vgpu-number": resource.MustParse("1"),
+		"volcano.sh/vgpu-memory": resource.MustParse("20480"),
+	}
+	preemptor := api.NewTaskInfo(pod)
+	ssn.Tiers = []conf.Tier{{Plugins: []conf.PluginOption{{Name: "test-vgpu", EnabledPredicate: ptr.To(true)}}}}
+	ssn.AddSimulatePredicateFn("test-vgpu", func(_ context.Context, _ fwk.CycleState, task *api.TaskInfo, candidate *api.NodeInfo) error {
+		devices := candidate.Others[vgpu.DeviceName].(api.Devices)
+		code, message, err := devices.FilterNode(task.Pod, "spread")
+		if code != 0 {
+			return fmt.Errorf("vGPU does not fit: %s", message)
+		}
+		return err
+	})
+	simulate := func() error {
+		return ssn.SimulatePredicateFn(context.Background(), nil, preemptor, node)
+	}
+	require.Error(t, simulate())
+
+	stmt := NewStatement(ssn)
+	stmt.Evict(victim, "preempt")
+	require.Equal(t, api.Releasing, victim.Status)
+	require.NoError(t, simulate())
+	require.EqualValues(t, 38912, card.UsedMem)
+	require.EqualValues(t, 20, card.UsedCore)
+	require.EqualValues(t, 1, card.UsedNum)
+
+	stmt.Discard()
+	require.Equal(t, api.Running, victim.Status)
+	require.Error(t, simulate())
+	require.EqualValues(t, 38912, card.UsedMem)
+	require.EqualValues(t, 20, card.UsedCore)
+	require.EqualValues(t, 1, card.UsedNum)
 }
 
 // TestTaskSchedulingReasonNominationLifecycle asserts the NominatedNodeName

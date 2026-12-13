@@ -94,10 +94,18 @@ func TestNodeInfoRetainsReleasingVGPU(t *testing.T) {
 		t.Error("normal allocation accepted a card with insufficient free memory")
 	}
 
-	future := node.WithFutureVGPU(request).Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+	futureNode := node.WithFutureVGPU(request)
+	future := futureNode.Others[vgpu.DeviceName].(*vgpu.GPUDevices)
 	if code, msg, err := future.FilterNode(request, "spread"); code != 0 || err != nil {
 		t.Errorf("preemption could not use future vGPU capacity: %d %s %v", code, msg, err)
 	}
+	for _, view := range []*NodeInfo{node.WithFutureVGPU(request), futureNode.WithFutureVGPU(request)} {
+		devices := view.Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+		if !reflect.DeepEqual(future.Device[0], devices.Device[0]) {
+			t.Errorf("repeating projection changed card accounting: got %+v, want %+v", devices.Device[0], future.Device[0])
+		}
+	}
+
 	if card.UsedMem != 38912 {
 		t.Errorf("future predicate changed live device memory to %d", card.UsedMem)
 	}
