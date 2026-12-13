@@ -927,6 +927,7 @@ func (ssn *Session) SimulateAllocatableFn(ctx context.Context, state fwk.CycleSt
 
 // SimulatePredicateFn invoke simulatePredicateFn function of the plugins
 func (ssn *Session) SimulatePredicateFn(ctx context.Context, state fwk.CycleState, task *api.TaskInfo, node *api.NodeInfo) error {
+	node = node.WithFutureVGPU(task.Pod)
 	for _, tier := range ssn.Tiers {
 		for _, plugin := range tier.Plugins {
 			if !isEnabled(plugin.EnabledPredicate) {

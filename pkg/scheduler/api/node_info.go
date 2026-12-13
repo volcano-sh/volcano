@@ -18,6 +18,7 @@ package api
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -431,6 +432,9 @@ func (ni *NodeInfo) setNode(node *v1.Node) {
 			ni.allocateIdleResource(ti)
 			ni.Releasing.Add(ti.Resreq)
 			ni.Used.Add(ti.Resreq)
+			if dev := ni.vgpuDevices(); dev != nil {
+				dev.AddResource(ti.Pod)
+			}
 		case Pipelined:
 			ni.Pipelined.Add(ti.Resreq)
 		default:
@@ -478,6 +482,9 @@ func (ni *NodeInfo) AddTask(task *TaskInfo) error {
 			ni.allocateIdleResource(ti)
 			ni.Releasing.Add(ti.Resreq)
 			ni.Used.Add(ti.Resreq)
+			if dev := ni.vgpuDevices(); dev != nil {
+				dev.AddResource(ti.Pod)
+			}
 		case Pipelined:
 			ni.Pipelined.Add(ti.Resreq)
 		case Binding:
@@ -520,6 +527,9 @@ func (ni *NodeInfo) RemoveTask(ti *TaskInfo) {
 			ni.Releasing.Sub(task.Resreq)
 			ni.Idle.Add(task.Resreq)
 			ni.Used.Sub(task.Resreq)
+			if dev := ni.vgpuDevices(); dev != nil {
+				dev.SubResource(task.Pod)
+			}
 		case Pipelined:
 			ni.Pipelined.Sub(task.Resreq)
 		default:
@@ -530,6 +540,54 @@ func (ni *NodeInfo) RemoveTask(ti *TaskInfo) {
 	}
 
 	delete(ni.Tasks, key)
+}
+
+func (ni *NodeInfo) vgpuDevices() Devices {
+	if !vgpu.VGPUEnable {
+		return nil
+	}
+	dev, _ := ni.Others[vgpu.DeviceName].(Devices)
+	if IsNilDevice(dev) {
+		return nil
+	}
+	return dev
+}
+
+// WithFutureVGPU returns a predicate view in which releasing pods have freed
+// their vGPU allocations. The live device pool remains charged until removal.
+func (ni *NodeInfo) WithFutureVGPU(pod *v1.Pod) *NodeInfo {
+	dev := ni.vgpuDevices()
+	if dev == nil || !dev.HasDeviceRequest(pod) {
+		return ni
+	}
+
+	type simulatedVGPU interface {
+		RemoveSimulatedPod(*v1.Pod)
+	}
+	var futureDevices simulatedVGPU
+	var view *NodeInfo
+	for _, task := range ni.Tasks {
+		if task.Status != Releasing || task.Pod.Annotations[vgpu.AssignedIDsAnnotations] == "" {
+			continue
+		}
+		if view == nil {
+			copyOfDevices := dev.DeepCopy()
+			var ok bool
+			futureDevices, ok = copyOfDevices.(simulatedVGPU)
+			if !ok {
+				return ni
+			}
+			copyOfNode := *ni
+			copyOfNode.Others = maps.Clone(ni.Others)
+			copyOfNode.Others[vgpu.DeviceName] = copyOfDevices
+			view = &copyOfNode
+		}
+		futureDevices.RemoveSimulatedPod(task.Pod)
+	}
+	if view != nil {
+		return view
+	}
+	return ni
 }
 
 // addResource is used to add sharable devices
@@ -546,12 +604,8 @@ func (ni *NodeInfo) addResource(pod *v1.Pod) {
 			}
 		}
 	}
-	if vgpu.VGPUEnable {
-		if other, exists := ni.Others[vgpu.DeviceName]; exists {
-			if devices, ok := other.(Devices); ok {
-				devices.AddResource(pod)
-			}
-		}
+	if dev := ni.vgpuDevices(); dev != nil {
+		dev.AddResource(pod)
 	}
 	if vnpu.AscendMindClusterVNPUEnable {
 		if other, exists := ni.Others[vnpu.DeviceName]; exists {
@@ -580,12 +634,8 @@ func (ni *NodeInfo) subResource(pod *v1.Pod) {
 			}
 		}
 	}
-	if vgpu.VGPUEnable {
-		if other, exists := ni.Others[vgpu.DeviceName]; exists {
-			if devices, ok := other.(Devices); ok {
-				devices.SubResource(pod)
-			}
-		}
+	if dev := ni.vgpuDevices(); dev != nil {
+		dev.SubResource(pod)
 	}
 	if vnpu.AscendMindClusterVNPUEnable {
 		if other, exists := ni.Others[vnpu.DeviceName]; exists {

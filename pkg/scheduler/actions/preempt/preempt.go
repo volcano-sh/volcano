@@ -442,7 +442,7 @@ func (pmpt *Action) normalPreempt(
 func preemptorFitsOnNode(ssn *framework.Session, queue *api.QueueInfo, preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 	return ssn.Allocatable(queue, preemptor) &&
 		preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) &&
-		ssn.PredicateFn(preemptor, node) == nil
+		ssn.PredicateFn(preemptor, node.WithFutureVGPU(preemptor.Pod)) == nil
 }
 
 // taskEligibleToPreempt checks policy-only preconditions that do not depend on predicates.

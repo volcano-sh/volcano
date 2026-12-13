@@ -270,7 +270,7 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 // reclaimerFitsOnNode verifies available resources and plugin predicates after tentative evictions.
 func reclaimerFitsOnNode(ssn *framework.Session, task *api.TaskInfo, node *api.NodeInfo, resreq, availableResources *api.Resource) bool {
 	return resreq.LessEqual(availableResources, api.Zero) &&
-		ssn.PredicateFn(task, node) == nil
+		ssn.PredicateFn(task, node.WithFutureVGPU(task.Pod)) == nil
 }
 
 func (ra *Action) UnInitialize() {
