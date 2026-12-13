@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
@@ -870,14 +871,50 @@ func (sc *SchedulerCache) processHyperNode(name string) error {
 	sc.HyperNodesInfo.Lock()
 	defer sc.HyperNodesInfo.Unlock()
 
+	childrenBefore := sc.HyperNodesInfo.HyperNodeChildren(name)
 	hn, err := sc.hyperNodeInformer.Lister().Get(name)
-	if err != nil {
-		if !errors.IsNotFound(err) {
-			return fmt.Errorf("failed to get hyperNode <%s>: %v", name, err)
+	switch {
+	case errors.IsNotFound(err):
+		if err := sc.deleteHyperNode(name); err != nil {
+			return err
 		}
-		return sc.deleteHyperNode(name)
+	case err != nil:
+		return fmt.Errorf("failed to get hyperNode <%s>: %w", name, err)
+	default:
+		if err := sc.updateHyperNode(hn); err != nil {
+			return err
+		}
 	}
-	return sc.updateHyperNode(hn)
+	if len(childrenBefore) > 0 {
+		released := childrenBefore.Difference(sc.HyperNodesInfo.HyperNodeChildren(name))
+		sc.requeueHyperNodeClaims(name, released)
+	}
+	return nil
+}
+
+// requeueHyperNodeClaims wakes claimants whose rejected specs may exist only
+// in the informer. A successful release should bypass their retry delay.
+func (sc *SchedulerCache) requeueHyperNodeClaims(previousParent string, released sets.Set[string]) {
+	if len(released) == 0 {
+		return
+	}
+	hyperNodes, err := sc.hyperNodeInformer.Lister().List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list HyperNodes after releasing members", "previousParent", previousParent)
+		return
+	}
+	for _, claimant := range hyperNodes {
+		if claimant.Name == previousParent {
+			continue
+		}
+		for _, member := range claimant.Spec.Members {
+			if member.Type == topologyv1alpha1.MemberTypeHyperNode && member.Selector.ExactMatch != nil &&
+				released.Has(member.Selector.ExactMatch.Name) {
+				sc.AddHyperNode(claimant, false)
+				break
+			}
+		}
+	}
 }
 
 func getJobID(pg *schedulingapi.PodGroup) schedulingapi.JobID {

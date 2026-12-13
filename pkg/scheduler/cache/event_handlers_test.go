@@ -1828,6 +1828,57 @@ func TestSchedulerCache_DeleteHyperNode(t *testing.T) {
 	}
 }
 
+func TestSchedulerCache_RequeuesHyperNodeClaimWhenParentReleasesChild(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		name := "update"
+		if deleting {
+			name = "delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			sc := NewDefaultMockSchedulerCache("volcano")
+			t.Cleanup(sc.hyperNodesQueue.ShutDown)
+			store := sc.hyperNodeInformer.Informer().GetIndexer()
+			rack := schedulingapi.BuildHyperNode("rack", 1, []schedulingapi.MemberConfig{
+				{Name: "worker", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			members := []schedulingapi.MemberConfig{
+				{Name: rack.Name, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			}
+			oldParent := schedulingapi.BuildHyperNode("old-spine", 2, members)
+			newParent := schedulingapi.BuildHyperNode("new-spine", 2, members)
+			for _, hn := range []*topologyv1alpha1.HyperNode{rack, oldParent, newParent} {
+				require.NoError(t, store.Add(hn))
+			}
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+rack.Name))
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+oldParent.Name))
+			require.ErrorContains(t, sc.SyncHyperNode("hyperNode/"+newParent.Name), "already has a parent")
+			assert.True(t, sc.HyperNodesInfo.Ready())
+			assert.Nil(t, sc.HyperNodesInfo.HyperNode(newParent.Name))
+			assert.Equal(t, oldParent.Name, sc.HyperNodesInfo.HyperNodes()[rack.Name].Parent)
+
+			if deleting {
+				require.NoError(t, store.Delete(oldParent))
+			} else {
+				released := schedulingapi.BuildHyperNode(oldParent.Name, 2, []schedulingapi.MemberConfig{
+					{Name: "other-rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				})
+				require.NoError(t, store.Update(released))
+			}
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+oldParent.Name))
+			require.Equal(t, 1, sc.hyperNodesQueue.Len())
+			item, shutdown := sc.hyperNodesQueue.Get()
+			require.False(t, shutdown)
+			defer sc.hyperNodesQueue.Done(item)
+			assert.Equal(t, "hyperNode/"+newParent.Name, item.Object)
+
+			require.NoError(t, sc.SyncHyperNode(item.Object))
+			assert.True(t, sc.HyperNodesInfo.Ready())
+			assert.Equal(t, newParent.Name, sc.HyperNodesInfo.HyperNodes()[rack.Name].Parent)
+			assert.Equal(t, sets.New("worker"), sc.HyperNodesInfo.RealNodesSet()[newParent.Name])
+		})
+	}
+}
+
 func TestSchedulerCache_SyncHyperNode(t *testing.T) {
 	exactSelector := "exact"
 	regexSelector := "regex"
