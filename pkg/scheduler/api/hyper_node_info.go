@@ -318,6 +318,13 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 		specChanged = membersChanged || tierChanged || oldSpec.TierName != hn.Spec.TierName
 	}
 
+	// Reject invalid relationships before changing the last usable topology.
+	if membersChanged {
+		if err := hni.validateHyperNodeMembers(hn); err != nil {
+			return err
+		}
+	}
+
 	// Fast-path: skip all rebuild work when the spec is unchanged AND the HyperNode
 	// has only exact-match members.
 	//
@@ -417,6 +424,30 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 	return nil
 }
 
+// validateHyperNodeMembers checks the proposed child edges against the cached tree.
+func (hni *HyperNodesInfo) validateHyperNodeMembers(hn *topologyv1alpha1.HyperNode) error {
+	var ancestors sets.Set[string]
+	for _, member := range hn.Spec.Members {
+		if member.Type != topologyv1alpha1.MemberTypeHyperNode {
+			continue
+		}
+		name := hni.exactMatchMember(member.Selector)
+		if name == "" {
+			continue
+		}
+		if ancestors == nil {
+			ancestors = sets.New(hni.hyperNodes.GetAncestors(hn.Name)...)
+		}
+		if ancestors.Has(name) {
+			return fmt.Errorf("cyclic dependency detected: HyperNode %s cannot have ancestor %s as a member", hn.Name, name)
+		}
+		if child := hni.hyperNodes[name]; child != nil && child.Parent != "" && child.Parent != hn.Name {
+			return fmt.Errorf("HyperNode %s already has a parent %s, and cannot set another parent %s", name, child.Parent, hn.Name)
+		}
+	}
+	return nil
+}
+
 // hyperNodeHasRegexOrLabelMember reports whether any member of hn uses a regex or
 // label selector. Such HyperNodes have a realNodesSet that depends on live cluster
 // node state, not just the spec, so they require a rebuild on every node event.
@@ -512,7 +543,7 @@ func (hni *HyperNodesInfo) setReady(ready bool) {
 // updateParent clears the parent pointer of any HyperNode children that were
 // removed from hn's member list, and returns the set of those freed children.
 func (hni *HyperNodesInfo) updateParent(hn *topologyv1alpha1.HyperNode) sets.Set[string] {
-	oldMembers := hni.getChildren(hn.Name)
+	oldMembers := hni.HyperNodeChildren(hn.Name)
 	newMembers := sets.New[string]()
 	for _, member := range hn.Spec.Members {
 		if member.Type == topologyv1alpha1.MemberTypeHyperNode && member.Selector.ExactMatch != nil {
@@ -550,8 +581,8 @@ func (hni *HyperNodesInfo) GetDescendants(hyperNodeName string) sets.Set[string]
 	return descendants
 }
 
-// getChildren returns the immediate children of a given HyperNode.
-func (hni *HyperNodesInfo) getChildren(hyperNodeName string) sets.Set[string] {
+// HyperNodeChildren returns the direct HyperNode members of the accepted spec.
+func (hni *HyperNodesInfo) HyperNodeChildren(hyperNodeName string) sets.Set[string] {
 	children := sets.New[string]()
 	hn, ok := hni.hyperNodes[hyperNodeName]
 	if !ok {
@@ -769,7 +800,7 @@ func (hni *HyperNodesInfo) updateHyperNodesSetByTier(hyperNode *topologyv1alpha1
 
 // removeParent removes the parent of a HyperNode.
 func (hni *HyperNodesInfo) removeParent(name string) {
-	children := hni.getChildren(name)
+	children := hni.HyperNodeChildren(name)
 	for child := range children {
 		hni.resetParent(child)
 	}

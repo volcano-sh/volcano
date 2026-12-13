@@ -305,12 +305,13 @@ func TestHyperNodesInfo_UpdateHyperNode_WithCycle(t *testing.T) {
 				}
 			}
 
-			assert.Equal(t, false, hni.Ready())
+			assert.True(t, hni.Ready())
 
 			log.Println("begin update...")
 			// update and resolve dependency.
 			err := hni.UpdateHyperNode(s11)
 			assert.NoError(t, err)
+			assert.NoError(t, hni.UpdateHyperNode(s3))
 			actualHyperNodes := hni.HyperNodesInfo()
 			assert.Equal(t, tt.expectedHyperNodesInfo, actualHyperNodes)
 			assert.Equal(t, tt.expectedRealNodesSet, hni.realNodesSet)
@@ -382,7 +383,7 @@ func TestHyperNodesInfo_UpdateHyperNode_MultipleParents(t *testing.T) {
 					focusedErr = err
 				}
 			}
-			assert.Equal(t, false, hni.Ready())
+			assert.True(t, hni.Ready())
 			log.Println("begin update...")
 			// update and resolve multi parents.
 			err := hni.UpdateHyperNode(s22)
@@ -398,6 +399,53 @@ func TestHyperNodesInfo_UpdateHyperNode_MultipleParents(t *testing.T) {
 			if !errOccurred && tt.expectError {
 				t.Errorf("expect error but got none")
 			}
+		})
+	}
+}
+
+func TestHyperNodesInfo_RejectInvalidTopologyWithoutChangingCache(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		parent    string
+		child     string
+		wantError string
+	}{
+		{name: "second parent", parent: "duplicate-spine", child: "rack-b", wantError: "already has a parent"},
+		{name: "cycle", parent: "rack-b", child: "spine", wantError: "cyclic dependency"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(factory.Core().V1().Nodes().Lister())
+			rackA := BuildHyperNode("rack-a", 1, []MemberConfig{
+				{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			rackB := BuildHyperNode("rack-b", 1, []MemberConfig{
+				{Name: "node-b", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			spine := BuildHyperNode("spine", 2, []MemberConfig{
+				{Name: "rack-a", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				{Name: "rack-b", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			})
+			for _, node := range []*topologyv1alpha1.HyperNode{rackA, rackB, spine} {
+				assert.NoError(t, hni.UpdateHyperNode(node))
+			}
+
+			generation := hni.Generation()
+			nodesBefore := hni.RealNodesSet()
+			tiersBefore := hni.HyperNodesSetByTier()
+			topologyBefore := hni.HyperNodesInfo()
+			invalid := BuildHyperNode(tc.parent, 3, []MemberConfig{
+				{Name: tc.child, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			})
+
+			assert.ErrorContains(t, hni.UpdateHyperNode(invalid), tc.wantError)
+			assert.True(t, hni.Ready())
+			assert.Equal(t, generation, hni.Generation())
+			assert.Equal(t, nodesBefore, hni.RealNodesSet())
+			assert.Equal(t, tiersBefore, hni.HyperNodesSetByTier())
+			assert.Equal(t, topologyBefore, hni.HyperNodesInfo())
+			assert.Equal(t, rackB, hni.HyperNode("rack-b"))
+			assert.Nil(t, hni.HyperNode("duplicate-spine"))
 		})
 	}
 }
