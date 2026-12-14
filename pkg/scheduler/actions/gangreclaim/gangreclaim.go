@@ -148,7 +148,7 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 	// The pending tasks are placed together with the evictions, so one task
 	// that must not preempt blocks reclaiming for the whole gang.
 	if slices.ContainsFunc(pending, func(task *api.TaskInfo) bool {
-		return task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
+		return task.Pod != nil && task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
 	}) {
 		klog.V(3).Infof("Job <%s/%s> has a task with preemptionPolicy Never, skip reclaim", job.Namespace, job.Name)
 		return nil
