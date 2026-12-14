@@ -204,6 +204,16 @@ func (sc *SchedulerCache) initMockInformers() {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
-		sc.registerDeviceClassEventHandler(map[string]cache.ResourceEventHandlerRegistration{}, informerFactory.Resource().V1().DeviceClasses().Informer())
 	}
+}
+
+// WaitForDeviceClassHandlerSync waits until the DeviceClass event handler has processed the initial
+// DeviceClass list, so that nodes have their DRA extended resources (KEP-5004) before a session opens.
+// The real scheduler gets the same guarantee from WaitForHandlerSync.
+func (sc *SchedulerCache) WaitForDeviceClassHandlerSync(stopCh <-chan struct{}) bool {
+	handler, ok := sc.registeredHandlers["deviceClass"]
+	if !ok {
+		return true
+	}
+	return cache.WaitForCacheSync(stopCh, handler.HasSynced)
 }

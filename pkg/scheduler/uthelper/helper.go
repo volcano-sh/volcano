@@ -166,6 +166,8 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	// need to immediately run the cache to make sure the resources are added
 	schedulerCache.Run(test.stop)
 	schedulerCache.WaitForCacheSync(test.stop)
+	// Nodes get the DRA extended resources from the DeviceClass event handler.
+	schedulerCache.WaitForDeviceClassHandlerSync(test.stop)
 
 	for _, node := range test.Nodes {
 		schedulerCache.AddOrUpdateNode(node)
