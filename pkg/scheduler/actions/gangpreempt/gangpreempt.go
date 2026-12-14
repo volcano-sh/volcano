@@ -252,7 +252,8 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		return nil
 	}
 	utils.SortBundlesForPreempt(bundles, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
+		// Reverse plugin order without the creation-time/UID fallback.
+		return ssn.JobOrderCompareFn(l, r) > 0
 	})
 
 	evictCtx := &api.EvictionContext{
@@ -274,7 +275,8 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		return nil
 	}
 	utils.SortBundlesForPreempt(valid, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
+		// Reverse plugin order without the creation-time/UID fallback.
+		return ssn.JobOrderCompareFn(l, r) > 0
 	})
 	selected := make([]*utils.Bundle, 0, len(valid))
 	for _, bundle := range valid {
