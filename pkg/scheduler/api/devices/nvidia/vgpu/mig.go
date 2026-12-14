@@ -186,20 +186,22 @@ func pickFromGroup(group config.Geometry, usage config.MIGS, requestMemory uint)
 	})
 
 	for _, inst := range instances {
-		if len(usage) == 0 && inst.Instance.Memory >= requestMemory {
-			position := getPosition(group, inst.Instance.Count, []int{}, inst.Index)
-			klog.V(4).Infoln("pick mig group with no used group: ", inst.Index, inst.Instance.Memory, group.Group)
-			return true, position, inst.Instance.Memory
+		if inst.Instance.Memory < requestMemory {
+			continue
 		}
+		// The usage list holds only the profiles in use; a profile without
+		// an entry has all of its instances free.
+		var usedIndex []int
 		for _, usedInst := range usage {
 			if usedInst.Name == inst.Instance.Name {
-				available := inst.Instance.Count - len(usedInst.UsedIndex)
-				if available > 0 && inst.Instance.Memory >= requestMemory {
-					position := getPosition(group, inst.Instance.Count, usedInst.UsedIndex, inst.Index)
-					klog.V(4).Infoln("pick mig group with used group: ", usedInst.Name, inst.Instance.Name, position)
-					return true, position, inst.Instance.Memory
-				}
+				usedIndex = usedInst.UsedIndex
+				break
 			}
+		}
+		if inst.Instance.Count-len(usedIndex) > 0 {
+			position := getPosition(group, inst.Instance.Count, usedIndex, inst.Index)
+			klog.V(4).Infoln("pick mig instance: ", inst.Instance.Name, position, group.Group)
+			return true, position, inst.Instance.Memory
 		}
 	}
 	klog.V(2).Infoln("pick mig group but no suitalbe")
