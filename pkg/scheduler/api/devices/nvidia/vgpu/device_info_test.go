@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
 )
 
@@ -268,5 +269,79 @@ func TestReleaseKeepsCommittedAnnotations(t *testing.T) {
 	got, _ := client.CoreV1().Pods("default").Get(context.Background(), "worker-0", metav1.GetOptions{})
 	if got.Annotations[AssignedIDsAnnotations] == "" {
 		t.Errorf("committed pod's vgpu-ids-new must be preserved on apiserver")
+	}
+}
+
+func TestGPUDevices_GetIgnoredDevices(t *testing.T) {
+	const (
+		cmName             = "volcano-vgpu-device-config"
+		cmNamespace        = "kube-system"
+		renamedPercentName = "custom.example.com/vgpu-memory-percentage"
+	)
+
+	tests := []struct {
+		name  string
+		setup func()
+		want  []string
+	}{
+		{
+			name: "uninitialized config falls back to default percentage resource",
+			setup: func() {
+				config.ResetDevicesConfigForTest()
+			},
+			want: []string{config.VolcanoVGPUMemoryPercentage},
+		},
+		{
+			name: "missing ConfigMap falls back to default percentage resource",
+			setup: func() {
+				config.ResetDevicesConfigForTest()
+				devices.SetClient(fake.NewSimpleClientset())
+				config.InitDevicesConfig(cmName, cmNamespace)
+			},
+			want: []string{config.VolcanoVGPUMemoryPercentage},
+		},
+		{
+			name: "ConfigMap overrides percentage resource name",
+			setup: func() {
+				config.ResetDevicesConfigForTest()
+				cm := &v1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      cmName,
+						Namespace: cmNamespace,
+					},
+					Data: map[string]string{
+						"device-config.yaml": "nvidia:\n" +
+							"  resourceCountName: volcano.sh/vgpu-number\n" +
+							"  resourceMemoryName: volcano.sh/vgpu-memory\n" +
+							"  resourceMemoryPercentageName: " + renamedPercentName + "\n" +
+							"  resourceCoreName: volcano.sh/vgpu-cores\n",
+					},
+				}
+				devices.SetClient(fake.NewSimpleClientset(cm))
+				config.InitDevicesConfig(cmName, cmNamespace)
+			},
+			want: []string{renamedPercentName},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				devices.SetClient(nil)
+				config.ResetDevicesConfigForTest()
+			})
+
+			tc.setup()
+			gs := &GPUDevices{}
+			got := gs.GetIgnoredDevices()
+			if len(got) != len(tc.want) {
+				t.Fatalf("GetIgnoredDevices() = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("GetIgnoredDevices()[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }

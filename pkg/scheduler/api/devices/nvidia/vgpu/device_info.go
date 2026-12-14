@@ -148,7 +148,7 @@ func (gs *GPUDevices) ScoreNode(pod *v1.Pod, schedulePolicy string) float64 {
 }
 
 func (gs *GPUDevices) GetIgnoredDevices() []string {
-	return []string{}
+	return []string{getConfig().ResourceMemoryPercentageName}
 }
 
 func (gs *GPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
