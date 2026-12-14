@@ -287,6 +287,8 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 }
 
 func TestGangPreemptRespectsPreemptionPolicy(t *testing.T) {
+	options.Default()
+
 	const (
 		namespace = "ns"
 		queueName = "q1"
@@ -295,50 +297,70 @@ func TestGangPreemptRespectsPreemptionPolicy(t *testing.T) {
 
 	lowPriority := util.BuildPriorityClass("low", 0)
 	highPriority := util.BuildPriorityClass("high", 100)
+	preemptable := map[string]string{v1beta1.PodPreemptable: "true"}
 
 	tests := []struct {
-		name            string
-		preemptorPolicy *v1.PreemptionPolicy
-		mixedPolicy     bool
-		expectEvictions int
+		name          string
+		minAvailable  int32
+		pods          []*v1.Pod
+		expectEvicted []string
 	}{
 		{
-			name:            "single task with Never does not evict",
-			preemptorPolicy: ptrPreemptionPolicy(v1.PreemptNever),
+			name:         "PreemptLowerPriority evicts lower priority victim",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{"ns/victim"},
 		},
 		{
-			name:            "default policy evicts lower priority victim",
-			expectEvictions: 1,
+			name:         "default preemptionPolicy evicts lower priority victim",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPod(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil),
+			},
+			expectEvicted: []string{"ns/victim"},
 		},
 		{
-			name:            "explicit lower priority policy evicts lower priority victim",
-			preemptorPolicy: ptrPreemptionPolicy(v1.PreemptLowerPriority),
-			expectEvictions: 1,
+			name:         "Never does not evict",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil, v1.PreemptNever),
+			},
+			expectEvicted: []string{},
 		},
 		{
-			name:            "mixed policy gang does not evict for a Never task",
-			preemptorPolicy: ptrPreemptionPolicy(v1.PreemptNever),
-			mixedPolicy:     true,
+			name:         "mixed policy gang does not evict for a Never task",
+			minAvailable: 2,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim1", nodeName, v1.PodRunning, api.BuildResourceList("1", "1Gi"), "victim", preemptable, nil),
+				util.BuildPod(namespace, "victim2", nodeName, v1.PodRunning, api.BuildResourceList("1", "1Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "never", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil, v1.PreemptNever),
+				util.BuildPodWithPreemptionPolicy(namespace, "lower", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{},
 		},
 	}
 
-	trueValue := true
 	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
 		{
 			Name:                   gang.PluginName,
-			EnabledJobReady:        &trueValue,
-			EnabledJobPipelined:    &trueValue,
-			EnabledJobStarving:     &trueValue,
-			EnabledSubJobReady:     &trueValue,
-			EnabledSubJobPipelined: &trueValue,
-			EnabledSubJobOrder:     &trueValue,
+			EnabledJobReady:        boolPtr(true),
+			EnabledJobPipelined:    boolPtr(true),
+			EnabledJobStarving:     boolPtr(true),
+			EnabledSubJobReady:     boolPtr(true),
+			EnabledSubJobPipelined: boolPtr(true),
+			EnabledSubJobOrder:     boolPtr(true),
 		},
 		{
 			Name:               priority.PluginName,
-			EnabledJobOrder:    &trueValue,
-			EnabledTaskOrder:   &trueValue,
-			EnabledSubJobOrder: &trueValue,
-			EnabledJobStarving: &trueValue,
+			EnabledJobOrder:    boolPtr(true),
+			EnabledTaskOrder:   boolPtr(true),
+			EnabledSubJobOrder: boolPtr(true),
+			EnabledJobStarving: boolPtr(true),
 		},
 	}}}
 	plugins := map[string]framework.PluginBuilder{
@@ -346,51 +368,28 @@ func TestGangPreemptRespectsPreemptionPolicy(t *testing.T) {
 		priority.PluginName: priority.New,
 	}
 
-	for i, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			victim := util.BuildPod(namespace, "victim", nodeName, v1.PodRunning,
-				api.BuildResourceList("1", "1Gi"), "victim", nil, nil)
-			preemptor := util.BuildPod(namespace, "preemptor", "", v1.PodPending,
-				api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil)
-			preemptor.Spec.PreemptionPolicy = tc.preemptorPolicy
-
-			pods := []*v1.Pod{victim, preemptor}
-			preemptorMinAvailable := int32(1)
-			nodeCPU := "1"
-			if tc.mixedPolicy {
-				preemptorMinAvailable = 2
-				nodeCPU = "2"
-				pods = append(pods, util.BuildPod(namespace, "victim-two", nodeName, v1.PodRunning,
-					api.BuildResourceList("1", "1Gi"), "victim", nil, nil))
-				pods = append(pods, util.BuildPod(namespace, "preemptor-can-preempt", "", v1.PodPending,
-					api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil))
-			}
-
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			test := uthelper.TestCommonStruct{
-				Name:    tc.name,
+				Name:    tt.name,
 				Plugins: plugins,
 				PriClass: []*schedulingv1.PriorityClass{
 					lowPriority,
 					highPriority,
 				},
 				PodGroups: []*v1beta1.PodGroup{
-					util.BuildPodGroupWithPrio("victim", namespace, queueName, 0, nil, v1beta1.PodGroupRunning, lowPriority.Name),
-					util.BuildPodGroupWithPrio("preemptor", namespace, queueName, preemptorMinAvailable, nil, v1beta1.PodGroupInqueue, highPriority.Name),
+					util.BuildPodGroupWithPrio("victim", namespace, queueName, 1, nil, v1beta1.PodGroupRunning, lowPriority.Name),
+					util.BuildPodGroupWithPrio("preemptor", namespace, queueName, tt.minAvailable, nil, v1beta1.PodGroupInqueue, highPriority.Name),
 				},
-				Pods: pods,
+				Pods: tt.pods,
 				Nodes: []*v1.Node{
-					util.BuildNode(nodeName, api.BuildResourceList(nodeCPU, "2Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
+					util.BuildNode(nodeName, api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
 				},
 				Queues: []*v1beta1.Queue{
 					util.BuildQueue(queueName, 1, nil),
 				},
-				ExpectEvictNum: tc.expectEvictions,
-				ExpectEvicted: func() []string {
-					if tc.expectEvictions == 0 {
-						return []string{}
-					}
-					return []string{namespace + "/victim"}
-				}(),
+				ExpectEvictNum: len(tt.expectEvicted),
+				ExpectEvicted:  tt.expectEvicted,
 			}
 
 			test.RegisterSession(tiers, nil)
@@ -401,10 +400,6 @@ func TestGangPreemptRespectsPreemptionPolicy(t *testing.T) {
 			}
 		})
 	}
-}
-
-func ptrPreemptionPolicy(policy v1.PreemptionPolicy) *v1.PreemptionPolicy {
-	return &policy
 }
 
 func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
@@ -631,6 +626,7 @@ func TestSelectDomainBundles_VictimOrder(t *testing.T) {
 		})
 	}
 }
+
 func testTask(jobID api.JobID, name, node string, status api.TaskStatus, priority int32, milliCPU float64) *api.TaskInfo {
 	res := (&api.Resource{MilliCPU: milliCPU}).Clone()
 	return &api.TaskInfo{

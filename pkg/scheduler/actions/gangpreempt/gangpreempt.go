@@ -17,6 +17,8 @@ limitations under the License.
 package gangpreempt
 
 import (
+	"slices"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
@@ -141,14 +143,13 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 	if len(pending) == 0 {
 		return nil
 	}
-	// The eviction plan and pending task placement are committed as one gang
-	// transaction. A task with PreemptNever therefore cannot be part of a plan
-	// that evicts a victim, even if another task in the same Job can preempt.
-	for _, task := range pending {
-		if task.Pod != nil && task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever {
-			klog.V(3).Infof("Task %s/%s cannot gang-preempt (policy Never)", task.Namespace, task.Name)
-			return nil
-		}
+	// The pending tasks are placed together with the evictions, so one task
+	// that must not preempt blocks preemption for the whole gang.
+	if slices.ContainsFunc(pending, func(task *api.TaskInfo) bool {
+		return task.Pod != nil && task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
+	}) {
+		klog.V(3).Infof("Job <%s/%s> has a task with preemptionPolicy Never, skip preempt", preemptorJob.Namespace, preemptorJob.Name)
+		return nil
 	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, preemptorJob, gp.maxDomains)
