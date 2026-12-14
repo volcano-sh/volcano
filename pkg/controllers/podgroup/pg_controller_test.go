@@ -367,14 +367,20 @@ func TestAddPodGroup(t *testing.T) {
 
 func TestAddStatefulSet(t *testing.T) {
 	namespace := "test"
+	otherNamespace := "other-ns"
 	stsName := "sts-test"
 	podName := "sts-test-0"
+	revision := "test"
 	defaultSchedulerPod := util.BuildPod(namespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "", map[string]string{"app": stsName}, nil)
 	defaultSchedulerPod.Spec.SchedulerName = "default-scheduler"
-	volcanoSchedulerPod := util.BuildPod(namespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "", map[string]string{"app": stsName, controllerRevisionHashLabelKey: "test"}, nil)
+	volcanoSchedulerPod := util.BuildPod(namespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "", map[string]string{"app": stsName, controllerRevisionHashLabelKey: revision}, nil)
 	volcanoSchedulerPod.Spec.SchedulerName = "volcano"
 	existedPodWithPG := util.BuildPod(namespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "lws-1-revision", map[string]string{"app": stsName}, nil)
 	existedPodWithPG.Spec.SchedulerName = "volcano"
+	otherNsVolcanoPod := util.BuildPod(otherNamespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "", map[string]string{"app": stsName, controllerRevisionHashLabelKey: revision}, nil)
+	otherNsVolcanoPod.Spec.SchedulerName = "volcano"
+	otherNsPodWithPG := util.BuildPod(otherNamespace, podName, "", v1.PodPending, api.BuildResourceList("1", "2Gi"), "other-ns-pg", map[string]string{"app": stsName, controllerRevisionHashLabelKey: revision}, nil)
+	otherNsPodWithPG.Spec.SchedulerName = "volcano"
 
 	testCases := []struct {
 		name            string
@@ -470,6 +476,62 @@ func TestAddStatefulSet(t *testing.T) {
 			existingPods:    []*v1.Pod{existedPodWithPG},
 			expectPGCreated: false,
 		},
+		{
+			name: "StatefulSet ignores matching pod in another namespace",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      stsName,
+					Namespace: namespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](1),
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": stsName},
+					},
+				},
+				Status: appsv1.StatefulSetStatus{
+					UpdateRevision: revision,
+				},
+			},
+			existingPods:    []*v1.Pod{otherNsVolcanoPod},
+			expectPGCreated: false,
+		},
+		{
+			name: "StatefulSet creates podgroup for its own namespace pod when another namespace has matching pod with podgroup",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      stsName,
+					Namespace: namespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](1),
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": stsName},
+					},
+				},
+				Status: appsv1.StatefulSetStatus{
+					UpdateRevision: revision,
+				},
+			},
+			existingPods:    []*v1.Pod{otherNsPodWithPG, volcanoSchedulerPod},
+			expectPGCreated: true,
+			expectPG: &scheduling.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            vcbatch.PodgroupNamePrefix + fmt.Sprintf("%s-%s", namespace, podName),
+					Namespace:       namespace,
+					OwnerReferences: newPGOwnerReferences(volcanoSchedulerPod),
+					Labels:          map[string]string{},
+					Annotations:     map[string]string{},
+				},
+				Spec: scheduling.PodGroupSpec{
+					MinMember:    1,
+					MinResources: ptr.To(controllerutil.CalTaskRequests(volcanoSchedulerPod, 1)),
+				},
+				Status: scheduling.PodGroupStatus{
+					Phase: scheduling.PodGroupPending,
+				},
+			},
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -477,20 +539,24 @@ func TestAddStatefulSet(t *testing.T) {
 			c := newFakeController()
 
 			for _, pod := range testCase.existingPods {
-				_, err := c.kubeClient.CoreV1().Pods("test").Create(context.TODO(), pod, metav1.CreateOptions{})
+				_, err := c.kubeClient.CoreV1().Pods(pod.Namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
 				assert.NoError(t, err)
 				c.podInformer.Informer().GetIndexer().Add(pod)
 			}
 
 			c.addStatefulSet(testCase.sts)
 			expectedPGName := vcbatch.PodgroupNamePrefix + fmt.Sprintf("%s-%s", namespace, podName)
-			pg, err := c.vcClient.SchedulingV1beta1().PodGroups("test").Get(context.TODO(), expectedPGName, metav1.GetOptions{})
+			pg, err := c.vcClient.SchedulingV1beta1().PodGroups(testCase.sts.Namespace).Get(context.TODO(), expectedPGName, metav1.GetOptions{})
 			if testCase.expectPGCreated {
 				assert.NoError(t, err)
 				assert.Equal(t, pg, testCase.expectPG)
 			} else {
 				assert.True(t, apierrors.IsNotFound(err))
 			}
+
+			otherNsPGs, err := c.vcClient.SchedulingV1beta1().PodGroups(otherNamespace).List(context.TODO(), metav1.ListOptions{})
+			assert.NoError(t, err)
+			assert.Empty(t, otherNsPGs.Items)
 		})
 	}
 }
