@@ -22,11 +22,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
-	"volcano.sh/apis/pkg/apis/scheduling"
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
@@ -504,42 +502,6 @@ func TestReconcileUnschedulableCache(t *testing.T) {
 			if gotState != test.wantState {
 				t.Fatalf("cache state = %q, want %q", gotState, test.wantState)
 			}
-		})
-	}
-}
-
-func TestQueueScope(t *testing.T) {
-	queue := func(name, parent string) *api.QueueInfo {
-		return api.NewQueueInfo(&scheduling.Queue{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       scheduling.QueueSpec{Parent: parent},
-		})
-	}
-	tests := []struct {
-		name   string
-		queues map[api.QueueID]*api.QueueInfo
-		want   []api.QueueID
-	}{
-		{
-			name:   "returns Job queue",
-			queues: map[api.QueueID]*api.QueueInfo{"child": queue("child", "")},
-			want:   []api.QueueID{"child"},
-		},
-		{
-			name: "includes ancestor queues",
-			queues: map[api.QueueID]*api.QueueInfo{
-				"child":  queue("child", "parent"),
-				"parent": queue("parent", "root"),
-				"root":   queue("root", ""),
-			},
-			want: []api.QueueID{"child", "parent", "root"},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			ssn := &Session{Queues: test.queues}
-			assert.Equal(t, test.want, ssn.queueScope("child"))
 		})
 	}
 }

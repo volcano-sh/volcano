@@ -1441,27 +1441,3 @@ func (ssn *Session) reconcileUnschedulableCache() {
 		ssn.unschedulableJobCache.Forget(jobID)
 	}
 }
-
-// queueScope returns queueID together with its ancestor queues, walking
-// Queue.Spec.Parent through ssn.Queues. Quota-plugin hints use the result to
-// scope Queue-local changes. The walk stops at the root, a missing parent, or a
-// cycle.
-func (ssn *Session) queueScope(queueID api.QueueID) []api.QueueID {
-	scope := []api.QueueID{queueID}
-	seen := map[api.QueueID]struct{}{queueID: {}}
-	current := queueID
-	for {
-		qi, ok := ssn.Queues[current]
-		if !ok || qi.Queue == nil || qi.Queue.Spec.Parent == "" {
-			break
-		}
-		parent := api.QueueID(qi.Queue.Spec.Parent)
-		if _, dup := seen[parent]; dup {
-			break
-		}
-		seen[parent] = struct{}{}
-		scope = append(scope, parent)
-		current = parent
-	}
-	return scope
-}

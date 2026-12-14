@@ -1,0 +1,180 @@
+/*
+Copyright 2026 The Volcano Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package actions_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+
+	"volcano.sh/volcano/pkg/scheduler/actions/allocate"
+	"volcano.sh/volcano/pkg/scheduler/actions/gangpreempt"
+	"volcano.sh/volcano/pkg/scheduler/actions/gangreclaim"
+	"volcano.sh/volcano/pkg/scheduler/actions/preempt"
+	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/cache"
+	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
+	"volcano.sh/volcano/pkg/scheduler/util"
+)
+
+// These tests exercise actions with the real predicates plugin and fake API
+// informers. CPU is plentiful; only the CSI attach limit requires preemption.
+func TestCSITopologyPreemption(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		holders  int
+		attached bool
+	}{
+		{name: "distinct volume", holders: 1},
+		{name: "all shared volume holders must be removed", holders: 2},
+		{name: "VolumeAttachment still occupies the slot", holders: 1, attached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := []*v1.Pod{csiPod("low", "a", true, "1"), csiPod("high", "b", false, "1")}
+			if tc.holders == 2 {
+				pods = append(pods, csiPod("low-2", "a", true, "1"))
+			}
+			f := newCSIFixture(t, csiSetup{count: ptr.To(int32(1)), pods: pods, action: "topology-preempt", va: tc.attached})
+			f.run(preempt.New())
+			if tc.attached {
+				require.Equal(t, api.Pending, f.task("high").Status)
+				require.Equal(t, api.Running, f.task("low").Status)
+				return
+			}
+			require.Equal(t, api.Pipelined, f.task("high").Status)
+			require.Equal(t, api.Releasing, f.task("low").Status)
+			if tc.holders == 2 {
+				require.Equal(t, api.Releasing, f.task("low-2").Status)
+			}
+		})
+	}
+}
+
+func TestCSIGangEvictionFeasibility(t *testing.T) {
+	for _, action := range []framework.Action{gangpreempt.New(), gangreclaim.New()} {
+		for _, tc := range []struct {
+			name   string
+			shared bool
+			limit  int32
+			fit    bool
+		}{
+			{name: "distinct volumes exceed limit", limit: 1},
+			{name: "shared volume fits", limit: 1, shared: true, fit: true},
+			{name: "distinct volumes fit", limit: 2, fit: true},
+		} {
+			t.Run(action.Name()+"/"+tc.name, func(t *testing.T) {
+				secondClaim := "c"
+				if tc.shared {
+					secondClaim = "b"
+				}
+				f := newCSIFixture(t, csiSetup{count: ptr.To(tc.limit), min: 2, action: action.Name(), pods: []*v1.Pod{
+					csiPod("low", "a", true, "1"),
+					csiPod("high-1", "b", false, "1"),
+					csiPod("high-2", secondClaim, false, "1"),
+				}})
+				f.run(action)
+				if tc.fit {
+					require.Equal(t, api.Releasing, f.task("low").Status)
+					require.Equal(t, api.Pipelined, f.task("high-1").Status)
+					require.Equal(t, api.Pipelined, f.task("high-2").Status)
+					return
+				}
+				require.Equal(t, api.Running, f.task("low").Status, "an impossible plan must not evict the victim")
+				for _, name := range []string{"high-1", "high-2"} {
+					task := f.task(name)
+					require.Equal(t, api.Pending, task.Status)
+					require.Empty(t, task.NodeName)
+					require.False(t, task.EvictionOccurred)
+					require.NoError(t, f.ssn.PrePredicateFn(task))
+					require.Error(t, f.ssn.PredicateFn(task, f.ssn.Nodes["n1"]), "rollback must restore the victim's volume in the predicate snapshot")
+				}
+			})
+		}
+	}
+}
+
+func TestCSIPVCOnlyVictimNomination(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(1)), action: "preempt", pods: []*v1.Pod{
+		csiPod("low", "a", true, ""), csiPod("high", "b", false, "1"),
+	}})
+	f.run(preempt.New())
+	target := f.task("high")
+	require.Equal(t, api.Releasing, f.task("low").Status)
+	require.Equal(t, api.Pipelined, target.Status)
+	require.True(t, target.EvictionOccurred)
+	_, _, nomination := f.ssn.Jobs[target.Job].TaskSchedulingReason(target.UID)
+	require.Equal(t, "n1", nomination)
+}
+
+func TestCSIGangPlacementAcrossNodes(t *testing.T) {
+	for _, action := range []framework.Action{gangpreempt.New(), gangreclaim.New()} {
+		t.Run(action.Name(), func(t *testing.T) {
+			low2 := csiPod("low-2", "a", true, "1")
+			low2.Spec.NodeName = "n2"
+			f := newCSIFixture(t, csiSetup{count: ptr.To(int32(1)), min: 2, action: action.Name(), syncNodes: []string{"n2"}, pods: []*v1.Pod{
+				csiPod("low-1", "a", true, "1"), low2,
+				csiPod("high-1", "b", false, "1"), csiPod("high-2", "c", false, "1"),
+			}, configure: func(t *testing.T, sc *cache.SchedulerCache) {
+				node := util.BuildNode("n2", api.BuildResourceList("20", "20Gi", api.ScalarResource{Name: "pods", Value: "100"}), nil)
+				_, err := sc.Client().CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+				require.NoError(t, err)
+				_, err = sc.Client().StorageV1().CSINodes().Create(t.Context(), &storagev1.CSINode{
+					ObjectMeta: metav1.ObjectMeta{Name: "n2"},
+					Spec:       storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{Name: csiTestDriver, NodeID: "n2", Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(1))}}}},
+				}, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}})
+			f.run(action)
+			require.Equal(t, api.Pipelined, f.task("high-1").Status)
+			require.Equal(t, api.Pipelined, f.task("high-2").Status)
+			require.NotEqual(t, f.task("high-1").NodeName, f.task("high-2").NodeName, "each node has only one attach slot")
+			require.Equal(t, api.Releasing, f.task("low-1").Status)
+			require.Equal(t, api.Releasing, f.task("low-2").Status)
+		})
+	}
+}
+
+func TestCSIAllocationControls(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		claims   []string
+		limit    *int32
+		disabled bool
+		placed   int
+	}{
+		{name: "shared volume", claims: []string{"a", "a", "a"}, limit: ptr.To(int32(1)), placed: 3},
+		{name: "distinct volumes", claims: []string{"a", "b", "c"}, limit: ptr.To(int32(1)), placed: 1},
+		{name: "mixed volumes", claims: []string{"a", "a", "b"}, limit: ptr.To(int32(2)), placed: 3},
+		{name: "unlimited", claims: []string{"a", "b", "c"}, placed: 3},
+		{name: "disabled limits", claims: []string{"a", "b", "c"}, limit: ptr.To(int32(1)), disabled: true, placed: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pods []*v1.Pod
+			for i, name := range []string{"high-1", "high-2", "high-3"} {
+				pods = append(pods, csiPod(name, tc.claims[i], false, "1"))
+			}
+			f := newCSIFixture(t, csiSetup{count: tc.limit, pods: pods, args: map[string]interface{}{predicates.NodeVolumeLimitsEnable: !tc.disabled}})
+			f.run(allocate.New())
+			require.Equal(t, tc.placed, f.countPlaced())
+		})
+	}
+}
