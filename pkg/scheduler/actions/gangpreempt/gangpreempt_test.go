@@ -286,6 +286,122 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
 }
 
+func TestGangPreemptRespectsPreemptionPolicy(t *testing.T) {
+	options.Default()
+
+	const (
+		namespace = "ns"
+		queueName = "q1"
+		nodeName  = "n1"
+	)
+
+	lowPriority := util.BuildPriorityClass("low", 0)
+	highPriority := util.BuildPriorityClass("high", 100)
+	preemptable := map[string]string{v1beta1.PodPreemptable: "true"}
+
+	tests := []struct {
+		name          string
+		minAvailable  int32
+		pods          []*v1.Pod
+		expectEvicted []string
+	}{
+		{
+			name:         "PreemptLowerPriority evicts lower priority victim",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{"ns/victim"},
+		},
+		{
+			name:         "default preemptionPolicy evicts lower priority victim",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPod(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil),
+			},
+			expectEvicted: []string{"ns/victim"},
+		},
+		{
+			name:         "Never does not evict",
+			minAvailable: 1,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim", nodeName, v1.PodRunning, api.BuildResourceList("2", "2Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "preemptor", "", v1.PodPending, api.BuildResourceList("2", "2Gi"), "preemptor", nil, nil, v1.PreemptNever),
+			},
+			expectEvicted: []string{},
+		},
+		{
+			name:         "mixed policy gang does not evict for a Never task",
+			minAvailable: 2,
+			pods: []*v1.Pod{
+				util.BuildPod(namespace, "victim1", nodeName, v1.PodRunning, api.BuildResourceList("1", "1Gi"), "victim", preemptable, nil),
+				util.BuildPod(namespace, "victim2", nodeName, v1.PodRunning, api.BuildResourceList("1", "1Gi"), "victim", preemptable, nil),
+				util.BuildPodWithPreemptionPolicy(namespace, "never", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil, v1.PreemptNever),
+				util.BuildPodWithPreemptionPolicy(namespace, "lower", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "preemptor", nil, nil, v1.PreemptLowerPriority),
+			},
+			expectEvicted: []string{},
+		},
+	}
+
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+		{
+			Name:                   gang.PluginName,
+			EnabledJobReady:        boolPtr(true),
+			EnabledJobPipelined:    boolPtr(true),
+			EnabledJobStarving:     boolPtr(true),
+			EnabledSubJobReady:     boolPtr(true),
+			EnabledSubJobPipelined: boolPtr(true),
+			EnabledSubJobOrder:     boolPtr(true),
+		},
+		{
+			Name:               priority.PluginName,
+			EnabledJobOrder:    boolPtr(true),
+			EnabledTaskOrder:   boolPtr(true),
+			EnabledSubJobOrder: boolPtr(true),
+			EnabledJobStarving: boolPtr(true),
+		},
+	}}}
+	plugins := map[string]framework.PluginBuilder{
+		gang.PluginName:     gang.New,
+		priority.PluginName: priority.New,
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			test := uthelper.TestCommonStruct{
+				Name:    tt.name,
+				Plugins: plugins,
+				PriClass: []*schedulingv1.PriorityClass{
+					lowPriority,
+					highPriority,
+				},
+				PodGroups: []*v1beta1.PodGroup{
+					util.BuildPodGroupWithPrio("victim", namespace, queueName, 1, nil, v1beta1.PodGroupRunning, lowPriority.Name),
+					util.BuildPodGroupWithPrio("preemptor", namespace, queueName, tt.minAvailable, nil, v1beta1.PodGroupInqueue, highPriority.Name),
+				},
+				Pods: tt.pods,
+				Nodes: []*v1.Node{
+					util.BuildNode(nodeName, api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
+				},
+				Queues: []*v1beta1.Queue{
+					util.BuildQueue(queueName, 1, nil),
+				},
+				ExpectEvictNum: len(tt.expectEvicted),
+				ExpectEvicted:  tt.expectEvicted,
+			}
+
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(i); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
 	const protectedLabel = "protected"
 
