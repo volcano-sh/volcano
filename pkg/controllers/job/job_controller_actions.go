@@ -612,6 +612,18 @@ func (cc *jobcontroller) syncJob(jobInfo *apis.JobInfo, updateStatus state.Updat
 	for _, pod := range podToDelete {
 		go func(pod *v1.Pod) {
 			defer waitDeletionGroup.Done()
+			// Mark the Pod out-of-sync before deleting it, as killPods does, so that
+			// its delete event is not treated as PodEvicted and does not trigger the
+			// Job's lifecycle policies.
+			if !jobhelpers.IsOutOfSyncPod(pod) {
+				if err := cc.markPodOutOfSync(pod); err != nil {
+					klog.Errorf("Failed to mark pod %s for Job %s out-of-sync, err %#v",
+						pod.Name, job.Name, err)
+					appendError(&deletionErrs, err)
+					cc.resyncTask(pod)
+					return
+				}
+			}
 			err := cc.deleteJobPod(job.Name, pod)
 			if err != nil {
 				// Failed to delete Pod, waitCreationGroup a moment and then create it again
