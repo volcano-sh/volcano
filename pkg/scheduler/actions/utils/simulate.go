@@ -34,6 +34,66 @@ const (
 	ReasonGangReclaim = "gangreclaim"
 )
 
+// PlaceGangInDomains tries all domains without new evictions before asking
+// the action for ordered victim bundles. Stop at the first feasible prefix.
+func PlaceGangInDomains(ssn *framework.Session, stmt *framework.Statement, queue *api.QueueInfo, job *api.JobInfo,
+	domains []string, need *api.Resource, reason string, enablePredCache bool, selectBundles func(string) []*Bundle,
+) map[api.SubJobID]string {
+	tryPlacement := func(domain string, victims []*api.TaskInfo) (map[api.SubJobID]string, bool) {
+		hn := ssn.HyperNodes[domain]
+		if hn == nil {
+			hn = ssn.HyperNodes[framework.ClusterTopHyperNode]
+		}
+		plan, nominations, ok := BuildNominationPlanInDomain(ssn, queue, job, hn, victims, reason, enablePredCache)
+		if !ok {
+			return nil, false
+		}
+		// Recover separately so a failed replay cannot leak partial evictions.
+		placement := framework.NewStatement(ssn)
+		if err := placement.RecoverOperations(plan); err != nil {
+			placement.Discard()
+			// A replay error is not a reason to evict more victims.
+			return nil, true
+		}
+		stmt.Merge(placement)
+		return nominations, true
+	}
+
+	for _, domain := range domains {
+		nodes := ssn.RealNodesList[domain]
+		if len(nodes) == 0 || !need.LessEqual(SumIdleAndReleasing(nodes), api.Zero) {
+			continue
+		}
+		if nominations, done := tryPlacement(domain, nil); done {
+			return nominations
+		}
+	}
+
+	for _, domain := range domains {
+		nodes := ssn.RealNodesList[domain]
+		if len(nodes) == 0 {
+			continue
+		}
+		bundles := selectBundles(domain)
+		if len(bundles) == 0 {
+			continue
+		}
+		available := SumIdleAndReleasing(nodes)
+		var victims []*api.TaskInfo
+		for _, bundle := range bundles {
+			victims = append(victims, bundle.Tasks...)
+			available.Add(bundle.LocalRes)
+			if !need.LessEqual(available, api.Zero) {
+				continue
+			}
+			if nominations, done := tryPlacement(domain, victims); done {
+				return nominations
+			}
+		}
+	}
+	return nil
+}
+
 // BuildNominationPlanInDomain dry-runs eviction + placement in jobDomainHyperNode and returns a
 // fresh plan Statement only when the target job reaches JobPipelined. session is clean on return;
 // callers must RecoverOperations(plan) to commit, or may drop the plan if not proceeding.
