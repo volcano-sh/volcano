@@ -192,12 +192,25 @@ func (gs *GPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
 		return
 	}
+	// A device that already holds this pod was accounted for by Allocate
+	// (TryAddPod + addToPodMap) or by an earlier AddResource, so none of the
+	// pod's containers may be added to it again. Decide this before the loop:
+	// checking per container would skip a second container on the same GPU.
+	accounted := make(map[int]bool, len(gs.Device))
+	for index, gsdevice := range gs.Device {
+		if _, ok := gsdevice.PodMap[string(pod.UID)]; ok {
+			accounted[index] = true
+		}
+	}
 	podDev := DecodePodDevices(ids)
 	for _, val := range podDev {
 		for _, deviceused := range val {
 			for index, gsdevice := range gs.Device {
 				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
-					err := gs.Sharing.AddPod(gsdevice, deviceused.Usedmem, deviceused.Usedcores, string(pod.UID), deviceused.UUID)
+					var err error
+					if !accounted[index] {
+						err = gs.Sharing.AddPod(gsdevice, deviceused.Usedmem, deviceused.Usedcores, string(pod.UID), deviceused.UUID)
+					}
 					if err == nil {
 						if u := gsdevice.PodMap[string(pod.UID)]; u != nil {
 							u.PodGroupKey = getPodGroupKey(pod)
