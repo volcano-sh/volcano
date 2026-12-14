@@ -49,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -198,6 +199,10 @@ type SchedulerCache struct {
 
 	// sharedDRAManager is used in DRA plugin, contains resourceClaimTracker, resourceSliceLister and deviceClassLister
 	sharedDRAManager fwk.SharedDRAManager
+	// draExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004).
+	// Every node gets a placeholder for those it does not advertise. It is nil unless the
+	// DynamicResourceAllocation and DRAExtendedResource feature gates are enabled.
+	draExtendedResources *schedulingapi.Resource
 
 	shardUpdateCoordinator *ShardUpdateCoordinator
 
@@ -905,8 +910,6 @@ func (sc *SchedulerCache) addEventHandler() {
 		resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
 		sc.registerHintEventHandler(handlers, "resourceClaim", resourceClaimInformer, fwk.ResourceClaim)
 		sc.resourceClaimCache = assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
-		deviceClassInformer := informerFactory.Resource().V1().DeviceClasses().Informer()
-		sc.registerHintEventHandler(handlers, "deviceClass", deviceClassInformer, fwk.DeviceClass)
 		resourceSliceTrackerOpts := resourceslicetracker.Options{
 			EnableDeviceTaintRules: utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRADeviceTaintRules),
 			SliceInformer:          informerFactory.Resource().V1().ResourceSlices(),
@@ -926,6 +929,7 @@ func (sc *SchedulerCache) addEventHandler() {
 			sc.registerHintEventHandler(handlers, "resourceSlice", resourceSliceTracker, fwk.ResourceSlice)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, sc.resourceClaimCache, resourceSliceTracker, informerFactory)
+		sc.registerDeviceClassEventHandler(handlers, informerFactory.Resource().V1().DeviceClasses().Informer())
 	}
 	sc.registeredHandlers = handlers
 }
@@ -947,7 +951,13 @@ func (sc *SchedulerCache) registerHintEventHandler(
 		return
 	}
 
-	handlerRegistration, _ := source.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	handlerRegistration, _ := source.AddEventHandler(sc.hintEventHandlerFuncs(resource))
+	handlers[name] = handlerRegistration
+}
+
+// hintEventHandlerFuncs forwards events of resource to the unschedulable Job cache.
+func (sc *SchedulerCache) hintEventHandlerFuncs(resource fwk.EventResource) cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: resource, ActionType: fwk.Add}, nil, obj)
 		},
@@ -957,8 +967,53 @@ func (sc *SchedulerCache) registerHintEventHandler(
 		DeleteFunc: func(obj interface{}) {
 			sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: resource, ActionType: fwk.Delete}, obj, nil)
 		},
+	}
+}
+
+// registerDeviceClassEventHandler registers the DeviceClass event handlers. With
+// DRAExtendedResource enabled, the ExtendedResourceCache behind the DRA manager's
+// DeviceClassResolver is fed by the DeviceClass informer, the same way kube-scheduler does.
+// The handlers chained behind it run in order once the mapping is updated: first the nodes get
+// the new DRA extended resources, then unschedulable Jobs are woken up.
+func (sc *SchedulerCache) registerDeviceClassEventHandler(
+	handlers map[string]cache.ResourceEventHandlerRegistration,
+	informer cache.SharedIndexInformer,
+) {
+	var erCache *extendedresourcecache.ExtendedResourceCache
+	if schedulingapi.DRAExtendedResourceEnabled() {
+		erCache, _ = sc.sharedDRAManager.DeviceClassResolver().(*extendedresourcecache.ExtendedResourceCache)
+	}
+	if erCache == nil {
+		sc.registerHintEventHandler(handlers, "deviceClass", informer, fwk.DeviceClass)
+		return
+	}
+	erCache.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(interface{}) { sc.refreshDRAExtendedResources() },
+		UpdateFunc: func(interface{}, interface{}) { sc.refreshDRAExtendedResources() },
+		DeleteFunc: func(interface{}) { sc.refreshDRAExtendedResources() },
 	})
-	handlers[name] = handlerRegistration
+	if sc.unschedulableJobCache != nil {
+		erCache.AddEventHandler(sc.hintEventHandlerFuncs(fwk.DeviceClass))
+	}
+	handlerRegistration, err := informer.AddEventHandler(erCache)
+	if err != nil {
+		klog.Errorf("Failed to register DeviceClass event handler: %v", err)
+		return
+	}
+	handlers["deviceClass"] = handlerRegistration
+}
+
+// refreshDRAExtendedResources collects the extended resources that DeviceClasses map to DRA
+// (KEP-5004) and gives them to every node.
+func (sc *SchedulerCache) refreshDRAExtendedResources() {
+	res := schedulingapi.ListDRAExtendedResources(sc.sharedDRAManager)
+
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	sc.draExtendedResources = res
+	for _, node := range sc.Nodes {
+		node.SetDRAExtendedResources(res)
+	}
 }
 
 // Run  starts the schedulerCache
