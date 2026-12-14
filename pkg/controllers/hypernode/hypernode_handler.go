@@ -18,7 +18,10 @@ package hypernode
 
 import (
 	"context"
+	"regexp"
 
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -129,4 +132,100 @@ func (hn *hyperNodeController) actualNodeCnt(hyperNode *topologyv1alpha1.HyperNo
 		members.Insert(hypernodeutil.GetMembers(member.Selector, nodes).UnsortedList()...)
 	}
 	return len(members)
+}
+
+func (hn *hyperNodeController) addNode(obj interface{}) {
+	node, ok := obj.(*v1.Node)
+	if !ok {
+		klog.ErrorS(nil, "Cannot convert to *v1.Node", "obj", obj)
+		return
+	}
+	klog.V(4).InfoS("Add Node", "name", node.Name)
+	hn.enqueueMatchingHyperNodes(func(hyperNode *topologyv1alpha1.HyperNode) bool {
+		return nodeMatchesHyperNode(node, hyperNode, true)
+	})
+}
+
+func (hn *hyperNodeController) updateNode(oldObj, newObj interface{}) {
+	oldNode, ok := oldObj.(*v1.Node)
+	if !ok {
+		klog.ErrorS(nil, "Cannot convert oldObj to *v1.Node", "obj", oldObj)
+		return
+	}
+	newNode, ok := newObj.(*v1.Node)
+	if !ok {
+		klog.ErrorS(nil, "Cannot convert newObj to *v1.Node", "obj", newObj)
+		return
+	}
+	if equality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) {
+		return
+	}
+	klog.V(4).InfoS("Update Node labels", "name", newNode.Name)
+	hn.enqueueMatchingHyperNodes(func(hyperNode *topologyv1alpha1.HyperNode) bool {
+		return nodeMatchesHyperNode(oldNode, hyperNode, false) != nodeMatchesHyperNode(newNode, hyperNode, false)
+	})
+}
+
+func (hn *hyperNodeController) deleteNode(obj interface{}) {
+	var node *v1.Node
+	switch t := obj.(type) {
+	case *v1.Node:
+		node = t
+	case cache.DeletedFinalStateUnknown:
+		var ok bool
+		node, ok = t.Obj.(*v1.Node)
+		if !ok {
+			klog.ErrorS(nil, "Cannot convert tombstone to *v1.Node", "obj", obj)
+			return
+		}
+	default:
+		klog.ErrorS(nil, "Cannot convert to *v1.Node", "obj", obj)
+		return
+	}
+	klog.V(4).InfoS("Delete Node", "name", node.Name)
+	hn.enqueueMatchingHyperNodes(func(hyperNode *topologyv1alpha1.HyperNode) bool {
+		return nodeMatchesHyperNode(node, hyperNode, true)
+	})
+}
+
+func (hn *hyperNodeController) enqueueMatchingHyperNodes(match func(*topologyv1alpha1.HyperNode) bool) {
+	hyperNodes, err := hn.hyperNodeLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list HyperNodes")
+		return
+	}
+	for _, hyperNode := range hyperNodes {
+		if match(hyperNode) {
+			hn.enqueueHyperNode(hyperNode)
+		}
+	}
+}
+
+func nodeMatchesHyperNode(node *v1.Node, hyperNode *topologyv1alpha1.HyperNode, includeRegex bool) bool {
+	for _, member := range hyperNode.Spec.Members {
+		if includeRegex && member.Selector.RegexMatch != nil {
+			reg, err := regexp.Compile(member.Selector.RegexMatch.Pattern)
+			if err != nil {
+				klog.ErrorS(err, "Failed to compile regular expression", "pattern", member.Selector.RegexMatch.Pattern)
+				continue
+			}
+			if reg.MatchString(node.Name) {
+				return true
+			}
+		}
+		if member.Selector.LabelMatch != nil {
+			if len(member.Selector.LabelMatch.MatchLabels) == 0 && len(member.Selector.LabelMatch.MatchExpressions) == 0 {
+				continue
+			}
+			labelSelector, err := metav1.LabelSelectorAsSelector(member.Selector.LabelMatch)
+			if err != nil {
+				klog.ErrorS(err, "Failed to convert labelMatch to labelSelector", "labelMatch", member.Selector.LabelMatch)
+				continue
+			}
+			if labelSelector.Matches(labels.Set(node.Labels)) {
+				return true
+			}
+		}
+	}
+	return false
 }
