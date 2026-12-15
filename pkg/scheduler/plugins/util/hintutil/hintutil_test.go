@@ -17,10 +17,12 @@ limitations under the License.
 package hintutil
 
 import (
+	"context"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 
@@ -186,5 +188,85 @@ func TestPodGroupReleasedQuota(t *testing.T) {
 				t.Fatalf("PodGroupReleasedQuota() = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestResourceProviderEvents(t *testing.T) {
+	events, err := NewResourceProvider().EventsToRegister(context.Background())
+	if err != nil {
+		t.Fatalf("EventsToRegister() error = %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("EventsToRegister() returned %d events, want 3", len(events))
+	}
+	if events[0].Event.Resource != fwk.Node || events[1].Event.Resource != fwk.Pod || events[2].Event.Resource != unschedulable.PodGroupEvent {
+		t.Fatalf("unexpected event resources: %#v", events)
+	}
+}
+
+func TestPodHint(t *testing.T) {
+	request := api.NewResource(v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")})
+	task := &api.TaskInfo{UID: "task", Resreq: request.Clone(), InitResreq: request}
+	job := api.NewJobInfo("job", task)
+	rejection := unschedulable.Rejection{Source: unschedulable.RejectionPredicate, Tasks: []api.TaskID{task.UID}}
+	pod := func(cpu string) *v1.Pod {
+		return &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{
+			Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu)}},
+		}}}}
+	}
+
+	tests := []struct {
+		name   string
+		oldPod *v1.Pod
+		newPod *v1.Pod
+		want   unschedulable.HintResult
+	}{
+		{name: "requested CPU released on delete", oldPod: pod("2"), want: unschedulable.HintWakeup},
+		{name: "requested CPU released on scale down", oldPod: pod("2"), newPod: pod("1"), want: unschedulable.HintWakeup},
+		{name: "unrelated memory release is skipped", oldPod: &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{
+			Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")}},
+		}}}}, want: unschedulable.HintSkip},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := PodHint(job, rejection, test.oldPod, test.newPod)
+			if err != nil {
+				t.Fatalf("PodHint() error = %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("PodHint() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestPodGroupHint(t *testing.T) {
+	enqueueJob := api.NewJobInfo("enqueue-job")
+	enqueueJob.PodGroup = &api.PodGroup{PodGroup: scheduling.PodGroup{Spec: scheduling.PodGroupSpec{
+		MinResources: &v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+	}}}
+	rejection := unschedulable.Rejection{Source: unschedulable.RejectionEnqueue}
+	pg := func(phase scheduling.PodGroupPhase) *api.PodGroup {
+		return &api.PodGroup{PodGroup: scheduling.PodGroup{
+			Spec:   scheduling.PodGroupSpec{MinResources: &v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
+			Status: scheduling.PodGroupStatus{Phase: phase},
+		}}
+	}
+
+	got, err := PodGroupHint(enqueueJob, rejection, pg(scheduling.PodGroupRunning), nil)
+	if err != nil {
+		t.Fatalf("PodGroupHint() error = %v", err)
+	}
+	if got != unschedulable.HintWakeup {
+		t.Fatalf("PodGroupHint() = %v, want %v", got, unschedulable.HintWakeup)
+	}
+
+	got, err = PodGroupHint(enqueueJob, rejection, pg(scheduling.PodGroupPending), nil)
+	if err != nil {
+		t.Fatalf("PodGroupHint() error = %v", err)
+	}
+	if got != unschedulable.HintSkip {
+		t.Fatalf("PodGroupHint() = %v, want %v", got, unschedulable.HintSkip)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/hintutil"
 )
 
 const (
@@ -74,6 +75,7 @@ tiers:
 func (op *overcommitPlugin) OnSessionOpen(ssn *framework.Session) {
 	klog.V(5).Infof("Enter overcommit plugin ...")
 	defer klog.V(5).Infof("Leaving overcommit plugin.")
+	ssn.AddHintProvider(op.Name(), hintutil.NewResourceProvider())
 
 	op.pluginArguments.GetFloat64(&op.overCommitFactor, overCommitFactor)
 	if op.overCommitFactor < 1.0 {

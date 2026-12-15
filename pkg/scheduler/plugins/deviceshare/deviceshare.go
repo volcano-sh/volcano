@@ -34,6 +34,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/vgpu"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	vnpu310p "volcano.sh/volcano/pkg/scheduler/plugins/deviceshare/devices/ascend/310p/vnpu"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/hintutil"
 )
 
 // PluginName indicates name of volcano scheduler plugin.
@@ -221,6 +222,7 @@ func initializeDevice(device api.Devices, ssn *framework.Session, nodeInfo *api.
 }
 
 func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
+	ssn.AddHintProvider(dp.Name(), hintutil.NewResourceProvider())
 	// Wrap GPU devices with exclusivity-aware wrappers if rules are configured.
 	// This must happen before initializeDevicesWithSession and predicate registration
 	// so that the wrapped devices are used throughout the scheduling cycle.
