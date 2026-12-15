@@ -57,23 +57,6 @@ const (
 	KnownGeometriesCMNamespace = "deviceshare.KnownGeometriesCMNamespace"
 )
 
-var (
-	once   sync.Once
-	initMu sync.Mutex
-)
-
-// ResetForTesting resets package-level initialization state and registered devices.
-//
-// For testing only. It remains exported because scheduler-package tests need to
-// isolate DeviceShare initialization from outside this package.
-func ResetForTesting() {
-	initMu.Lock()
-	defer initMu.Unlock()
-
-	once = sync.Once{}
-	api.RegisteredDevices = []string{}
-}
-
 type deviceSharePlugin struct {
 	// Arguments given for the plugin
 	pluginArguments framework.Arguments
@@ -90,12 +73,7 @@ type deviceSharePlugin struct {
 	persistedPodRules map[string]map[string]map[int]struct{}
 }
 
-// ReloadValidator validates whether an already-running DeviceShare backend can
-// safely accept a scheduler configuration reload.
-type ReloadValidator struct{}
-
-var _ framework.PluginReloadValidator = ReloadValidator{}
-var _ framework.PluginStartupValidator = ReloadValidator{}
+var _ framework.PluginInitializer = (*deviceSharePlugin)(nil)
 
 // New return priority plugin
 func New(arguments framework.Arguments) framework.Plugin {
@@ -108,7 +86,6 @@ func New(arguments framework.Arguments) framework.Plugin {
 	}
 	arguments.GetString(&dsp.schedulePolicy, SchedulePolicyArgument)
 	arguments.GetInt(&dsp.scheduleWeight, ScheduleWeight)
-	vgpu.SchedulePolicy = dsp.schedulePolicy
 
 	return dsp
 }
@@ -117,150 +94,64 @@ func (dp *deviceSharePlugin) Name() string {
 	return PluginName
 }
 
+// Init performs process-wide device flag and registration setup before the
+// scheduler cache starts.
 func (dp *deviceSharePlugin) Init() error {
-	initMu.Lock()
-	defer initMu.Unlock()
+	args := dp.pluginArguments
+	var gpuSharing, gpuNumber, nodeLock, vgpuEnable, mindCluster, hamiEnable bool
+	args.GetBool(&gpuSharing, GPUSharingPredicate)
+	args.GetBool(&gpuNumber, GPUNumberPredicate)
+	args.GetBool(&nodeLock, NodeLockEnable)
+	args.GetBool(&vgpuEnable, VGPUEnable)
+	args.GetBool(&mindCluster, AscendMindClusterVNPU)
+	args.GetBool(&hamiEnable, AscendHAMiVNPUEnable)
 
-	backend := backendConfigFromArguments(dp.pluginArguments)
-	if backend.gpuSharing && backend.gpuNumber {
+	if gpuSharing && gpuNumber {
 		return fmt.Errorf("can not define true in both gpu sharing and gpu number")
 	}
-	if (backend.gpuSharing || backend.gpuNumber) && backend.vgpu {
+	if (gpuSharing || gpuNumber) && vgpuEnable {
 		return fmt.Errorf("gpu-share and vgpu can't be used together")
 	}
 
-	gpushare.GpuSharingEnable = backend.gpuSharing
-	gpushare.GpuNumberEnable = backend.gpuNumber
-	vgpu.VGPUEnable = backend.vgpu
-	vnpu.AscendMindClusterVNPUEnable = backend.mindCluster
-	hami.AscendHAMiVNPUEnable = backend.hami
+	gpushare.GpuSharingEnable = gpuSharing
+	gpushare.GpuNumberEnable = gpuNumber
+	vgpu.VGPUEnable = vgpuEnable
+	vnpu.AscendMindClusterVNPUEnable = mindCluster
+	hami.AscendHAMiVNPUEnable = hamiEnable
 
-	gpushare.NodeLockEnable = backend.nodeLock
-	vgpu.NodeLockEnable = backend.nodeLock
-	hami.NodeLockEnable = backend.nodeLock
+	gpushare.NodeLockEnable = nodeLock
+	vgpu.NodeLockEnable = nodeLock
+	hami.NodeLockEnable = nodeLock
 
-	config.InitDevicesConfig(backend.cmName, backend.cmNamespace)
+	knownGeometriesCMName := "volcano-vgpu-device-config"
+	args.GetString(&knownGeometriesCMName, KnownGeometriesCMName)
+	knownGeometriesCMNamespace := "kube-system"
+	args.GetString(&knownGeometriesCMNamespace, KnownGeometriesCMNamespace)
+	config.InitDevicesConfig(knownGeometriesCMName, knownGeometriesCMNamespace)
 	registerDevices()
 
 	return nil
 }
 
-type backendConfig struct {
-	enabledPredicate bool
-	gpuSharing       bool
-	gpuNumber        bool
-	nodeLock         bool
-	vgpu             bool
-	mindCluster      bool
-	hami             bool
-	cmName           string
-	cmNamespace      string
-}
-
-func backendConfigFromPluginConfiguration(pluginConfig framework.PluginConfiguration) backendConfig {
-	backend := backendConfigFromArguments(pluginConfig.Arguments)
-	backend.enabledPredicate = pluginConfig.EnabledPredicate != nil && *pluginConfig.EnabledPredicate
-	return backend
-}
-
-func backendConfigFromArguments(args framework.Arguments) backendConfig {
-	backend := backendConfig{
-		cmName:      "volcano-vgpu-device-config",
-		cmNamespace: "kube-system",
-	}
-
-	args.GetBool(&backend.gpuSharing, GPUSharingPredicate)
-	args.GetBool(&backend.gpuNumber, GPUNumberPredicate)
-	args.GetBool(&backend.nodeLock, NodeLockEnable)
-	args.GetBool(&backend.vgpu, VGPUEnable)
-	args.GetBool(&backend.mindCluster, AscendMindClusterVNPU)
-	args.GetBool(&backend.hami, AscendHAMiVNPUEnable)
-	args.GetString(&backend.cmName, KnownGeometriesCMName)
-	args.GetString(&backend.cmNamespace, KnownGeometriesCMNamespace)
-
-	return backend
-}
-
-// ValidateStartup rejects duplicate declarations because DeviceShare owns
-// process-wide backend flags and sync.Once-protected device registration.
-func (ReloadValidator) ValidateStartup(configurations []framework.PluginConfiguration) error {
-	if len(configurations) > 1 {
-		return fmt.Errorf("multiple DeviceShare declarations are unsupported because device backend initialization is process-wide")
-	}
-	return nil
-}
-
-// ValidateReload rejects changes which would make cached node device state
-// disagree with the process-wide DeviceShare backend. Session-only settings,
-// such as SchedulePolicy and ScheduleWeight, are intentionally not compared.
-func (ReloadValidator) ValidateReload(current, updated []framework.PluginConfiguration) error {
-	if len(current) > 0 && len(updated) == 0 {
-		return fmt.Errorf("live removal of DeviceShare is unsupported: restart the scheduler after changing the device backend")
-	}
-	if len(current) == 0 && len(updated) > 0 {
-		return fmt.Errorf("live addition of DeviceShare is unsupported: restart the scheduler after changing the device backend")
-	}
-	if len(current) == 0 && len(updated) == 0 {
-		return nil
-	}
-	if len(current) != len(updated) {
-		return fmt.Errorf("live modification of DeviceShare declaration count (from %d to %d) is unsupported: restart the scheduler after changing the device backend", len(current), len(updated))
-	}
-
-	for index := range current {
-		if err := compareBackendConfig(backendConfigFromPluginConfiguration(current[index]), backendConfigFromPluginConfiguration(updated[index])); err != nil {
-			return fmt.Errorf("DeviceShare declaration %d: %w", index, err)
-		}
-	}
-
-	return nil
-}
-
-func compareBackendConfig(current, updated backendConfig) error {
-	for _, change := range []struct {
-		name    string
-		current interface{}
-		updated interface{}
-	}{
-		{"enablePredicate", current.enabledPredicate, updated.enabledPredicate},
-		{GPUSharingPredicate, current.gpuSharing, updated.gpuSharing},
-		{GPUNumberPredicate, current.gpuNumber, updated.gpuNumber},
-		{NodeLockEnable, current.nodeLock, updated.nodeLock},
-		{VGPUEnable, current.vgpu, updated.vgpu},
-		{AscendMindClusterVNPU, current.mindCluster, updated.mindCluster},
-		{AscendHAMiVNPUEnable, current.hami, updated.hami},
-		{KnownGeometriesCMName, current.cmName, updated.cmName},
-		{KnownGeometriesCMNamespace, current.cmNamespace, updated.cmNamespace},
-	} {
-		if change.current != change.updated {
-			return fmt.Errorf("live modification of DeviceShare %s (from %v to %v) is unsupported: restart the scheduler after changing the device backend", change.name, change.current, change.updated)
-		}
-	}
-
-	return nil
-}
-
 func registerDevices() {
-	once.Do(func() {
-		if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
-			api.RegisterDevice(gpushare.DeviceName)
-		}
-		if vgpu.VGPUEnable {
-			api.RegisterDevice(vgpu.DeviceName)
-		}
-		if vnpu.AscendMindClusterVNPUEnable {
-			api.RegisterDevice(vnpu.DeviceName)
-		}
-		if hami.AscendHAMiVNPUEnable {
-			cfg := config.GetConfig()
-			if cfg != nil {
-				for _, vnpu := range cfg.VNPUConfigs() {
-					klog.V(3).Infof("register device %s", vnpu.CommonWord)
-					api.RegisterDevice(vnpu.CommonWord)
-				}
+	if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
+		api.RegisterDevice(gpushare.DeviceName)
+	}
+	if vgpu.VGPUEnable {
+		api.RegisterDevice(vgpu.DeviceName)
+	}
+	if vnpu.AscendMindClusterVNPUEnable {
+		api.RegisterDevice(vnpu.DeviceName)
+	}
+	if hami.AscendHAMiVNPUEnable {
+		cfg := config.GetConfig()
+		if cfg != nil {
+			for _, vnpu := range cfg.VNPUConfigs() {
+				klog.V(3).Infof("register device %s", vnpu.CommonWord)
+				api.RegisterDevice(vnpu.CommonWord)
 			}
 		}
-	})
+	}
 }
 
 func createStatus(code int, reason string) *api.Status {
@@ -344,6 +235,8 @@ func podRequestsDevice(pod *v1.Pod, deviceName string) bool {
 }
 
 func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
+	vgpu.SchedulePolicy = dp.schedulePolicy
+
 	// Wrap GPU devices with exclusivity-aware wrappers if rules are configured.
 	// This must happen before initializeDevicesWithSession and predicate registration
 	// so that the wrapped devices are used throughout the scheduling cycle.
