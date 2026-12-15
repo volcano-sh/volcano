@@ -765,52 +765,74 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 	if job.Status.ControlledResources == nil {
 		job.Status.ControlledResources = make(map[string]string)
 	}
-	for index, volume := range job.Spec.Volumes {
-		vcName := volume.VolumeClaimName
-		if len(vcName) == 0 {
-			// NOTE(k82cn): Ensure never have duplicated generated names.
-			for {
-				vcName = jobhelpers.GenPVCName(job.Name)
-				exist, err := cc.checkPVCExist(job, vcName)
-				if err != nil {
-					return job, err
-				}
-				if exist {
-					continue
-				}
-				job.Spec.Volumes[index].VolumeClaimName = vcName
-				needUpdate = true
-				break
-			}
-			// TODO: check VolumeClaim must be set if VolumeClaimName is empty
-			if volume.VolumeClaim != nil {
-				if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
-					return job, err
-				}
-			}
-		} else {
-			exist, err := cc.checkPVCExist(job, vcName)
-			if err != nil {
-				return job, err
-			}
-			if !exist {
-				return job, fmt.Errorf("pvc %s is not found, the job will be in the Pending state until the PVC is created", vcName)
-			}
+	// Validate all explicitly referenced PVCs before creating any new PVCs,
+	// so a missing PVC does not leak newly created PVCs on every retry.
+	for _, volume := range job.Spec.Volumes {
+		if len(volume.VolumeClaimName) == 0 {
+			continue
 		}
-		job.Status.ControlledResources["volume-pvc-"+vcName] = vcName
-	}
-	if needUpdate {
-		newJob, err := cc.vcClient.BatchV1alpha1().Jobs(job.Namespace).Update(context.TODO(), job, metav1.UpdateOptions{})
+		exist, err := cc.checkPVCExist(job, volume.VolumeClaimName)
 		if err != nil {
-			klog.Errorf("Failed to update Job %v/%v for volume claim name: %v ",
-				job.Namespace, job.Name, err)
 			return job, err
 		}
-
-		newJob.Status = job.Status
-		return newJob, err
+		if !exist {
+			return job, fmt.Errorf("pvc %s is not found, the job will be in the Pending state until the PVC is created", volume.VolumeClaimName)
+		}
+		job.Status.ControlledResources["volume-pvc-"+volume.VolumeClaimName] = volume.VolumeClaimName
+	}
+	for index, volume := range job.Spec.Volumes {
+		if len(volume.VolumeClaimName) > 0 {
+			continue
+		}
+		var vcName string
+		// NOTE(k82cn): Ensure never have duplicated generated names.
+		for {
+			vcName = jobhelpers.GenPVCName(job.Name)
+			exist, err := cc.checkPVCExist(job, vcName)
+			if err != nil {
+				if needUpdate {
+					if newJob, updateErr := cc.updateJobVolumeClaimNames(job); updateErr == nil {
+						job = newJob
+					}
+				}
+				return job, err
+			}
+			if exist {
+				continue
+			}
+			break
+		}
+		// TODO: check VolumeClaim must be set if VolumeClaimName is empty
+		if volume.VolumeClaim != nil {
+			if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
+				if needUpdate {
+					if newJob, updateErr := cc.updateJobVolumeClaimNames(job); updateErr == nil {
+						job = newJob
+					}
+				}
+				return job, err
+			}
+		}
+		job.Spec.Volumes[index].VolumeClaimName = vcName
+		job.Status.ControlledResources["volume-pvc-"+vcName] = vcName
+		needUpdate = true
+	}
+	if needUpdate {
+		return cc.updateJobVolumeClaimNames(job)
 	}
 	return job, nil
+}
+
+func (cc *jobcontroller) updateJobVolumeClaimNames(job *batch.Job) (*batch.Job, error) {
+	newJob, err := cc.vcClient.BatchV1alpha1().Jobs(job.Namespace).Update(context.TODO(), job, metav1.UpdateOptions{})
+	if err != nil {
+		klog.Errorf("Failed to update Job %v/%v for volume claim name: %v ",
+			job.Namespace, job.Name, err)
+		return job, err
+	}
+
+	newJob.Status = job.Status
+	return newJob, nil
 }
 
 func (cc *jobcontroller) checkPVCExist(job *batch.Job, pvc string) (bool, error) {
