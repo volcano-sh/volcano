@@ -333,6 +333,50 @@ func TestBuildNominationPlanInDomain_NoFeasibleNode(t *testing.T) {
 	assert.Nil(t, plan)
 }
 
+func TestPlaceGangInDomains_RollsBackFailedReplay(t *testing.T) {
+	ensureServerOptsForTest()
+	one := api.BuildResourceList("1", "1Gi")
+	fixture := &uthelper.TestCommonStruct{
+		Plugins: map[string]framework.PluginBuilder{gang.PluginName: gang.New},
+		Nodes:   []*v1.Node{util.BuildNode("node1", api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "2"}), nil)},
+		Queues:  []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+		PodGroups: []*schedulingv1beta1.PodGroup{
+			util.BuildPodGroup("victim", "ns", "q", 1, nil, schedulingv1beta1.PodGroupRunning),
+			util.BuildPodGroup("target", "ns", "q", 1, nil, schedulingv1beta1.PodGroupInqueue),
+		},
+		Pods: []*v1.Pod{
+			util.BuildPod("ns", "first", "node1", v1.PodRunning, one, "victim", nil, nil),
+			util.BuildPod("ns", "second", "node1", v1.PodRunning, one, "victim", nil, nil),
+			util.BuildPod("ns", "target", "", v1.PodPending, one, "target", nil, nil),
+		},
+	}
+	ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
+		{Name: gang.PluginName, EnabledJobReady: ptr.To(true), EnabledJobPipelined: ptr.To(true)},
+	}}}, nil)
+	t.Cleanup(fixture.Close)
+	target, victim := ssn.Jobs["ns/target"], ssn.Jobs["ns/victim"]
+	attempts := 0
+	ssn.AddEventHandler(&framework.EventHandler{AllocateFunc: func(event *framework.Event) {
+		if event.Task.Job != target.UID {
+			return
+		}
+		attempts++
+		if attempts == 2 { // Simulation succeeds, replay fails after the first eviction.
+			event.Err = errors.New("reservation unavailable")
+		}
+	}})
+	stmt := framework.NewStatement(ssn)
+	nominations := PlaceGangInDomains(ssn, stmt, ssn.Queues[target.Queue], target,
+		[]string{framework.ClusterTopHyperNode}, api.NewResource(one), ReasonGangPreempt, false, func(string) []*Bundle {
+			return CreateJobBundles(victim, []*api.TaskInfo{victim.Tasks["ns-first"], victim.Tasks["ns-second"]})
+		})
+	assert.Equal(t, 2, attempts)
+	assert.Empty(t, nominations)
+	assert.Empty(t, stmt.Operations())
+	assert.Len(t, victim.TaskStatusIndex[api.Running], 2)
+	assert.Len(t, target.TaskStatusIndex[api.Pending], 1)
+}
+
 func TestBuildNominationPlanInDomain_PlanOrRollback(t *testing.T) {
 	ensureServerOptsForTest()
 	plugins := map[string]framework.PluginBuilder{drf.PluginName: drf.New, gang.PluginName: gang.New}

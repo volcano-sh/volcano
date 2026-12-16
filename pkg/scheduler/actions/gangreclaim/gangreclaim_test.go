@@ -72,8 +72,9 @@ func TestParseArguments(t *testing.T) {
 			{
 				Name: "gangreclaim",
 				Arguments: map[string]interface{}{
-					MaxDomainsKey:       5,
-					AllowWholeBundleKey: false,
+					MaxDomainsKey:              5,
+					AllowWholeBundleKey:        false,
+					utils.VictimOrderPolicyKey: string(utils.VictimOrderPriorityFirst),
 				},
 			},
 		},
@@ -82,6 +83,12 @@ func TestParseArguments(t *testing.T) {
 	action.parseArguments(ssn)
 	assert.Equal(t, 5, action.maxDomains)
 	assert.False(t, action.allowWholeBundle)
+	assert.Equal(t, utils.VictimOrderPriorityFirst, action.victimOrderPolicy)
+
+	action.parseArguments(&framework.Session{})
+	assert.Equal(t, defaultMaxDomains, action.maxDomains)
+	assert.Equal(t, defaultWholeBundleOn, action.allowWholeBundle)
+	assert.Equal(t, utils.VictimOrderSafeFirst, action.victimOrderPolicy)
 }
 
 func TestParseArguments_InvalidMaxDomainsFallsBackToDefault(t *testing.T) {
@@ -109,6 +116,22 @@ func TestParseArguments_InvalidMaxDomainsFallsBackToDefault(t *testing.T) {
 			assert.Equal(t, defaultMaxDomains, action.maxDomains)
 		})
 	}
+}
+
+func TestParseArguments_InvalidVictimOrderPolicyFallsBackToDefault(t *testing.T) {
+	ssn := &framework.Session{
+		Configurations: []conf.Configuration{
+			{
+				Name: "gangreclaim",
+				Arguments: map[string]interface{}{
+					utils.VictimOrderPolicyKey: "invalid",
+				},
+			},
+		},
+	}
+	action := New()
+	action.parseArguments(ssn)
+	assert.Equal(t, utils.VictimOrderSafeFirst, action.victimOrderPolicy)
 }
 
 func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
@@ -504,7 +527,7 @@ func testTask(jobID api.JobID, name, node string, status api.TaskStatus, priorit
 func boolPtr(v bool) *bool { return &v }
 
 func TestExecute_SequentialJobsReuseReleasing(t *testing.T) {
-	previousOpts := options.ServerOpts
+	previousOpts := options.Default()
 	options.ServerOpts = options.NewServerOption()
 	options.ServerOpts.MinNodesToFind = 1
 	t.Cleanup(func() { options.ServerOpts = previousOpts })
