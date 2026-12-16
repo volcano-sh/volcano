@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,16 +29,22 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubeclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/batch/v1alpha1"
+	"volcano.sh/apis/pkg/apis/helpers"
 	schedulingapi "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	volcanoclient "volcano.sh/apis/pkg/client/clientset/versioned/fake"
 
 	"volcano.sh/volcano/pkg/controllers/apis"
+	jobhelpers "volcano.sh/volcano/pkg/controllers/job/helpers"
 	"volcano.sh/volcano/pkg/controllers/job/state"
 	"volcano.sh/volcano/pkg/features"
 )
@@ -651,50 +658,215 @@ func TestSyncJobFunc(t *testing.T) {
 
 func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 	namespace := "test"
-
-	testcases := []struct {
-		Name      string
-		Job       *v1alpha1.Job
-		ExpextVal error
-	}{
-		{
-			Name: "Create Job IO case",
-			Job: &v1alpha1.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "job1",
-					Namespace:       namespace,
-					ResourceVersion: "100",
-				},
-				Spec: v1alpha1.JobSpec{
-					Volumes: []v1alpha1.VolumeSpec{
-						{
-							VolumeClaimName: "pvc1",
-						},
-					},
-				},
-			},
-			ExpextVal: errors.New("pvc pvc1 is not found, the job will be in the Pending state until the PVC is created"),
+	userPVCName := "user-pvc"
+	missingPVCName := "missing-pvc"
+	missingPVCErr := fmt.Sprintf("pvc %s is not found, the job will be in the Pending state until the PVC is created", missingPVCName)
+	generatedVolume := v1alpha1.VolumeSpec{
+		MountPath: "/generated",
+		VolumeClaim: &v1.PersistentVolumeClaimSpec{
+			AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
 		},
 	}
 
-	for i, testcase := range testcases {
+	testcases := []struct {
+		Name    string
+		Volumes []v1alpha1.VolumeSpec
+		// UserPVCExists creates userPVCName before the first sync.
+		UserPVCExists bool
+		// FailedPVCCreates is the number of PVC creations that fail before
+		// creations start to succeed.
+		FailedPVCCreates int
+		FailJobUpdate    bool
+		// Syncs is the number of times the controller handles the job. Each
+		// sync reads the job from the job cache, as the controller does when it
+		// retries a failed sync.
+		Syncs int
+		// ExpectErr is the error returned by the last sync.
+		ExpectErr string
+		// ExpectGeneratedPVCs is the number of PVCs the job controller created.
+		ExpectGeneratedPVCs int
+		// GeneratedNames, if set, replaces the random PVC name generator with
+		// one that returns these names in order.
+		GeneratedNames []string
+	}{
+		{
+			Name:      "user PVC not found",
+			Volumes:   []v1alpha1.VolumeSpec{{MountPath: "/data", VolumeClaimName: missingPVCName}},
+			Syncs:     1,
+			ExpectErr: missingPVCErr,
+		},
+		{
+			Name:                "create generated PVC and use existing user PVC",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume, {MountPath: "/data", VolumeClaimName: userPVCName}},
+			UserPVCExists:       true,
+			Syncs:               1,
+			ExpectGeneratedPVCs: 1,
+		},
+		{
+			Name:                "retries with a missing user PVC reuse the generated PVC",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume, {MountPath: "/data", VolumeClaimName: missingPVCName}},
+			Syncs:               3,
+			ExpectErr:           missingPVCErr,
+			ExpectGeneratedPVCs: 1,
+		},
+		{
+			Name:                "retry after a failed PVC creation reuses the persisted name",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume},
+			FailedPVCCreates:    1,
+			Syncs:               2,
+			ExpectGeneratedPVCs: 1,
+		},
+		{
+			Name:          "job update conflict creates no PVC",
+			Volumes:       []v1alpha1.VolumeSpec{generatedVolume},
+			FailJobUpdate: true,
+			Syncs:         1,
+			ExpectErr:     "Operation cannot be fulfilled",
+		},
+		{
+			Name:                "each generated volume gets its own PVC",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume, generatedVolume},
+			Syncs:               1,
+			ExpectGeneratedPVCs: 2,
+		},
+		{
+			Name:                "a name generated twice in one sync is not reused",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume, generatedVolume},
+			GeneratedNames:      []string{"job1-pvc-dup", "job1-pvc-dup", "job1-pvc-other"},
+			Syncs:               1,
+			ExpectGeneratedPVCs: 2,
+		},
+	}
 
+	for _, testcase := range testcases {
 		t.Run(testcase.Name, func(t *testing.T) {
 			fakeController := newFakeController()
+			ctx := context.TODO()
 
-			job, err := fakeController.createJobIOIfNotExist(testcase.Job)
-			if testcase.ExpextVal == nil {
-				if err != nil {
-					t.Errorf("Expected Return value to be : %v, but got: %v in testcase %d", testcase.ExpextVal, err, i)
+			job := &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "job1",
+					Namespace:       namespace,
+					UID:             "job1-uid",
+					ResourceVersion: "1",
+				},
+				Spec: v1alpha1.JobSpec{Volumes: testcase.Volumes},
+			}
+			job, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(ctx, job, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatalf("Failed to create job: %v", err)
+			}
+			if err := fakeController.cache.Add(job); err != nil {
+				t.Fatalf("Failed to add job to cache: %v", err)
+			}
+
+			if testcase.UserPVCExists {
+				pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: userPVCName, Namespace: namespace}}
+				if _, err := fakeController.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+					t.Fatalf("Failed to create user PVC: %v", err)
 				}
-			} else {
-				if err == nil || err.Error() != testcase.ExpextVal.Error() {
-					t.Errorf("Expected Return value to be : %v, but got: %v in testcase %d", testcase.ExpextVal.Error(), err.Error(), i)
+				if err := fakeController.pvcInformer.Informer().GetIndexer().Add(pvc); err != nil {
+					t.Fatalf("Failed to add user PVC to lister: %v", err)
 				}
 			}
 
-			if len(job.Spec.Volumes) == 0 {
-				t.Errorf("Expected number of volumes to be greater than 0 but got: %d in case: %d", len(job.Spec.Volumes), i)
+			generatedCalls := 0
+			if testcase.GeneratedNames != nil {
+				patches := gomonkey.ApplyFunc(jobhelpers.GenPVCName, func(string) string {
+					name := testcase.GeneratedNames[generatedCalls%len(testcase.GeneratedNames)]
+					generatedCalls++
+					return name
+				})
+				defer patches.Reset()
+			}
+
+			failedPVCCreates := 0
+			fakeController.kubeClient.(*kubeclient.Clientset).PrependReactor("create", "persistentvolumeclaims",
+				func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if failedPVCCreates < testcase.FailedPVCCreates {
+						failedPVCCreates++
+						return true, nil, errors.New("injected PVC creation failure")
+					}
+					return false, nil, nil
+				})
+			if testcase.FailJobUpdate {
+				fakeController.vcClient.(*volcanoclient.Clientset).PrependReactor("update", "jobs",
+					func(action k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, apierrors.NewConflict(v1alpha1.Resource("jobs"), job.Name, errors.New("injected conflict"))
+					})
+			}
+
+			var lastJob *v1alpha1.Job
+			for sync := 0; sync < testcase.Syncs; sync++ {
+				jobInfo, getErr := fakeController.cache.Get(job.UID)
+				if getErr != nil {
+					t.Fatalf("Failed to get job from cache: %v", getErr)
+				}
+				lastJob, err = fakeController.createJobIOIfNotExist(jobInfo.Job)
+			}
+			if testcase.ExpectErr == "" {
+				if err != nil {
+					t.Errorf("Expected no error, but got: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), testcase.ExpectErr) {
+				t.Errorf("Expected error containing %q, but got: %v", testcase.ExpectErr, err)
+			}
+
+			// Every PVC the controller created must be referenced by the job
+			// stored in the API server, so that no PVC is leaked.
+			storedJob, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Get(ctx, job.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Failed to get job: %v", err)
+			}
+			persistedNames := map[string]bool{}
+			for _, volume := range storedJob.Spec.Volumes {
+				if volume.VolumeClaim != nil && volume.VolumeClaimName != "" {
+					persistedNames[volume.VolumeClaimName] = true
+				}
+			}
+			pvcList, err := fakeController.kubeClient.CoreV1().PersistentVolumeClaims(namespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Fatalf("Failed to list PVCs: %v", err)
+			}
+			generatedPVCs := 0
+			for _, pvc := range pvcList.Items {
+				if pvc.Name == userPVCName {
+					continue
+				}
+				generatedPVCs++
+				if !persistedNames[pvc.Name] {
+					t.Errorf("PVC %s is not referenced by the stored job", pvc.Name)
+				}
+			}
+			if generatedPVCs != testcase.ExpectGeneratedPVCs {
+				t.Errorf("Expected %d generated PVCs, but got %d", testcase.ExpectGeneratedPVCs, generatedPVCs)
+			}
+			if testcase.ExpectGeneratedPVCs > 0 && len(persistedNames) != testcase.ExpectGeneratedPVCs {
+				t.Errorf("Expected %d distinct generated PVC names in the stored job, but got %d", testcase.ExpectGeneratedPVCs, len(persistedNames))
+			}
+			if testcase.GeneratedNames != nil && generatedCalls != len(testcase.GeneratedNames) {
+				t.Errorf("Expected the PVC name generator to be called %d times, but got %d", len(testcase.GeneratedNames), generatedCalls)
+			}
+
+			// The cache must not hold generated names that are not stored in
+			// the API server.
+			cachedJob, err := fakeController.cache.Get(job.UID)
+			if err != nil {
+				t.Fatalf("Failed to get job from cache: %v", err)
+			}
+			for _, volume := range cachedJob.Job.Spec.Volumes {
+				if volume.VolumeClaim != nil && volume.VolumeClaimName != "" && !persistedNames[volume.VolumeClaimName] {
+					t.Errorf("Cached job has PVC name %s that is not stored in the API server", volume.VolumeClaimName)
+				}
+			}
+
+			// The returned job is changed further by the caller, so it must not
+			// share its status with the cached job.
+			if lastJob != nil {
+				lastJob.Status.ControlledResources["test-sentinel"] = "test-sentinel"
+				if _, found := cachedJob.Job.Status.ControlledResources["test-sentinel"]; found {
+					t.Errorf("Returned job shares Status.ControlledResources with the cached job")
+				}
 			}
 		})
 	}
@@ -702,36 +874,95 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 
 func TestCreatePVCFunc(t *testing.T) {
 	namespace := "test"
+	job := &v1alpha1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "job1",
+			Namespace:       namespace,
+			UID:             "job1-uid",
+			ResourceVersion: "100",
+		},
+	}
+	otherJob := &v1alpha1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "job2",
+			Namespace: namespace,
+			UID:       "job2-uid",
+		},
+	}
 
 	testcases := []struct {
 		Name        string
 		Job         *v1alpha1.Job
 		VolumeClaim *v1.PersistentVolumeClaimSpec
-		ExpextVal   error
+		// ExistingPVC is created in the API server before createPVC is called.
+		ExistingPVC *v1.PersistentVolumeClaim
+		ExpectErr   string
 	}{
 		{
 			Name: "CreatePVC success Case",
-			Job: &v1alpha1.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "job1",
-					Namespace:       namespace,
-					ResourceVersion: "100",
-				},
-			},
+			Job:  job,
 			VolumeClaim: &v1.PersistentVolumeClaimSpec{
 				VolumeName: "vol1",
 			},
-			ExpextVal: nil,
+		},
+		{
+			Name: "PVC already exists and is controlled by the job",
+			Job:  job,
+			VolumeClaim: &v1.PersistentVolumeClaimSpec{
+				VolumeName: "vol1",
+			},
+			ExistingPVC: &v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "pvc1",
+					Namespace:       namespace,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, helpers.JobKind)},
+				},
+			},
+		},
+		{
+			Name: "PVC already exists and is controlled by another job",
+			Job:  job,
+			VolumeClaim: &v1.PersistentVolumeClaimSpec{
+				VolumeName: "vol1",
+			},
+			ExistingPVC: &v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "pvc1",
+					Namespace:       namespace,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(otherJob, helpers.JobKind)},
+				},
+			},
+			ExpectErr: "pvc pvc1 already exists and is not controlled by job <test/job1>",
+		},
+		{
+			Name: "PVC already exists without an owner",
+			Job:  job,
+			VolumeClaim: &v1.PersistentVolumeClaimSpec{
+				VolumeName: "vol1",
+			},
+			ExistingPVC: &v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc1", Namespace: namespace},
+			},
+			ExpectErr: "pvc pvc1 already exists and is not controlled by job <test/job1>",
 		},
 	}
 
 	for _, testcase := range testcases {
 		t.Run(testcase.Name, func(t *testing.T) {
 			fakeController := newFakeController()
+			if testcase.ExistingPVC != nil {
+				if _, err := fakeController.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Create(context.TODO(), testcase.ExistingPVC, metav1.CreateOptions{}); err != nil {
+					t.Fatalf("Failed to create existing PVC: %v", err)
+				}
+			}
 
 			err := fakeController.createPVC(testcase.Job, "pvc1", testcase.VolumeClaim)
-			if err != testcase.ExpextVal {
-				t.Errorf("Expected return value to be equal to expected: %s, but got: %s", testcase.ExpextVal, err)
+			if testcase.ExpectErr == "" {
+				if err != nil {
+					t.Errorf("Expected no error, but got: %v", err)
+				}
+			} else if err == nil || err.Error() != testcase.ExpectErr {
+				t.Errorf("Expected error %q, but got: %v", testcase.ExpectErr, err)
 			}
 			_, err = fakeController.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Get(context.TODO(), "pvc1", metav1.GetOptions{})
 			if err != nil {

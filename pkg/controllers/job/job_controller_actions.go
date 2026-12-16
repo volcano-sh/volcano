@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 
@@ -760,44 +761,40 @@ func (cc *jobcontroller) isDependsOnPodsReady(task string, job *batch.Job) bool 
 }
 
 func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, error) {
-	// If PVC does not exist, create them for Job.
-	var needUpdate bool
+	// The job may be shared with the job cache. Work on a copy so that names
+	// which have not been persisted never reach the cache.
+	job = job.DeepCopy()
 	if job.Status.ControlledResources == nil {
 		job.Status.ControlledResources = make(map[string]string)
 	}
+
+	// Generate names for the PVCs the job asks the controller to create and
+	// persist them before creating anything. If a later step fails, the retry
+	// reuses the persisted names instead of creating another PVC each time.
+	var needUpdate bool
+	generated := sets.New[string]()
 	for index, volume := range job.Spec.Volumes {
-		vcName := volume.VolumeClaimName
-		if len(vcName) == 0 {
-			// NOTE(k82cn): Ensure never have duplicated generated names.
-			for {
-				vcName = jobhelpers.GenPVCName(job.Name)
-				exist, err := cc.checkPVCExist(job, vcName)
-				if err != nil {
-					return job, err
-				}
-				if exist {
-					continue
-				}
-				job.Spec.Volumes[index].VolumeClaimName = vcName
-				needUpdate = true
-				break
+		if len(volume.VolumeClaimName) != 0 {
+			continue
+		}
+		// NOTE(k82cn): Ensure never have duplicated generated names.
+		for {
+			vcName := jobhelpers.GenPVCName(job.Name)
+			if generated.Has(vcName) {
+				continue
 			}
-			// TODO: check VolumeClaim must be set if VolumeClaimName is empty
-			if volume.VolumeClaim != nil {
-				if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
-					return job, err
-				}
-			}
-		} else {
 			exist, err := cc.checkPVCExist(job, vcName)
 			if err != nil {
 				return job, err
 			}
-			if !exist {
-				return job, fmt.Errorf("pvc %s is not found, the job will be in the Pending state until the PVC is created", vcName)
+			if exist {
+				continue
 			}
+			job.Spec.Volumes[index].VolumeClaimName = vcName
+			generated.Insert(vcName)
+			needUpdate = true
+			break
 		}
-		job.Status.ControlledResources["volume-pvc-"+vcName] = vcName
 	}
 	if needUpdate {
 		newJob, err := cc.vcClient.BatchV1alpha1().Jobs(job.Namespace).Update(context.TODO(), job, metav1.UpdateOptions{})
@@ -806,9 +803,36 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 				job.Namespace, job.Name, err)
 			return job, err
 		}
-
 		newJob.Status = job.Status
-		return newJob, err
+		// Retries read the job from the cache, so record the persisted names
+		// there now rather than waiting for the informer event. The names are
+		// already stored by the API server, so a cache error is not fatal.
+		// Store a copy: the loop below keeps writing to job.Status, which
+		// must not be shared with the cached object.
+		if err := cc.cache.Update(newJob.DeepCopy()); err != nil {
+			klog.Warningf("Failed to update Job %v/%v in cache after setting volume claim names: %v",
+				newJob.Namespace, newJob.Name, err)
+		}
+		job = newJob
+	}
+
+	// Ensure every PVC exists. Volumes with a VolumeClaim are owned by the job
+	// and are created here; other PVCs must be created by the user.
+	for _, volume := range job.Spec.Volumes {
+		vcName := volume.VolumeClaimName
+		exist, err := cc.checkPVCExist(job, vcName)
+		if err != nil {
+			return job, err
+		}
+		if !exist {
+			if volume.VolumeClaim == nil {
+				return job, fmt.Errorf("pvc %s is not found, the job will be in the Pending state until the PVC is created", vcName)
+			}
+			if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
+				return job, err
+			}
+		}
+		job.Status.ControlledResources["volume-pvc-"+vcName] = vcName
 	}
 	return job, nil
 }
@@ -840,6 +864,20 @@ func (cc *jobcontroller) createPVC(job *batch.Job, vcName string, volumeClaim *v
 	klog.V(3).Infof("Try to create PVC: %v", pvc)
 
 	if _, e := cc.kubeClient.CoreV1().PersistentVolumeClaims(job.Namespace).Create(context.TODO(), pvc, metav1.CreateOptions{}); e != nil {
+		if apierrors.IsAlreadyExists(e) {
+			// The PVC lister may not have observed a PVC created by an earlier
+			// attempt yet. Reuse it only if this job controls it.
+			existing, err := cc.kubeClient.CoreV1().PersistentVolumeClaims(job.Namespace).Get(context.TODO(), vcName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			// A PVC that is being deleted is accepted, like a PVC found by
+			// checkPVCExist, which does not check DeletionTimestamp either.
+			if metav1.IsControlledBy(existing, job) {
+				return nil
+			}
+			return fmt.Errorf("pvc %s already exists and is not controlled by job <%s/%s>", vcName, job.Namespace, job.Name)
+		}
 		klog.V(3).Infof("Failed to create PVC for Job <%s/%s>: %v",
 			job.Namespace, job.Name, e)
 		return e
