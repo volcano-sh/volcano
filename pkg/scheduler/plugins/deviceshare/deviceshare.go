@@ -18,6 +18,7 @@ package deviceshare
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"reflect"
 	"sync"
@@ -56,10 +57,6 @@ const (
 	KnownGeometriesCMNamespace = "deviceshare.KnownGeometriesCMNamespace"
 )
 
-var (
-	once sync.Once
-)
-
 type deviceSharePlugin struct {
 	// Arguments given for the plugin
 	pluginArguments framework.Arguments
@@ -76,6 +73,8 @@ type deviceSharePlugin struct {
 	persistedPodRules map[string]map[string]map[int]struct{}
 }
 
+var _ framework.PluginInitializer = (*deviceSharePlugin)(nil)
+
 // New return priority plugin
 func New(arguments framework.Arguments) framework.Plugin {
 	dsp := &deviceSharePlugin{
@@ -85,7 +84,9 @@ func New(arguments framework.Arguments) framework.Plugin {
 		persistedGPUs:     make(map[string]map[string]map[int]struct{}),
 		persistedPodRules: make(map[string]map[string]map[int]struct{}),
 	}
-	enablePredicate(dsp)
+	arguments.GetString(&dsp.schedulePolicy, SchedulePolicyArgument)
+	arguments.GetInt(&dsp.scheduleWeight, ScheduleWeight)
+
 	return dsp
 }
 
@@ -93,31 +94,34 @@ func (dp *deviceSharePlugin) Name() string {
 	return PluginName
 }
 
-func enablePredicate(dsp *deviceSharePlugin) {
-	// Checks whether predicate.GPUSharingEnable is provided or not, if given, modifies the value in predicateEnable struct.
-	nodeLockEnable := false
-	args := dsp.pluginArguments
-	args.GetBool(&gpushare.GpuSharingEnable, GPUSharingPredicate)
-	args.GetBool(&gpushare.GpuNumberEnable, GPUNumberPredicate)
-	args.GetBool(&nodeLockEnable, NodeLockEnable)
-	args.GetBool(&vgpu.VGPUEnable, VGPUEnable)
-	args.GetBool(&vnpu.AscendMindClusterVNPUEnable, AscendMindClusterVNPU)
-	args.GetBool(&hami.AscendHAMiVNPUEnable, AscendHAMiVNPUEnable)
+// Init performs process-wide device flag and registration setup before the
+// scheduler cache starts.
+func (dp *deviceSharePlugin) Init() error {
+	args := dp.pluginArguments
+	var gpuSharing, gpuNumber, nodeLock, vgpuEnable, mindCluster, hamiEnable bool
+	args.GetBool(&gpuSharing, GPUSharingPredicate)
+	args.GetBool(&gpuNumber, GPUNumberPredicate)
+	args.GetBool(&nodeLock, NodeLockEnable)
+	args.GetBool(&vgpuEnable, VGPUEnable)
+	args.GetBool(&mindCluster, AscendMindClusterVNPU)
+	args.GetBool(&hamiEnable, AscendHAMiVNPUEnable)
 
-	gpushare.NodeLockEnable = nodeLockEnable
-	vgpu.NodeLockEnable = nodeLockEnable
-	hami.NodeLockEnable = nodeLockEnable
-
-	args.GetString(&dsp.schedulePolicy, SchedulePolicyArgument)
-	args.GetInt(&dsp.scheduleWeight, ScheduleWeight)
-	vgpu.SchedulePolicy = dsp.schedulePolicy
-
-	if gpushare.GpuSharingEnable && gpushare.GpuNumberEnable {
-		klog.Fatal("can not define true in both gpu sharing and gpu number")
+	if gpuSharing && gpuNumber {
+		return fmt.Errorf("can not define true in both gpu sharing and gpu number")
 	}
-	if (gpushare.GpuSharingEnable || gpushare.GpuNumberEnable) && vgpu.VGPUEnable {
-		klog.Fatal("gpu-share and vgpu can't be used together")
+	if (gpuSharing || gpuNumber) && vgpuEnable {
+		return fmt.Errorf("gpu-share and vgpu can't be used together")
 	}
+
+	gpushare.GpuSharingEnable = gpuSharing
+	gpushare.GpuNumberEnable = gpuNumber
+	vgpu.VGPUEnable = vgpuEnable
+	vnpu.AscendMindClusterVNPUEnable = mindCluster
+	hami.AscendHAMiVNPUEnable = hamiEnable
+
+	gpushare.NodeLockEnable = nodeLock
+	vgpu.NodeLockEnable = nodeLock
+	hami.NodeLockEnable = nodeLock
 
 	knownGeometriesCMName := "volcano-vgpu-device-config"
 	args.GetString(&knownGeometriesCMName, KnownGeometriesCMName)
@@ -125,29 +129,29 @@ func enablePredicate(dsp *deviceSharePlugin) {
 	args.GetString(&knownGeometriesCMNamespace, KnownGeometriesCMNamespace)
 	config.InitDevicesConfig(knownGeometriesCMName, knownGeometriesCMNamespace)
 	registerDevices()
+
+	return nil
 }
 
 func registerDevices() {
-	once.Do(func() {
-		if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
-			api.RegisterDevice(gpushare.DeviceName)
-		}
-		if vgpu.VGPUEnable {
-			api.RegisterDevice(vgpu.DeviceName)
-		}
-		if vnpu.AscendMindClusterVNPUEnable {
-			api.RegisterDevice(vnpu.DeviceName)
-		}
-		if hami.AscendHAMiVNPUEnable {
-			cfg := config.GetConfig()
-			if cfg != nil {
-				for _, vnpu := range cfg.VNPUConfigs() {
-					klog.V(3).Infof("register device %s", vnpu.CommonWord)
-					api.RegisterDevice(vnpu.CommonWord)
-				}
+	if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
+		api.RegisterDevice(gpushare.DeviceName)
+	}
+	if vgpu.VGPUEnable {
+		api.RegisterDevice(vgpu.DeviceName)
+	}
+	if vnpu.AscendMindClusterVNPUEnable {
+		api.RegisterDevice(vnpu.DeviceName)
+	}
+	if hami.AscendHAMiVNPUEnable {
+		cfg := config.GetConfig()
+		if cfg != nil {
+			for _, vnpu := range cfg.VNPUConfigs() {
+				klog.V(3).Infof("register device %s", vnpu.CommonWord)
+				api.RegisterDevice(vnpu.CommonWord)
 			}
 		}
-	})
+	}
 }
 
 func createStatus(code int, reason string) *api.Status {
@@ -220,7 +224,19 @@ func initializeDevice(device api.Devices, ssn *framework.Session, nodeInfo *api.
 	return nil
 }
 
+func podRequestsDevice(pod *v1.Pod, deviceName string) bool {
+	if pod == nil {
+		return false
+	}
+	if hami.AscendHAMiVNPUEnable && hami.PodRequestsVNPU(pod, deviceName) {
+		return true
+	}
+	return false
+}
+
 func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
+	vgpu.SchedulePolicy = dp.schedulePolicy
+
 	// Wrap GPU devices with exclusivity-aware wrappers if rules are configured.
 	// This must happen before initializeDevicesWithSession and predicate registration
 	// so that the wrapped devices are used throughout the scheduling cycle.
@@ -237,6 +253,10 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 			if dev, ok := node.Others[val].(api.Devices); ok {
 				if reflect.ValueOf(dev).IsNil() {
 					klog.V(4).Infof("device %s is null, skipping it", val)
+					if podRequestsDevice(task.Pod, val) {
+						predicateStatus = append(predicateStatus, createStatus(api.Unschedulable, fmt.Sprintf("device %s on node %s is nil", val, node.Name)))
+						return api.NewFitErrWithStatus(task, node, predicateStatus...)
+					}
 					continue
 				}
 				if !dev.HasDeviceRequest(task.Pod) {
@@ -255,7 +275,11 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 					return api.NewFitErrWithStatus(task, node, predicateStatus...)
 				}
 			} else {
-				klog.Warningf("Devices %s assertion conversion failed, skip", val)
+				klog.Warningf("Devices %s assertion conversion failed on node %s", val, node.Name)
+				if podRequestsDevice(task.Pod, val) {
+					predicateStatus = append(predicateStatus, createStatus(api.Unschedulable, fmt.Sprintf("node %s is missing device %s info", node.Name, val)))
+					return api.NewFitErrWithStatus(task, node, predicateStatus...)
+				}
 			}
 		}
 

@@ -108,6 +108,12 @@ func NewScheduler(config *rest.Config, opt *options.ServerOption) (*Scheduler, e
 func (pc *Scheduler) Run(stopCh <-chan struct{}) {
 	pc.loadSchedulerConf()
 
+	// Initialize plugins before starting the cache because some plugins need
+	// structures or resources initialized before cache objects are created.
+	if err := pc.initPlugins(); err != nil {
+		klog.Fatalf("Failed to initialize plugins: %v", err)
+	}
+
 	// Start the gate manager (if the feature gate is enabled).
 	if utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) {
 		pc.schGateManager = gate.NewSchGateManager(pc.cache.Client(), options.ServerOpts.GateRemovalWorkerNum)
@@ -223,6 +229,30 @@ func (pc *Scheduler) loadSchedulerConf() {
 	pc.metricsConf = metricsConf
 	pc.mutex.Unlock()
 	logLoadedSchedulerConf(config)
+}
+
+func (pc *Scheduler) initPlugins() error {
+	pc.mutex.Lock()
+	tiers := pc.plugins
+	pc.mutex.Unlock()
+
+	for _, tier := range tiers {
+		for _, pluginConf := range tier.Plugins {
+			pb, found := framework.GetPluginBuilder(pluginConf.Name)
+			if !found {
+				klog.Errorf("Failed to get plugin %s.", pluginConf.Name)
+				continue
+			}
+			plugin := pb(pluginConf.Arguments)
+			if initializer, ok := plugin.(framework.PluginInitializer); ok {
+				if err := initializer.Init(); err != nil {
+					return fmt.Errorf("failed to initialize plugin %s: %w", pluginConf.Name, err)
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 func (pc *Scheduler) watchSchedulerConf(stopCh <-chan struct{}) {
