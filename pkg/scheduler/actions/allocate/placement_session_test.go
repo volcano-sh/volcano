@@ -107,7 +107,8 @@ func TestPlacementReconciledAcrossSessions(t *testing.T) {
 					ssn.Nodes["node-1"].Releasing = ssn.Nodes["node-1"].Allocatable.Clone()
 				}
 				alloc := &Action{session: ssn, recorder: NewRecorder(), queueNodes: make(map[queueNodeCacheKey][]*api.NodeInfo)}
-				stmt := alloc.allocateResourcesForTasks(subJob, tasks, "domain-b")
+				stmt, err := alloc.allocateResourcesForTasks(subJob, tasks, "domain-b")
+				require.NoError(t, err)
 				require.NotNil(t, stmt)
 				require.Len(t, stmt.Operations(), 1)
 				require.True(t, job.AllocatedHyperNodeDirty)
