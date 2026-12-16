@@ -54,15 +54,26 @@ func groupNodesByUtilization(nodeUtilizationList []*NodeUtilization, lowThreshol
 	return lowNodes, highNodes
 }
 
-// getNodeUtilization returns all node resource utilization list
+// getNodeUtilization returns nodes with both CPU and memory samples for the configured period.
 func getNodeUtilization() []*NodeUtilization {
 	nodeUtilizationList := make([]*NodeUtilization, 0)
 	for _, nodeInfo := range Session.Nodes {
+		// A node awaiting its first sample must not count as spare capacity.
+		usage := nodeInfo.ResourceUsage
+		if usage == nil {
+			continue
+		}
+		cpu, hasCPU := usage.CPUUsageAvg[MetricsPeriod]
+		memory, hasMemory := usage.MEMUsageAvg[MetricsPeriod]
+		if !hasCPU || !hasMemory {
+			continue
+		}
+
 		nodeUtilization := &NodeUtilization{
 			nodeInfo: nodeInfo.Node,
 			utilization: map[v1.ResourceName]float64{
-				v1.ResourceCPU:    nodeInfo.ResourceUsage.CPUUsageAvg[MetricsPeriod],
-				v1.ResourceMemory: nodeInfo.ResourceUsage.MEMUsageAvg[MetricsPeriod],
+				v1.ResourceCPU:    cpu,
+				v1.ResourceMemory: memory,
 			},
 			pods: nodeInfo.Pods(),
 		}
