@@ -532,3 +532,31 @@ func TestDecodeContainerDevicesRejectsInvalidUsage(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckNodeGPUSharingPredicateOversizedMemoryRequest covers a vgpu-memory
+// request that exceeds the int32 range used for device requests. The unit of
+// vgpu-memory is MB, so "3Gi" asks for more memory than any GPU provides and
+// the pod must stay unschedulable without touching the device ledger.
+func TestCheckNodeGPUSharingPredicateOversizedMemoryRequest(t *testing.T) {
+	VGPUEnable = true
+	defer func() { VGPUEnable = false }()
+
+	const (
+		gpuMemory     = 16384
+		memoryRequest = int64(3 * 1024 * 1024 * 1024)
+	)
+
+	gs := makeGPUDevices("node-1", 1, gpuMemory, 4)
+	pod := makeVGPUPod("worker", "default", "oversized", memoryRequest, false, "")
+
+	fit, devs, _, err := checkNodeGPUSharingPredicateAndScore(pod, gs, false, binpackPolicy)
+	if err == nil && fit {
+		t.Errorf("pod requesting %d MB on a %d MB GPU should not fit, got devices %v", memoryRequest, gpuMemory, devs)
+	}
+	if gs.Device[0].UsedMem != 0 {
+		t.Errorf("device used memory = %d, want 0", gs.Device[0].UsedMem)
+	}
+	if gs.Device[0].UsedNum != 0 {
+		t.Errorf("device used number = %d, want 0", gs.Device[0].UsedNum)
+	}
+}
