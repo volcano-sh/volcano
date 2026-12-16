@@ -149,8 +149,16 @@ func PrioritizeHyperNodes(candidateHyperNodes map[string][]*api.NodeInfo, subJob
 		return nil, err
 	}
 
-	// plugin scores of hyperNode.
-	for pluginName, scores := range mapScores {
+	// Sum plugin scores in a stable order. Floating-point addition is not
+	// associative; this also keeps single-domain scoring consistent with the
+	// full candidate scoring path.
+	pluginNames := make([]string, 0, len(mapScores))
+	for pluginName := range mapScores {
+		pluginNames = append(pluginNames, pluginName)
+	}
+	sort.Strings(pluginNames)
+	for _, pluginName := range pluginNames {
+		scores := mapScores[pluginName]
 		for hyperNode, score := range scores {
 			klog.V(5).InfoS("Add plugin score at hypeNode", "subJob", subJob.UID, "pluginName", pluginName, "hyperNodeName", hyperNode, "score", score)
 			hyperNodesScoreMap[hyperNode] += score

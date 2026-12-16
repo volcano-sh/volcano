@@ -415,8 +415,14 @@ func (nta *networkTopologyAwarePlugin) HyperNodeOrderFn(ssn *framework.Session, 
 
 func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob *api.SubJobInfo, hyperNodes map[string][]*api.NodeInfo) map[string]float64 {
 	tasksRequest := make(map[corev1.ResourceName]float64)
+	taskIDs := make([]api.TaskID, 0, len(subJob.Tasks))
+	for id := range subJob.Tasks {
+		taskIDs = append(taskIDs, id)
+	}
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	// currently, the subJob can only be fully scheduled (minAvailable == taskNum)
-	for _, task := range subJob.Tasks {
+	for _, id := range taskIDs {
+		task := subJob.Tasks[id]
 		for _, resourceName := range task.Resreq.ResourceNames() {
 			if _, ok := nta.weight.getBinPackWeight(resourceName); !ok {
 				continue
@@ -424,6 +430,11 @@ func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob 
 			tasksRequest[resourceName] += task.Resreq.Get(resourceName)
 		}
 	}
+	resourceNames := make([]corev1.ResourceName, 0, len(tasksRequest))
+	for name := range tasksRequest {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Slice(resourceNames, func(i, j int) bool { return resourceNames[i] < resourceNames[j] })
 
 	hyperNodeBinPackingScores := make(map[string]float64)
 	for hyperNode := range hyperNodes {
@@ -431,7 +442,8 @@ func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob 
 		totalWeight := 0
 		overused := false
 
-		for resourceName, request := range tasksRequest {
+		for _, resourceName := range resourceNames {
+			request := tasksRequest[resourceName]
 			weight, ok := nta.weight.getBinPackWeight(resourceName)
 			if !ok {
 				continue
