@@ -42,7 +42,7 @@ func (jt *jobtemplatecontroller) syncJobTemplate(jobTemplate *v1alpha1flow.JobTe
 		return err
 	}
 
-	if len(jobList) == 0 {
+	if len(jobList) == 0 && len(jobTemplate.Status.JobDependsOnList) == 0 {
 		return nil
 	}
 
