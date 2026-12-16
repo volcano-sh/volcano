@@ -1427,3 +1427,40 @@ func TestSetPodGroupAssignsTasksToSubGroupPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestJobInfo_DeleteAndUpdateTaskWithClonedStatus(t *testing.T) {
+	t.Run("UpdateTaskStatus with cloned task clears stale SubJob TaskStatusIndex", func(t *testing.T) {
+		pod := buildPod("ns", "p1", "", v1.PodPending, BuildResourceList("1", "1Gi"), nil, nil)
+		task := NewTaskInfo(pod)
+		job := NewJobInfo("ns/job-1", task)
+		subJob := job.SubJobs[job.TaskToSubJob[task.UID]]
+
+		// Simulate SaveOperations cloning task after Allocate, followed by Discard resetting stored task to Pending.
+		cloned := task.Clone()
+		cloned.Status = Allocated
+
+		job.UpdateTaskStatus(cloned, Allocated)
+
+		assert.Empty(t, job.TaskStatusIndex[Pending])
+		assert.Contains(t, job.TaskStatusIndex[Allocated], task.UID)
+		assert.Empty(t, subJob.TaskStatusIndex[Pending], "stale Pending entry must be removed from SubJobInfo.TaskStatusIndex")
+		assert.Contains(t, subJob.TaskStatusIndex[Allocated], task.UID)
+	})
+
+	t.Run("DeleteTaskInfo with cloned task clears stale SubJob TaskStatusIndex", func(t *testing.T) {
+		pod := buildPod("ns", "p1", "n1", v1.PodRunning, BuildResourceList("1", "1Gi"), nil, nil)
+		task := NewTaskInfo(pod)
+		job := NewJobInfo("ns/job-2", task)
+		subJob := job.SubJobs[job.TaskToSubJob[task.UID]]
+
+		cloned := task.Clone()
+		cloned.Status = Releasing
+
+		job.DeleteTaskInfo(cloned)
+
+		assert.Empty(t, job.Tasks)
+		assert.Empty(t, job.TaskStatusIndex)
+		assert.Empty(t, subJob.Tasks)
+		assert.Empty(t, subJob.TaskStatusIndex, "stale Running entry must be removed from SubJobInfo.TaskStatusIndex")
+	})
+}
