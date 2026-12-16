@@ -43,6 +43,7 @@ import (
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	schedulingapi "volcano.sh/volcano/pkg/scheduler/api"
@@ -2334,4 +2335,82 @@ func TestPodEventsInvalidatePlacementWithoutRecomputing(t *testing.T) {
 	}
 	assert.Greater(t, job.TaskPlacementGeneration, generation)
 	assert.Equal(t, "persisted", job.AllocatedHyperNode, "Session reconciliation owns clearing stale placement")
+}
+
+func TestUpdatePodClearsSchGatedWhenGatesRemoved(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodSchedulingReadiness, true)
+
+	sc := newMockSchedulerCache("volcano")
+	gatedPod := buildPod("ns", "p-gated", "", v1.PodPending, schedulingapi.BuildResourceList("1", "1Gi"), nil, nil)
+	gatedPod.Annotations = map[string]string{schedulingv1.KubeGroupNameAnnotationKey: "pg1"}
+	gatedPod.Spec.SchedulerName = "volcano"
+	gatedPod.Spec.SchedulingGates = []v1.PodSchedulingGate{{Name: "example.com/gate"}}
+
+	if err := sc.addPod(gatedPod); err != nil {
+		t.Fatal(err)
+	}
+
+	initialTask := schedulingapi.NewTaskInfo(gatedPod)
+	assert.True(t, initialTask.SchGated, "gated pod should start with SchGated=true")
+	jobID := schedulingapi.JobID("ns/pg1")
+	job := sc.Jobs[jobID]
+	require.NotNil(t, job)
+	assert.True(t, job.Tasks[initialTask.UID].SchGated)
+
+	ungatedPod := gatedPod.DeepCopy()
+	ungatedPod.Spec.SchedulingGates = nil
+
+	if err := sc.updatePod(gatedPod, ungatedPod); err != nil {
+		t.Fatal(err)
+	}
+
+	updatedJob := sc.Jobs[jobID]
+	require.NotNil(t, updatedJob)
+	updatedTask := updatedJob.Tasks[initialTask.UID]
+	require.NotNil(t, updatedTask)
+	assert.False(t, updatedTask.SchGated, "removing scheduling gates must clear SchGated on cached task")
+}
+
+func TestSyncTaskDoesNotOverwriteNewerPodWithStaleResourceVersion(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodSchedulingReadiness, true)
+
+	sc := newMockSchedulerCache("volcano")
+
+	stalePod := buildPod("ns", "p-race", "", v1.PodPending, schedulingapi.BuildResourceList("1", "1Gi"), nil, nil)
+	stalePod.UID = types.UID("uid-p-race")
+	stalePod.ResourceVersion = "41287031"
+	stalePod.Annotations = map[string]string{schedulingv1.KubeGroupNameAnnotationKey: "pg1"}
+	stalePod.Spec.SchedulerName = "volcano"
+	stalePod.Spec.SchedulingGates = []v1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+
+	// Put the stale Pod into the fake kubeClient as if syncTask's Get read an older revision.
+	_, err := sc.kubeClient.CoreV1().Pods("ns").Create(context.TODO(), stalePod.DeepCopy(), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Simulate that the informer already processed a newer update (RV 41287039, gates removed).
+	newerPod := stalePod.DeepCopy()
+	newerPod.ResourceVersion = "41287039"
+	newerPod.Spec.SchedulingGates = nil
+
+	if err := sc.addPod(newerPod); err != nil {
+		t.Fatal(err)
+	}
+
+	jobID := schedulingapi.JobID("ns/pg1")
+	job := sc.Jobs[jobID]
+	require.NotNil(t, job)
+	cachedBefore := job.Tasks[schedulingapi.TaskID(newerPod.UID)]
+	require.NotNil(t, cachedBefore)
+	require.Equal(t, "41287039", cachedBefore.Pod.ResourceVersion)
+	require.False(t, cachedBefore.SchGated)
+
+	oldTask := schedulingapi.NewTaskInfo(stalePod)
+	if err := sc.syncTask(oldTask); err != nil {
+		t.Fatal(err)
+	}
+
+	cachedAfter := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(newerPod.UID)]
+	require.NotNil(t, cachedAfter)
+	assert.Equal(t, "41287039", cachedAfter.Pod.ResourceVersion, "syncTask must not overwrite a newer cached Pod with a stale ResourceVersion")
+	assert.False(t, cachedAfter.SchGated, "syncTask must not restore SchGated=true from a stale Pod revision")
 }
