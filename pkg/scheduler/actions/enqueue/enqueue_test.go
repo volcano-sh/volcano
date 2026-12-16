@@ -121,6 +121,43 @@ func TestEnqueue(t *testing.T) {
 				"c1/pg1": scheduling.PodGroupPending,
 			},
 		},
+		{
+			Name: "closed queue rejects pending podgroup even when MinResources is nil",
+			PodGroups: []*schedulingv1.PodGroup{
+				util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupPending),
+			},
+			Queues: []*schedulingv1.Queue{
+				util.BuildQueueWithState("c1", 1, api.BuildResourceList("4", "4G"), schedulingv1.QueueStateClosed),
+			},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"c1/pg1": scheduling.PodGroupPending,
+			},
+		},
+		{
+			Name: "closed queue rejects pending podgroup with MinResources set",
+			PodGroups: []*schedulingv1.PodGroup{
+				util.BuildPodGroupWithMinResources("pg1", "c1", "c1", 1,
+					nil, api.BuildResourceList("1", "1G"), schedulingv1.PodGroupPending),
+			},
+			Queues: []*schedulingv1.Queue{
+				util.BuildQueueWithState("c1", 1, api.BuildResourceList("4", "4G"), schedulingv1.QueueStateClosed),
+			},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"c1/pg1": scheduling.PodGroupPending,
+			},
+		},
+		{
+			Name: "open queue still enqueues best-effort podgroup with nil MinResources",
+			PodGroups: []*schedulingv1.PodGroup{
+				util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupPending),
+			},
+			Queues: []*schedulingv1.Queue{
+				util.BuildQueueWithState("c1", 1, api.BuildResourceList("4", "4G"), schedulingv1.QueueStateOpen),
+			},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"c1/pg1": scheduling.PodGroupInqueue,
+			},
+		},
 	}
 
 	trueValue := true
