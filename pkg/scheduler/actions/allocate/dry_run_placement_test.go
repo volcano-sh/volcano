@@ -17,6 +17,7 @@ limitations under the License.
 package allocate
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -123,6 +124,47 @@ func TestAllocateResourcesForTasks_RestoresPlacementWhenPartialAllocNotPipelined
 	if env.job.AllocatedHyperNodeDirty {
 		t.Fatal("rolled back allocations must not invalidate unchanged placement")
 	}
+}
+
+func TestAllocateResourcesForTasks_ReportsDiscardFailure(t *testing.T) {
+	env := newDryRunPlacementEnv(t, dryRunEnvOptions{
+		nodeCPU: map[string]string{"node-a": "8"},
+		tasks: []dryRunTaskSpec{
+			{name: "p1", cpu: "4", mem: "4G", role: "worker"},
+			{name: "p2", cpu: "4", mem: "4G", role: "worker"},
+			{name: "p3", cpu: "4", mem: "4G", role: "worker"},
+		},
+		minMember: 3, subGroupSize: 3,
+	})
+	cleanupErr := errors.New("device cleanup failed")
+	env.ssn.AddEventHandler(&framework.EventHandler{DeallocateFunc: func(event *framework.Event) {
+		event.Err = cleanupErr
+	}})
+
+	stmt, err := env.action().allocateResourcesForTasks(env.subJob, env.pendingTasks(), "sn-a")
+	require.Nil(t, stmt)
+	require.ErrorIs(t, err, cleanupErr)
+	require.Empty(t, env.subJob.AllocatedHyperNode)
+	require.Empty(t, env.job.AllocatedHyperNode)
+}
+
+func TestAllocateForSubJob_ReportsTrialDiscardFailure(t *testing.T) {
+	env := newDryRunPlacementEnv(t, dryRunEnvOptions{
+		nodeCPU:         map[string]string{"node-a": "8", "node-b": "8"},
+		tasks:           []dryRunTaskSpec{{name: "p1", cpu: "4", mem: "4G"}},
+		minMember:       1,
+		subJobGradients: [][]string{{"sn-a", "sn-b"}},
+	})
+	cleanupErr := errors.New("device cleanup failed")
+	env.ssn.AddEventHandler(&framework.EventHandler{DeallocateFunc: func(event *framework.Event) {
+		event.Err = cleanupErr
+	}})
+
+	stmt, _, err := env.action().allocateForSubJob(env.subJob, &SubJobWorksheet{tasks: env.pendingTasks()}, env.ssn.HyperNodes["root"], "")
+	require.Nil(t, stmt)
+	require.ErrorIs(t, err, cleanupErr)
+	require.Empty(t, env.subJob.AllocatedHyperNode)
+	require.Empty(t, env.job.AllocatedHyperNode)
 }
 
 // TestAllocateResourcesForTasks_KeepsPlacementWhenSubJobPipelined verifies placement is kept
