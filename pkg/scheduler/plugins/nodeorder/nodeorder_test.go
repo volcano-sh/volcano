@@ -40,6 +40,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
+	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 	"volcano.sh/volcano/pkg/scheduler/uthelper"
 	"volcano.sh/volcano/pkg/scheduler/util"
@@ -61,12 +62,16 @@ type nodeOrderTestCase struct {
 	PodAffinityWeight       int
 	PodTopologySpreadWeight int
 	ImageLocalityWeight     int
+	// EnablePredicates adds the predicates plugin, which records Pods placed
+	// earlier in the Session on the NodeInfos that nodeorder scores.
+	EnablePredicates bool
 }
 
 func TestNodeOrderPlugin(t *testing.T) {
 	plugins := map[string]framework.PluginBuilder{
-		PluginName:      New,
-		gang.PluginName: gang.New,
+		PluginName:            New,
+		gang.PluginName:       gang.New,
+		predicates.PluginName: predicates.New,
 	}
 
 	tests := []nodeOrderTestCase{
@@ -304,36 +309,82 @@ func TestNodeOrderPlugin(t *testing.T) {
 			},
 			PodTopologySpreadWeight: 10,
 		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name: "preferred anti-affinity of a pod placed earlier in the session",
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg1", "c1", "c1", 2, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					// p1 is placed first and prefers not to share a host with role=target.
+					util.BuildPodWithAffinity("c1", "p1", "", v1.PodPending, api.BuildResourceList("1", "1G"), "pg1", make(map[string]string), map[string]string{"kubernetes.io/hostname": "n1"}, &v1.Affinity{
+						PodAntiAffinity: &v1.PodAntiAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []v1.WeightedPodAffinityTerm{
+								{
+									Weight: 100,
+									PodAffinityTerm: v1.PodAffinityTerm{
+										LabelSelector: &metav1.LabelSelector{
+											MatchLabels: map[string]string{"role": "target"},
+										},
+										TopologyKey: "kubernetes.io/hostname",
+									},
+								},
+							},
+						},
+					}),
+					// p2 declares no affinity terms of its own.
+					util.BuildPod("c1", "p2", "", v1.PodPending, api.BuildResourceList("1", "1G"), "pg1", map[string]string{"role": "target"}, make(map[string]string)),
+				},
+				Nodes: []*v1.Node{
+					util.BuildNode("n1", api.BuildResourceList("4", "4Gi", []api.ScalarResource{{Name: "pods", Value: "10"}}...), map[string]string{"kubernetes.io/hostname": "n1"}),
+					util.BuildNode("n2", api.BuildResourceList("4", "4Gi", []api.ScalarResource{{Name: "pods", Value: "10"}}...), map[string]string{"kubernetes.io/hostname": "n2"}),
+				},
+				Queues: []*schedulingv1.Queue{
+					util.BuildQueue("c1", 1, nil),
+				},
+				ExpectBindsNum: 2,
+				ExpectBindMap: map[string]string{
+					"c1/p1": "n1",
+					"c1/p2": "n2", // p1's preference outweighs MostRequested, which favors n1 once p1 is placed.
+				},
+			},
+			MostRequestedWeight: 1,
+			PodAffinityWeight:   10,
+			EnablePredicates:    true,
+		},
 	}
 
 	trueValue := true
 
 	for i, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
-			tiers := []conf.Tier{
+			pluginOptions := []conf.PluginOption{
 				{
-					Plugins: []conf.PluginOption{
-						{
-							Name:            gang.PluginName,
-							EnabledJobReady: &trueValue,
-						},
-						{
-							Name:             PluginName,
-							EnabledNodeOrder: &trueValue,
-							Arguments: framework.Arguments{
-								LeastRequestedWeight:    test.LeastRequestedWeight,
-								MostRequestedWeight:     test.MostRequestedWeight,
-								BalancedResourceWeight:  test.BalancedResourceWeight,
-								NodeAffinityWeight:      test.NodeAffinityWeight,
-								TaintTolerationWeight:   test.TaintTolerationWeight,
-								PodAffinityWeight:       test.PodAffinityWeight,
-								PodTopologySpreadWeight: test.PodTopologySpreadWeight,
-								ImageLocalityWeight:     test.ImageLocalityWeight,
-							},
-						},
-					},
+					Name:            gang.PluginName,
+					EnabledJobReady: &trueValue,
 				},
 			}
+			if test.EnablePredicates {
+				pluginOptions = append(pluginOptions, conf.PluginOption{
+					Name:             predicates.PluginName,
+					EnabledPredicate: &trueValue,
+				})
+			}
+			pluginOptions = append(pluginOptions, conf.PluginOption{
+				Name:             PluginName,
+				EnabledNodeOrder: &trueValue,
+				Arguments: framework.Arguments{
+					LeastRequestedWeight:    test.LeastRequestedWeight,
+					MostRequestedWeight:     test.MostRequestedWeight,
+					BalancedResourceWeight:  test.BalancedResourceWeight,
+					NodeAffinityWeight:      test.NodeAffinityWeight,
+					TaintTolerationWeight:   test.TaintTolerationWeight,
+					PodAffinityWeight:       test.PodAffinityWeight,
+					PodTopologySpreadWeight: test.PodTopologySpreadWeight,
+					ImageLocalityWeight:     test.ImageLocalityWeight,
+				},
+			})
+			tiers := []conf.Tier{{Plugins: pluginOptions}}
 
 			test.Plugins = plugins
 			test.RegisterSession(tiers, nil)
@@ -345,6 +396,137 @@ func TestNodeOrderPlugin(t *testing.T) {
 			if err := test.CheckAll(i); err != nil {
 				t.Fatal(err)
 			}
+		})
+	}
+}
+
+func TestInSessionPreferredAntiAffinityScores(t *testing.T) {
+	tests := []struct {
+		name     string
+		pipeline bool
+		evict    bool
+	}{
+		{name: "allocate and discard"},
+		{name: "pipeline and discard", pipeline: true},
+		{name: "evict and restore", evict: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			nodeResources := api.BuildResourceList("4", "4Gi", api.ScalarResource{Name: "pods", Value: "10"})
+			ownerNode := util.BuildNode("n1", nodeResources, map[string]string{v1.LabelHostname: "n1"})
+			otherNode := util.BuildNode("n2", nodeResources, map[string]string{v1.LabelHostname: "n2"})
+			owner := util.BuildPod("c1", "owner", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
+			owner.Spec.Affinity = &v1.Affinity{PodAntiAffinity: &v1.PodAntiAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []v1.WeightedPodAffinityTerm{{
+					Weight: 100,
+					PodAffinityTerm: v1.PodAffinityTerm{
+						LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "target"}},
+						TopologyKey:   v1.LabelHostname,
+					},
+				}},
+			}}
+			if test.evict {
+				owner.Spec.NodeName = ownerNode.Name
+				owner.Status.Phase = v1.PodRunning
+			}
+			// The target declares no affinity terms, so InterPodAffinity only
+			// sees the owner's preference through the affinity-node list.
+			target := util.BuildPod("c1", "target", "", v1.PodPending, api.BuildResourceList("1", "1Gi"), "pg1", map[string]string{"role": "target"}, nil)
+
+			trueValue := true
+			var plugin *NodeOrderPlugin
+			env := uthelper.TestCommonStruct{
+				Plugins: map[string]framework.PluginBuilder{
+					predicates.PluginName: predicates.New,
+					PluginName: func(args framework.Arguments) framework.Plugin {
+						plugin = New(args).(*NodeOrderPlugin)
+						return plugin
+					},
+				},
+				Pods:      []*v1.Pod{owner, target},
+				Nodes:     []*v1.Node{ownerNode, otherNode},
+				PodGroups: []*schedulingv1.PodGroup{util.BuildPodGroup("pg1", "c1", "c1", 2, nil, schedulingv1.PodGroupInqueue)},
+				Queues:    []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+			}
+			tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: predicates.PluginName, EnabledPredicate: &trueValue},
+				{
+					Name:             PluginName,
+					EnabledNodeOrder: &trueValue,
+					// Score with InterPodAffinity only.
+					Arguments: framework.Arguments{
+						LeastRequestedWeight:    0,
+						MostRequestedWeight:     0,
+						BalancedResourceWeight:  0,
+						NodeAffinityWeight:      0,
+						TaintTolerationWeight:   0,
+						PodAffinityWeight:       10,
+						PodTopologySpreadWeight: 0,
+						ImageLocalityWeight:     0,
+					},
+				},
+			}}}
+			ssn := env.RegisterSession(tiers, nil)
+			defer env.Close()
+
+			job := ssn.Jobs["c1/pg1"]
+			if job == nil {
+				t.Fatal("expected job c1/pg1 in session")
+			}
+			ownerTask, targetTask := job.Tasks[api.TaskID(owner.UID)], job.Tasks[api.TaskID(target.UID)]
+			if ownerTask == nil || targetTask == nil {
+				t.Fatal("expected owner and target tasks in job c1/pg1")
+			}
+
+			checkAffinityScoring := func(ownerPlaced bool) {
+				t.Helper()
+				affinityNodes, err := plugin.Handle.SnapshotSharedLister().NodeInfos().HavePodsWithAffinityList()
+				if err != nil {
+					t.Fatalf("HavePodsWithAffinityList failed: %v", err)
+				}
+				if ownerPlaced && (len(affinityNodes) != 1 || affinityNodes[0].Node().Name != ownerNode.Name) {
+					t.Errorf("with the owner on %s, expected only %s in the affinity node list, got %d nodes", ownerNode.Name, ownerNode.Name, len(affinityNodes))
+				}
+				if !ownerPlaced && len(affinityNodes) != 0 {
+					t.Errorf("without the owner placed, expected an empty affinity node list, got %d nodes", len(affinityNodes))
+				}
+
+				scores, err := ssn.BatchNodeOrderFn(targetTask, []*api.NodeInfo{ssn.Nodes[ownerNode.Name], ssn.Nodes[otherNode.Name]})
+				if err != nil {
+					t.Fatalf("BatchNodeOrderFn failed: %v", err)
+				}
+				ownerScore, otherScore := scores[ownerNode.Name], scores[otherNode.Name]
+				if ownerPlaced && otherScore <= ownerScore {
+					t.Errorf("with the owner on %s, expected %s to score higher, got scores %v", ownerNode.Name, otherNode.Name, scores)
+				}
+				if !ownerPlaced && otherScore != ownerScore {
+					t.Errorf("without the owner placed, expected equal scores, got %v", scores)
+				}
+			}
+
+			checkAffinityScoring(test.evict)
+			stmt := framework.NewStatement(ssn)
+			switch {
+			case test.evict:
+				stmt.Evict(ownerTask, "test restore")
+			case test.pipeline:
+				if err := ssn.PrePredicateFn(ownerTask); err != nil {
+					t.Fatalf("PrePredicateFn failed: %v", err)
+				}
+				if err := stmt.Pipeline(ownerTask, ownerNode.Name, false); err != nil {
+					t.Fatalf("Pipeline failed: %v", err)
+				}
+			default:
+				if err := ssn.PrePredicateFn(ownerTask); err != nil {
+					t.Fatalf("PrePredicateFn failed: %v", err)
+				}
+				if err := stmt.Allocate(ownerTask, ssn.Nodes[ownerNode.Name]); err != nil {
+					t.Fatalf("Allocate failed: %v", err)
+				}
+			}
+			checkAffinityScoring(!test.evict)
+			stmt.Discard()
+			checkAffinityScoring(test.evict)
 		})
 	}
 }

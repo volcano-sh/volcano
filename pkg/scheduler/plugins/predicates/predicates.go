@@ -224,35 +224,40 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				klog.Errorf("Failed to get node %s info from cache", nodeName)
 				return
 			}
-			// run reserve plugins
-			pp.runReservePlugins(ssn, event)
-			if event.Err != nil {
-				return
-			}
-			//predicate gpu sharing
-			for _, val := range api.RegisteredDevices {
-				if devices, ok := nodeInfo.Others[val].(api.Devices); ok {
-					if api.IsNilDevice(devices) {
-						continue
-					}
-					if !devices.HasDeviceRequest(pod) {
-						continue
-					}
+			if !event.Restore {
+				// run reserve plugins
+				pp.runReservePlugins(ssn, event)
+				if event.Err != nil {
+					return
+				}
+				//predicate gpu sharing
+				for _, val := range api.RegisteredDevices {
+					if devices, ok := nodeInfo.Others[val].(api.Devices); ok {
+						if api.IsNilDevice(devices) {
+							continue
+						}
+						if !devices.HasDeviceRequest(pod) {
+							continue
+						}
 
-					err := devices.Allocate(ssn.KubeClient(), pod)
-					if err != nil {
-						klog.Errorf("AllocateToPod failed %s", err.Error())
-						event.Err = err
-						return
+						err := devices.Allocate(ssn.KubeClient(), pod)
+						if err != nil {
+							klog.Errorf("AllocateToPod failed %s", err.Error())
+							event.Err = err
+							return
+						}
+					} else {
+						klog.Warningf("Devices %s assertion conversion failed, skip", val)
 					}
-				} else {
-					klog.Warningf("Devices %s assertion conversion failed, skip", val)
 				}
 			}
 			// ignore this err since apiserver doesn't properly validate affinity terms
 			// and we can't fix the validation for backwards compatibility.
 			podInfo, _ := k8sframework.NewPodInfo(pod)
 			node.AddPodInfo(podInfo)
+			if snapshot, ok := pp.Handle.SnapshotSharedLister().(*k8s.Snapshot); ok {
+				snapshot.UpdateNodeAffinityLists(nodeName)
+			}
 			klog.V(4).Infof("predicates, update pod %s/%s allocate to node [%s]", pod.Namespace, pod.Name, nodeName)
 		},
 		DeallocateFunc: func(event *framework.Event) {
@@ -298,6 +303,9 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			if err = node.RemovePod(klog.FromContext(context.TODO()), pod); err != nil {
 				klog.Errorf("predicates, remove pod %s/%s from node [%s] error: %v", pod.Namespace, pod.Name, nodeName, err)
 				return
+			}
+			if snapshot, ok := pp.Handle.SnapshotSharedLister().(*k8s.Snapshot); ok {
+				snapshot.UpdateNodeAffinityLists(nodeName)
 			}
 			klog.V(4).Infof("predicates, update pod %s/%s deallocate from node [%s]", pod.Namespace, pod.Name, nodeName)
 		},
