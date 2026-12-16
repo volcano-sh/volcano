@@ -67,7 +67,8 @@ func (sc *ShardingController) initNodeIndices() {
 	}
 }
 
-// listPodsOnNode lists all active pods on a node
+// listPodsOnNode lists active pods from the informer cache. The returned pods
+// are read-only.
 func (sc *ShardingController) listPodsOnNode(nodeName string) ([]*corev1.Pod, error) {
 	// Use the node index to get pods
 	// This is more efficient than listing all pods
@@ -94,9 +95,7 @@ func (sc *ShardingController) listPodsOnNode(nodeName string) ([]*corev1.Pod, er
 			continue
 		}
 
-		// Create a copy to avoid cache modification
-		podCopy := pod.DeepCopy()
-		activePods = append(activePods, podCopy)
+		activePods = append(activePods, pod)
 	}
 
 	return activePods, nil
