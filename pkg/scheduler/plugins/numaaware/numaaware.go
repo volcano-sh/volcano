@@ -36,6 +36,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/policy"
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/provider/cpumanager"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/hintutil"
 )
 
 const (
@@ -80,6 +81,7 @@ func calculateWeight(args framework.Arguments) int {
 }
 
 func (pp *numaPlugin) OnSessionOpen(ssn *framework.Session) {
+	ssn.AddHintProvider(pp.Name(), hintutil.NewResourceProvider())
 	weight := calculateWeight(pp.pluginArguments)
 	numaNodes := api.GenerateNumaNodes(ssn.Nodes)
 	pp.nodeResSets = api.GenerateNodeResNumaSets(ssn.Nodes)

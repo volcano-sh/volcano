@@ -24,7 +24,10 @@ limitations under the License.
 package hintutil
 
 import (
+	"context"
+
 	v1 "k8s.io/api/core/v1"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 
@@ -191,6 +194,91 @@ func NodeHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newOb
 	// Sufficiency is deliberately left to the next scheduling session; hints
 	// only establish that the event could improve a relevant dimension.
 	if AllocatableGrewForRequest(request, oldAllocatable, newAllocatable) {
+		return unschedulable.HintWakeup, nil
+	}
+	return unschedulable.HintSkip, nil
+}
+
+// ResourceProvider is the conservative QueueingHint set for plugins whose
+// decisions depend on node resources or on demand released by Pods and
+// PodGroups. It deliberately wakes on any release that touches a requested
+// dimension; the next scheduling session still recomputes the full decision.
+type ResourceProvider struct{}
+
+var _ unschedulable.HintProvider = (*ResourceProvider)(nil)
+
+// NewResourceProvider returns the shared provider for resource-based plugins.
+func NewResourceProvider() *ResourceProvider {
+	return &ResourceProvider{}
+}
+
+// EventsToRegister implements unschedulable.HintProvider.
+func (p *ResourceProvider) EventsToRegister(_ context.Context) ([]unschedulable.EventWithHint, error) {
+	return []unschedulable.EventWithHint{
+		{Event: fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Add | fwk.UpdateNodeAllocatable}, HintFn: NodeHint},
+		{Event: fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Delete | fwk.UpdatePodScaleDown}, HintFn: PodHint},
+		{Event: fwk.ClusterEvent{Resource: unschedulable.PodGroupEvent, ActionType: fwk.Update | fwk.Delete}, HintFn: PodGroupHint},
+	}, nil
+}
+
+// PodHint wakes a rejected Job when a deleted or scaled-down Pod releases a
+// resource dimension the Job requests.
+func PodHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
+	oldPod, ok := oldObj.(*v1.Pod)
+	if !ok || oldPod == nil {
+		return unschedulable.HintWakeup, nil
+	}
+	request, complete := RejectedRequest(job, rejection)
+	if !complete {
+		return unschedulable.HintWakeup, nil
+	}
+	if request.IsEmpty() {
+		return unschedulable.HintSkip, nil
+	}
+	oldUsage := api.GetPodResourceRequest(oldPod)
+	newUsage := api.EmptyResource()
+	if newPod, ok := newObj.(*v1.Pod); ok && newPod != nil {
+		newUsage = api.GetPodResourceRequest(newPod)
+	}
+	if UsageReleasedForRequest(request, oldUsage, newUsage) {
+		return unschedulable.HintWakeup, nil
+	}
+	return unschedulable.HintSkip, nil
+}
+
+// PodGroupHint wakes a rejected Job when a PodGroup stops consuming quota in a
+// dimension the Job requests.
+func PodGroupHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
+	oldPg, ok := oldObj.(*api.PodGroup)
+	if !ok || oldPg == nil {
+		return unschedulable.HintWakeup, nil
+	}
+	if !PodGroupConsumesQuota(oldPg.Status.Phase) {
+		return unschedulable.HintSkip, nil
+	}
+	released := newObj == nil
+	if !released {
+		newPg, ok := newObj.(*api.PodGroup)
+		if !ok || newPg == nil {
+			return unschedulable.HintWakeup, nil
+		}
+		released = PodGroupReleasedQuota(oldPg, newPg)
+	}
+	if !released {
+		return unschedulable.HintSkip, nil
+	}
+	request, complete := RejectedRequest(job, rejection)
+	if !complete {
+		return unschedulable.HintWakeup, nil
+	}
+	if request.IsEmpty() {
+		return unschedulable.HintSkip, nil
+	}
+	demand := api.EmptyResource()
+	if oldPg.Spec.MinResources != nil {
+		demand = api.NewResource(*oldPg.Spec.MinResources)
+	}
+	if demand.IsEmpty() || UsageReleasedForRequest(request, demand, api.EmptyResource()) {
 		return unschedulable.HintWakeup, nil
 	}
 	return unschedulable.HintSkip, nil
