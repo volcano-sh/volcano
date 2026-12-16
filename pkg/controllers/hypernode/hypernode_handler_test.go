@@ -25,14 +25,18 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"time"
+
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	vcclientsetfake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
 	vcinformer "volcano.sh/apis/pkg/client/informers/externalversions"
+	"volcano.sh/volcano/pkg/controllers/framework"
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
 
@@ -359,4 +363,183 @@ func getNodes() []*v1.Node {
 		},
 	}
 	return nodes
+}
+
+func drainQueue(q workqueue.TypedRateLimitingInterface[string]) []string {
+	var keys []string
+	for q.Len() > 0 {
+		key, shutdown := q.Get()
+		if shutdown {
+			break
+		}
+		keys = append(keys, key)
+		q.Done(key)
+	}
+	return keys
+}
+
+func setupNodeHandlerTestHyperNodes(t *testing.T, controller *hyperNodeController) {
+	t.Helper()
+	hyperNodes := []*topologyv1alpha1.HyperNode{
+		api.BuildHyperNode("hn-label-east", 0, []api.MemberConfig{
+			{Type: topologyv1alpha1.MemberTypeNode, Selector: "label", LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
+		}),
+		api.BuildHyperNode("hn-label-west", 0, []api.MemberConfig{
+			{Type: topologyv1alpha1.MemberTypeNode, Selector: "label", LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"zone": "west"}}},
+		}),
+		api.BuildHyperNode("hn-regex-gpu", 0, []api.MemberConfig{
+			{Name: "^gpu-[0-9]+$", Type: topologyv1alpha1.MemberTypeNode, Selector: "regex"},
+		}),
+		api.BuildHyperNode("hn-exact", 0, []api.MemberConfig{
+			{Name: "gpu-1", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+		}),
+	}
+	indexer := controller.hyperNodeInformer.Informer().GetIndexer()
+	for _, hn := range hyperNodes {
+		assert.NoError(t, indexer.Add(hn))
+	}
+}
+
+func TestAddNode(t *testing.T) {
+	controller, _, _ := newFakeHyperNodeController()
+	setupNodeHandlerTestHyperNodes(t, controller)
+
+	controller.addNode(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-1",
+			Labels: map[string]string{"zone": "east"},
+		},
+	})
+	assert.ElementsMatch(t, []string{"hn-label-east", "hn-regex-gpu"}, drainQueue(controller.hyperNodeQueue))
+
+	// Non-Node object should be ignored
+	controller.addNode(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod"}})
+	assert.Equal(t, 0, controller.hyperNodeQueue.Len())
+}
+
+func TestUpdateNode(t *testing.T) {
+	controller, _, _ := newFakeHyperNodeController()
+	setupNodeHandlerTestHyperNodes(t, controller)
+
+	// Unchanged labels should not enqueue any HyperNode
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-1",
+			Labels: map[string]string{"zone": "east"},
+		},
+	}
+	controller.updateNode(node, node.DeepCopy())
+	assert.Equal(t, 0, controller.hyperNodeQueue.Len())
+
+	// Unrelated label change that preserves match should not enqueue
+	updatedSameMatch := node.DeepCopy()
+	updatedSameMatch.Labels["extra"] = "true"
+	controller.updateNode(node, updatedSameMatch)
+	assert.Equal(t, 0, controller.hyperNodeQueue.Len())
+
+	// Relabelling from east to west should enqueue both east and west HyperNodes, but not regex
+	updatedWest := node.DeepCopy()
+	updatedWest.Labels = map[string]string{"zone": "west"}
+	controller.updateNode(node, updatedWest)
+	assert.ElementsMatch(t, []string{"hn-label-east", "hn-label-west"}, drainQueue(controller.hyperNodeQueue))
+
+	// Invalid objects should be ignored
+	controller.updateNode(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod"}}, node)
+	controller.updateNode(node, &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod"}})
+	assert.Equal(t, 0, controller.hyperNodeQueue.Len())
+}
+
+func TestDeleteNode(t *testing.T) {
+	controller, _, _ := newFakeHyperNodeController()
+	setupNodeHandlerTestHyperNodes(t, controller)
+
+	controller.deleteNode(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-1",
+			Labels: map[string]string{"zone": "east"},
+		},
+	})
+	assert.ElementsMatch(t, []string{"hn-label-east", "hn-regex-gpu"}, drainQueue(controller.hyperNodeQueue))
+
+	// Tombstone should be unwrapped properly
+	controller.deleteNode(cache.DeletedFinalStateUnknown{
+		Key: "gpu-2",
+		Obj: &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-2"}},
+	})
+	assert.ElementsMatch(t, []string{"hn-regex-gpu"}, drainQueue(controller.hyperNodeQueue))
+
+	// Invalid objects should be ignored
+	controller.deleteNode(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod"}})
+	controller.deleteNode(cache.DeletedFinalStateUnknown{
+		Key: "pod",
+		Obj: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod"}},
+	})
+	assert.Equal(t, 0, controller.hyperNodeQueue.Len())
+}
+
+func TestNodeEventsUpdateHyperNodeNodeCount(t *testing.T) {
+	vcClient := vcclientsetfake.NewSimpleClientset()
+	kubeClient := fake.NewSimpleClientset()
+	vcInformerFactory := vcinformer.NewSharedInformerFactory(vcClient, 0)
+	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+	hnLabel := api.BuildHyperNode("hn-label", 0, []api.MemberConfig{
+		{Type: topologyv1alpha1.MemberTypeNode, Selector: "label", LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
+	})
+	hnRegex := api.BuildHyperNode("hn-regex", 0, []api.MemberConfig{
+		{Name: "^worker-[0-9]+$", Type: topologyv1alpha1.MemberTypeNode, Selector: "regex"},
+	})
+	_, err := vcClient.TopologyV1alpha1().HyperNodes().Create(context.Background(), hnLabel, metav1.CreateOptions{})
+	assert.NoError(t, err)
+	_, err = vcClient.TopologyV1alpha1().HyperNodes().Create(context.Background(), hnRegex, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	controller := NewController().(*hyperNodeController)
+	err = controller.Initialize(&framework.ControllerOption{
+		VolcanoClient:           vcClient,
+		KubeClient:              kubeClient,
+		VCSharedInformerFactory: vcInformerFactory,
+		SharedInformerFactory:   kubeInformerFactory,
+	})
+	assert.NoError(t, err)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	go controller.Run(stopCh)
+
+	<-controller.CacheSyncSucceeded()
+
+	assertNodeCount := func(name string, expected int64) {
+		t.Helper()
+		assert.Eventually(t, func() bool {
+			hn, err := vcClient.TopologyV1alpha1().HyperNodes().Get(context.Background(), name, metav1.GetOptions{})
+			return err == nil && hn.Status.NodeCount == expected
+		}, 3*time.Second, 20*time.Millisecond, "expected HyperNode %s nodeCount=%d", name, expected)
+	}
+
+	// 1. Add a matching node
+	node1 := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "worker-1",
+			Labels: map[string]string{"zone": "east"},
+		},
+	}
+	_, err = kubeClient.CoreV1().Nodes().Create(context.Background(), node1, metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assertNodeCount("hn-label", 1)
+	assertNodeCount("hn-regex", 1)
+
+	// 2. Relabel the node so it no longer matches hn-label
+	node1Updated := node1.DeepCopy()
+	node1Updated.Labels["zone"] = "west"
+	_, err = kubeClient.CoreV1().Nodes().Update(context.Background(), node1Updated, metav1.UpdateOptions{})
+	assert.NoError(t, err)
+	assertNodeCount("hn-label", 0)
+	assertNodeCount("hn-regex", 1)
+
+	// 3. Delete the node
+	err = kubeClient.CoreV1().Nodes().Delete(context.Background(), "worker-1", metav1.DeleteOptions{})
+	assert.NoError(t, err)
+	assertNodeCount("hn-label", 0)
+	assertNodeCount("hn-regex", 0)
 }
