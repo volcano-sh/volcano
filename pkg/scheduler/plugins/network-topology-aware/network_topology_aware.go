@@ -21,6 +21,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -29,6 +30,7 @@ import (
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/metrics"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -74,6 +76,8 @@ type networkTopologyAwarePlugin struct {
 	maxHyperNodesForEviction int
 	// hyperNodeResourceCache stores the resource status of hypernodes to avoid repeated calculation: hypernode -> resourceStatus
 	hyperNodeResourceCache map[string]*resourceStatus
+	memberAllocateVisits   atomic.Int64
+	memberDeallocateVisits atomic.Int64
 }
 
 type priorityWeight struct {
@@ -355,29 +359,29 @@ func (nta *networkTopologyAwarePlugin) OnSessionOpen(ssn *framework.Session) {
 		AllocateFunc: func(event *framework.Event) {
 			task := event.Task
 			node := task.NodeName
-			for hyperNode := range ssn.HyperNodes {
-				if ssn.RealNodesSet[hyperNode].Has(node) {
-					status, ok := nta.hyperNodeResourceCache[hyperNode]
-					if !ok {
-						klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
-						continue
-					}
-					status.used.Add(task.Resreq)
+			domains := ssn.HyperNodeIndex().DomainsForNode(node)
+			nta.memberAllocateVisits.Add(int64(len(domains)))
+			for _, hyperNode := range domains {
+				status, ok := nta.hyperNodeResourceCache[hyperNode]
+				if !ok {
+					klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
+					continue
 				}
+				status.used.Add(task.Resreq)
 			}
 		},
 		DeallocateFunc: func(event *framework.Event) {
 			task := event.Task
 			node := task.NodeName
-			for hyperNode := range ssn.HyperNodes {
-				if ssn.RealNodesSet[hyperNode].Has(node) {
-					status, ok := nta.hyperNodeResourceCache[hyperNode]
-					if !ok {
-						klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
-						continue
-					}
-					status.used.Sub(task.Resreq)
+			domains := ssn.HyperNodeIndex().DomainsForNode(node)
+			nta.memberDeallocateVisits.Add(int64(len(domains)))
+			for _, hyperNode := range domains {
+				status, ok := nta.hyperNodeResourceCache[hyperNode]
+				if !ok {
+					klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
+					continue
 				}
+				status.used.Sub(task.Resreq)
 			}
 		},
 	})
@@ -753,6 +757,8 @@ func getHighestAllowedHyperNode(hyperNodes api.HyperNodeInfoMap, highestAllowedT
 }
 
 func (nta *networkTopologyAwarePlugin) OnSessionClose(ssn *framework.Session) {
+	metrics.RecordHyperNodeMembershipVisits("allocate", int(nta.memberAllocateVisits.Swap(0)))
+	metrics.RecordHyperNodeMembershipVisits("deallocate", int(nta.memberDeallocateVisits.Swap(0)))
 }
 
 // reverseAndCapEvictionGradients reverses the gradient tier order so wider/higher-tier
