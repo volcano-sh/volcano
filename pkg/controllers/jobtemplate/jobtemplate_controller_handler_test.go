@@ -64,6 +64,7 @@ func TestAddJob(t *testing.T) {
 		Name        string
 		job         *batch.Job
 		ExpectValue int
+		ExpectReq   *apis.FlowRequest
 	}{
 		{
 			Name: "AddJob Success",
@@ -77,6 +78,18 @@ func TestAddJob(t *testing.T) {
 			},
 			ExpectValue: 1,
 		},
+		{
+			Name: "AddJob with dotted JobTemplate name",
+			job: &batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "job2",
+					Namespace: namespace,
+					Labels:    map[string]string{CreatedByJobTemplate: "test.train.v2"},
+				},
+			},
+			ExpectValue: 1,
+			ExpectReq:   &apis.FlowRequest{Namespace: "test", JobTemplateName: "train.v2"},
+		},
 	}
 	for i, testcase := range testCases {
 		t.Run(testcase.Name, func(t *testing.T) {
@@ -85,6 +98,11 @@ func TestAddJob(t *testing.T) {
 			queueLen := fakeController.queue.Len()
 			if testcase.ExpectValue != queueLen {
 				t.Errorf("case %d (%s): expected: %v, got %v ", i, testcase.Name, testcase.ExpectValue, queueLen)
+			}
+			if testcase.ExpectReq != nil {
+				if req, _ := fakeController.queue.Get(); req != *testcase.ExpectReq {
+					t.Errorf("case %d (%s): expected request: %v, got %v", i, testcase.Name, *testcase.ExpectReq, req)
+				}
 			}
 		})
 	}
