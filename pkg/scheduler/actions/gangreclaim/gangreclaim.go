@@ -17,6 +17,9 @@ limitations under the License.
 package gangreclaim
 
 import (
+	"slices"
+
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/actions/utils"
@@ -147,12 +150,47 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 	if len(pending) == 0 {
 		return nil
 	}
+	// The pending tasks are placed together with the evictions, so one task
+	// that must not preempt blocks reclaiming for the whole gang.
+	if slices.ContainsFunc(pending, func(task *api.TaskInfo) bool {
+		return task.Pod != nil && task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
+	}) {
+		klog.V(3).Infof("Job <%s/%s> has a task with preemptionPolicy Never, skip reclaim", job.Namespace, job.Name)
+		return nil
+	}
 	if queue != nil && !ssn.Preemptive(queue, pending) {
 		klog.V(3).Infof("Queue <%s> cannot reclaim for job <%s/%s>, skip", queue.Name, job.Namespace, job.Name)
 		return nil
 	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, job, gr.maxDomains)
+	// Reuse existing capacity in any candidate domain before reclaiming more.
+	for _, domain := range domains {
+		nodes := ssn.RealNodesList[domain]
+		if len(nodes) == 0 {
+			continue
+		}
+		domainIdle := utils.SumIdleAndReleasing(nodes)
+		if !jobNeed.LessEqual(domainIdle, api.Zero) {
+			continue
+		}
+		jobHN := ssn.HyperNodes[domain]
+		if jobHN == nil {
+			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
+		}
+		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, nil, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
+		if !ok {
+			continue
+		}
+		placement := framework.NewStatement(ssn)
+		if err := placement.RecoverOperations(plan); err != nil {
+			placement.Discard()
+			return nil
+		}
+		stmt.Merge(placement)
+		return subJobHyperNodes
+	}
+
 	for _, domain := range domains {
 		nodes := ssn.RealNodesList[domain]
 		if len(nodes) == 0 {
@@ -198,6 +236,8 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	}
 
 	candidatesByJob := map[api.JobID][]*api.TaskInfo{}
+	// The reclaimer queue is the same for every node, so cache the result per victim queue.
+	reclaimableQueues := map[api.QueueID]bool{}
 	for _, n := range domainNodes {
 		for _, taskOnNode := range n.Tasks {
 			if taskOnNode.Status != api.Running || !taskOnNode.Preemptable {
@@ -210,8 +250,12 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 			if !utils.IsJobPreemptableForGangEviction(victimJob) {
 				continue
 			}
-			q := ssn.Queues[victimJob.Queue]
-			if q == nil || !q.Reclaimable() {
+			reclaimable, cached := reclaimableQueues[victimJob.Queue]
+			if !cached {
+				reclaimable = ssn.QueueReclaimableBy(victimJob.Queue, reclaimerJob.Queue)
+				reclaimableQueues[victimJob.Queue] = reclaimable
+			}
+			if !reclaimable {
 				continue
 			}
 			candidatesByJob[taskOnNode.Job] = append(candidatesByJob[taskOnNode.Job], taskOnNode.Clone())

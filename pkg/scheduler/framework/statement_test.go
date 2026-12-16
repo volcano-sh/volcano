@@ -473,6 +473,47 @@ func TestDiscardReversesOperations(t *testing.T) {
 // published by TaskSchedulingReason across the real Pipeline/Discard/Commit
 // paths. The nomination follows the live transaction, not the reason snapshot.
 func TestTaskSchedulingReasonNominationLifecycle(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		name := "recovered nomination without eviction is discarded"
+		if commit {
+			name = "recovered nomination without eviction is committed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ssn, job, task, node := newTestSession(t)
+			trial := NewStatement(ssn)
+			if err := trial.Pipeline(task, node.Name, false); err != nil {
+				t.Fatal(err)
+			}
+			task.PreserveNomination = true
+			plan := SaveOperations(trial)
+			trial.Discard()
+			if task.PreserveNomination {
+				t.Fatal("discard retained the live nomination flag")
+			}
+			recovered := NewStatement(ssn)
+			if err := recovered.RecoverOperations(plan); err != nil {
+				t.Fatal(err)
+			}
+			if recovered.HasEvictions() {
+				t.Fatal("nomination must not introduce eviction operations")
+			}
+			if commit {
+				recovered.Commit()
+			} else {
+				recovered.Discard()
+			}
+			want := ""
+			if commit {
+				want = node.Name
+			}
+			if _, _, got := job.TaskSchedulingReason(task.UID); got != want {
+				t.Errorf("nomination = %q, want %q", got, want)
+			}
+			if job.Tasks[task.UID].EvictionOccurred {
+				t.Error("zero-eviction nomination was marked as an eviction")
+			}
+		})
+	}
 	t.Run("discarded preemption publishes no nomination", func(t *testing.T) {
 		ssn, job, task, node := newTestSession(t)
 		stmt := NewStatement(ssn)
