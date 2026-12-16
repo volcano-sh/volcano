@@ -99,7 +99,6 @@ func NewAgentScheduler(config *rest.Config, opt *options.ServerOption) (*Schedul
 // initializes the cache, and begins the scheduling process.
 func (sched *Scheduler) Run(stopCh <-chan struct{}) {
 	sched.loadSchedulerConf()
-	go sched.watchSchedulerConf(stopCh)
 	// Start cache for policy.
 	sched.cache.SetMetricsConf(sched.metricsConf)
 	sched.cache.Run(stopCh)
@@ -123,6 +122,7 @@ func (sched *Scheduler) Run(stopCh <-chan struct{}) {
 			}
 		}()
 	}
+	go sched.watchSchedulerConf(stopCh)
 	if options.ServerOpts.EnableCacheDumper {
 		sched.dumper.ListenForSignal(stopCh)
 	}
