@@ -289,11 +289,7 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 		Reason:  "Evict",
 		Message: evictMsg,
 	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
-	}
+	readyChanged := podutil.UpdatePodCondition(&pod.Status, condition)
 
 	condition = &v1.PodCondition{
 		Type:    v1.DisruptionTarget,
@@ -301,17 +297,19 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 		Reason:  v1.PodReasonPreemptionByScheduler,
 		Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
 	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
-	}
+	disruptionChanged := podutil.UpdatePodCondition(&pod.Status, condition)
 
-	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
-		klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
-		return err
+	// A previous eviction may have persisted both conditions but failed to delete the Pod.
+	pods := de.kubeclient.CoreV1().Pods(p.Namespace)
+	if readyChanged || disruptionChanged {
+		if _, err := pods.UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
+			klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
+			return err
+		}
 	}
-	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{}); err != nil {
+	// A retry that skips UpdateStatus must not delete a replacement Pod with the same name.
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}
+	if err := pods.Delete(context.TODO(), p.Name, opts); err != nil {
 		klog.Errorf("Failed to evict pod <%v/%v>: %#v", p.Namespace, p.Name, err)
 		return err
 	}

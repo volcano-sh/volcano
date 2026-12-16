@@ -30,8 +30,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -255,6 +257,63 @@ func TestDefaultBinderBindUsesTaskPodAnnotations(t *testing.T) {
 	}
 	if binding.Annotations["volcano.sh/bind-phase"] != "allocating" {
 		t.Fatalf("expected bind phase annotation on binding, got %q", binding.Annotations["volcano.sh/bind-phase"])
+	}
+}
+
+func TestDefaultEvictorEvictRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		restoreReady bool
+	}{
+		{name: "both eviction conditions unchanged"},
+		{name: "kubelet restored Ready", restoreReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := buildPod("default", "worker", "node-a", v1.PodRunning, nil, nil, nil)
+			pod.Spec.SchedulerName = "volcano"
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			client := kubefake.NewSimpleClientset(pod)
+			pods := client.CoreV1().Pods(pod.Namespace)
+			evictor := &defaultEvictor{kubeclient: client, recorder: record.NewFakeRecorder(2)}
+
+			// Let the status write succeed, then fail only the first delete.
+			deleteErr := apierrors.NewServiceUnavailable("temporary delete failure")
+			deletes := 0
+			client.PrependReactor("delete", "pods", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				if deletes == 1 {
+					return true, nil, deleteErr
+				}
+				opts := action.(kubetesting.DeleteAction).GetDeleteOptions()
+				assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, opts.Preconditions)
+				return false, nil, nil
+			})
+			require.ErrorIs(t, evictor.Evict(pod, "preempt"), deleteErr)
+			current, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.restoreReady {
+				for i := range current.Status.Conditions {
+					if current.Status.Conditions[i].Type == v1.PodReady {
+						current.Status.Conditions[i] = pod.Status.Conditions[0]
+					}
+				}
+				current, err = pods.UpdateStatus(t.Context(), current, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+
+			client.ClearActions()
+			require.NoError(t, evictor.Evict(current, "preempt"))
+			assert.Equal(t, 2, deletes)
+			var updated bool
+			for _, action := range client.Actions() {
+				if action.GetVerb() == "update" && action.GetSubresource() == "status" {
+					updated = true
+				}
+			}
+			assert.Equal(t, tc.restoreReady, updated)
+			_, err = pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(err))
+		})
 	}
 }
 
