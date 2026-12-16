@@ -1780,7 +1780,11 @@ func TestCapacityPluginDRA(t *testing.T) {
 							Name: "req-1",
 							Exactly: &resourcev1.ExactDeviceRequest{
 								DeviceClassName: deviceClass,
-								Count:           count,
+								// Real clusters default this to ExactCount in the API
+								// server; tests create the object directly and must set
+								// it explicitly for the DRA allocator to accept it.
+								AllocationMode: resourcev1.DeviceAllocationModeExactCount,
+								Count:          count,
 							},
 						},
 					},
@@ -1805,6 +1809,24 @@ func TestCapacityPluginDRA(t *testing.T) {
 
 	n1 := util.BuildNode("n1", api.BuildResourceList("10", "10Gi", []api.ScalarResource{{Name: "pods", Value: "10"}}...), nil)
 
+	// Provide enough DRA devices on n1 so that the capacity quota check, rather
+	// than device availability, decides the scheduling result of each case.
+	buildDevices := func(prefix string, count int) []resourcev1.Device {
+		devices := make([]resourcev1.Device, 0, count)
+		for i := 0; i < count; i++ {
+			devices = append(devices, util.BuildDevice(fmt.Sprintf("%s-%d", prefix, i), nil, nil))
+		}
+		return devices
+	}
+	draResourceSlices := []*resourcev1.ResourceSlice{
+		util.BuildResourceSlice("n1-gpu", "gpu.com", "n1", resourcev1.ResourcePool{Name: "gpu-pool", Generation: 1, ResourceSliceCount: 1}, buildDevices("gpu", 10)),
+		util.BuildResourceSlice("n1-nic", "nic.com", "n1", resourcev1.ResourcePool{Name: "nic-pool", Generation: 1, ResourceSliceCount: 1}, buildDevices("nic", 100)),
+	}
+	draDeviceClasses := []*resourcev1.DeviceClass{
+		util.BuildDeviceClass("gpu.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.com'`}}}, nil),
+		util.BuildDeviceClass("nic.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'nic.com'`}}}, nil),
+	}
+
 	q1 := buildDRAQueue("q1", map[string]int64{"gpu.com": 2})
 	p1, c1, pg1 := buildDRAPodAndClaim("ns1", "p1", "q1", "gpu.com", 1)
 
@@ -1818,7 +1840,9 @@ func TestCapacityPluginDRA(t *testing.T) {
 
 	q4 := buildDRAQueue("q4", map[string]int64{"gpu.com": 1})
 	p4_1, c4_1, pg4_1 := buildDRAPodAndClaim("ns1", "p4-1", "q4", "gpu.com", 1)
-	p4_2, c4_2, pg4_2 := buildDRAPodAndClaim("ns1", "p4-2", "q4", "nic.com", 100)
+	// The DRA allocator caps devices per claim at 32, so the request stays within
+	// that limit while nic.com remains unconfigured in the queue capability.
+	p4_2, c4_2, pg4_2 := buildDRAPodAndClaim("ns1", "p4-2", "q4", "nic.com", 32)
 
 	q5 := buildDRAQueue("q5", map[string]int64{"gpu.com": 1})
 	p5_1, c5_1, pg5_1 := buildDRAPodAndClaim("ns1", "p5-1", "q5", "gpu.com", 2)
@@ -1901,6 +1925,10 @@ func TestCapacityPluginDRA(t *testing.T) {
 	}
 
 	for i, test := range tests {
+		// The cases focus on the capacity plugin's DRA quota logic, so the same
+		// device inventory is attached to each of them.
+		test.ResourceSlices = draResourceSlices
+		test.DeviceClasses = draDeviceClasses
 		t.Run(test.Name, func(t *testing.T) {
 			test.RegisterSession(tiers, nil)
 			defer test.Close()

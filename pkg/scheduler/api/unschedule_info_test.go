@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 )
 
 const (
@@ -182,4 +183,88 @@ func TestFitErrors(t *testing.T) {
 		assert.Equal(t, test.want, got)
 		assert.Equal(t, test.filterNodes, fitErrs.GetUnschedulableAndUnresolvableNodes())
 	}
+}
+
+func TestIsDRAInsufficientDevicesStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   *Status
+		expected bool
+	}{
+		{
+			name:     "nil status",
+			status:   nil,
+			expected: false,
+		},
+		{
+			name: "upstream filter failure from the dynamicresources plugin",
+			status: &Status{
+				Code:   UnschedulableAndUnresolvable,
+				Plugin: dynamicresources.Name,
+				Reason: "cannot allocate all claims",
+			},
+			expected: true,
+		},
+		{
+			name: "volcano DRA validator failure",
+			status: &Status{
+				Code:   UnschedulableAndUnresolvable,
+				Plugin: dynamicresources.Name,
+				Reason: "node n1: insufficient DRA devices for task ns/task1",
+			},
+			expected: true,
+		},
+		{
+			name: "resolvable code is not a DRA failure",
+			status: &Status{
+				Code:   Unschedulable,
+				Plugin: dynamicresources.Name,
+				Reason: "cannot allocate all claims",
+			},
+			expected: false,
+		},
+		{
+			name: "same reason from another plugin is not a DRA failure",
+			status: &Status{
+				Code:   UnschedulableAndUnresolvable,
+				Plugin: "resource-fit",
+				Reason: "cannot allocate all claims",
+			},
+			expected: false,
+		},
+		{
+			name: "unrelated reason is not a DRA failure",
+			status: &Status{
+				Code:   UnschedulableAndUnresolvable,
+				Plugin: dynamicresources.Name,
+				Reason: nodeAffinity,
+			},
+			expected: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, IsDRAInsufficientDevicesStatus(tt.status))
+		})
+	}
+}
+
+func TestGetDRAFailedNodes(t *testing.T) {
+	fitErrs := NewFitErrors()
+	draStatus := &Status{
+		Code:   UnschedulableAndUnresolvable,
+		Plugin: dynamicresources.Name,
+		Reason: "cannot allocate all claims",
+	}
+	// node-a is rejected for DRA devices after another unrelated failure: any single
+	// DRA status must be enough to classify the node.
+	fitErrs.SetNodeError("node-a", NewFitErrWithStatus(&TaskInfo{}, &NodeInfo{Name: "node-a"},
+		&Status{Code: Unschedulable, Plugin: "resource-fit", Reason: NodePodNumberExceeded}, draStatus))
+	// node-b is rejected for an unrelated reason only.
+	fitErrs.SetNodeError("node-b", NewFitErrWithStatus(&TaskInfo{}, &NodeInfo{Name: "node-b"},
+		&Status{Code: UnschedulableAndUnresolvable, Plugin: "node-affinity", Reason: nodeAffinity}))
+	// node-c is rejected for DRA devices.
+	fitErrs.SetNodeError("node-c", NewFitErrWithStatus(&TaskInfo{}, &NodeInfo{Name: "node-c"}, draStatus))
+
+	assert.Equal(t, sets.New("node-a", "node-c"), fitErrs.GetDRAFailedNodes())
 }

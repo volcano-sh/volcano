@@ -21,10 +21,17 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/dynamic-resource-allocation/structured"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/cpuset"
+	"k8s.io/utils/ptr"
 
 	nodeinfov1alpha1 "volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/mindcluster/ascend310p/vnpu"
@@ -78,6 +85,10 @@ func TestNodeInfo_AddPod(t *testing.T) {
 				Used:                     buildResource("3000m", "3G", map[string]string{"pods": "2"}, 0),
 				Releasing:                EmptyResource(),
 				Pipelined:                EmptyResource(),
+				DraReleasing:             map[string]*DRADeviceInfo{},
+				DraPipelined:             NewDRADeviceState(),
+				DraAllocated:             NewDRADeviceState(),
+				DraActiveClaims:          map[string]*ActiveClaim{},
 				OversubscriptionResource: EmptyResource(),
 				Allocatable:              buildResource("8000m", "10G", map[string]string{"pods": "20"}, 20),
 				Capacity:                 buildResource("8000m", "10G", map[string]string{"pods": "20"}, 20),
@@ -102,6 +113,10 @@ func TestNodeInfo_AddPod(t *testing.T) {
 				Used:                     buildResource("1000m", "2G", map[string]string{"pods": "1"}, 0),
 				Releasing:                EmptyResource(),
 				Pipelined:                EmptyResource(),
+				DraReleasing:             map[string]*DRADeviceInfo{},
+				DraPipelined:             NewDRADeviceState(),
+				DraAllocated:             NewDRADeviceState(),
+				DraActiveClaims:          map[string]*ActiveClaim{},
 				OversubscriptionResource: EmptyResource(),
 				Allocatable:              buildResource("2000m", "1G", map[string]string{"pods": "20"}, 20),
 				Capacity:                 buildResource("2000m", "1G", map[string]string{"pods": "20"}, 20),
@@ -167,6 +182,10 @@ func TestNodeInfo_RemovePod(t *testing.T) {
 				OversubscriptionResource: EmptyResource(),
 				Releasing:                EmptyResource(),
 				Pipelined:                EmptyResource(),
+				DraReleasing:             map[string]*DRADeviceInfo{},
+				DraPipelined:             NewDRADeviceState(),
+				DraAllocated:             NewDRADeviceState(),
+				DraActiveClaims:          map[string]*ActiveClaim{},
 				Allocatable:              buildResource("8000m", "10G", map[string]string{"pods": "10"}, 10),
 				Capacity:                 buildResource("8000m", "10G", map[string]string{"pods": "10"}, 10),
 				ResourceUsage:            &NodeUsage{},
@@ -230,6 +249,10 @@ func TestNodeInfo_SetNode(t *testing.T) {
 				OversubscriptionResource: EmptyResource(),
 				Releasing:                EmptyResource(),
 				Pipelined:                EmptyResource(),
+				DraReleasing:             map[string]*DRADeviceInfo{},
+				DraPipelined:             NewDRADeviceState(),
+				DraAllocated:             NewDRADeviceState(),
+				DraActiveClaims:          map[string]*ActiveClaim{},
 				Allocatable:              buildResource("8", "8G", map[string]string{"pods": "10"}, 10),
 				Capacity:                 buildResource("8", "8G", map[string]string{"pods": "10"}, 10),
 				ResourceUsage:            &NodeUsage{},
@@ -250,6 +273,10 @@ func TestNodeInfo_SetNode(t *testing.T) {
 				OversubscriptionResource: EmptyResource(),
 				Releasing:                EmptyResource(),
 				Pipelined:                EmptyResource(),
+				DraReleasing:             map[string]*DRADeviceInfo{},
+				DraPipelined:             NewDRADeviceState(),
+				DraAllocated:             NewDRADeviceState(),
+				DraActiveClaims:          map[string]*ActiveClaim{},
 				Allocatable:              buildResource("10", "10G", map[string]string{"pods": "15"}, 15),
 				Capacity:                 buildResource("10", "10G", map[string]string{"pods": "15"}, 15),
 				ResourceUsage:            &NodeUsage{},
@@ -503,4 +530,192 @@ func TestNodeInfoClonePreservesUnassignedNumaPods(t *testing.T) {
 	if !ni.UnassignedNumaPods[PodMeta{UID: "uid-2", Name: "p2", Namespace: "ns1"}]["cpu"].Equals(cpuset.New(0, 1)) {
 		t.Errorf("Clone mutation leaked back into original: %v", ni.UnassignedNumaPods)
 	}
+}
+
+// newDRAClaim builds an allocated claim from the given device results.
+func newDRAClaim(namespace, name string, results ...resourceapi.DeviceRequestAllocationResult) *resourceapi.ResourceClaim {
+	return &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{Results: results},
+			},
+		},
+	}
+}
+
+// newDRAActiveClaim builds an ActiveClaim with the given referencing tasks.
+func newDRAActiveClaim(claim *resourceapi.ResourceClaim, refUIDs ...TaskID) *ActiveClaim {
+	refs := make(map[TaskID]bool, len(refUIDs))
+	for _, uid := range refUIDs {
+		refs[uid] = true
+	}
+	return &ActiveClaim{ResourceClaim: claim, Refs: refs}
+}
+
+func newDRATask(uid TaskID, status TaskStatus, claimKeys ...string) *TaskInfo {
+	task := &TaskInfo{
+		UID:                  uid,
+		DRAResourceClaimKeys: make(map[string]bool, len(claimKeys)),
+	}
+	task.Status = status
+	for _, key := range claimKeys {
+		task.DRAResourceClaimKeys[key] = true
+	}
+	return task
+}
+
+func TestNodeInfoAddDraReleasing(t *testing.T) {
+	const claimKey = "default/claim1"
+
+	tests := []struct {
+		name string
+		// activeClaim is nil when the claim is not recorded on the node at all.
+		activeClaim func(taskUID TaskID) *ActiveClaim
+		// expectRelease reports whether the claim must enter DraReleasing.
+		expectRelease bool
+	}{
+		{
+			name:          "claim not recorded on the node is skipped",
+			activeClaim:   func(TaskID) *ActiveClaim { return nil },
+			expectRelease: false,
+		},
+		{
+			name: "task without a ref record is skipped",
+			activeClaim: func(TaskID) *ActiveClaim {
+				return newDRAActiveClaim(newDRAClaim("default", "claim1",
+					draTestDeviceResult(draTestDeviceA)), TaskID("other-task"))
+			},
+			expectRelease: false,
+		},
+		{
+			name: "dropping the last ref releases the claim devices",
+			activeClaim: func(taskUID TaskID) *ActiveClaim {
+				return newDRAActiveClaim(newDRAClaim("default", "claim1",
+					draTestDeviceResult(draTestDeviceA)), taskUID)
+			},
+			expectRelease: true,
+		},
+		{
+			name: "dropping one of several refs does not release",
+			activeClaim: func(taskUID TaskID) *ActiveClaim {
+				return newDRAActiveClaim(newDRAClaim("default", "claim1",
+					draTestDeviceResult(draTestDeviceA)), taskUID, TaskID("other-task"))
+			},
+			expectRelease: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "4Gi")))
+			task := newDRATask(TaskID("task-1"), Releasing, claimKey)
+			activeClaim := tt.activeClaim(task.UID)
+			if activeClaim != nil {
+				ni.DraActiveClaims[claimKey] = activeClaim
+			}
+
+			ni.AddDraReleasing(task)
+
+			devices, released := ni.DraReleasing[claimKey]
+			assert.Equal(t, tt.expectRelease, released)
+			if !tt.expectRelease {
+				return
+			}
+			// The released device set must come from the claim's allocation.
+			require.True(t, devices.Devices.Has(draTestDeviceA))
+		})
+	}
+}
+
+func TestNodeInfoRemoveDraReleasing(t *testing.T) {
+	const claimKey = "default/claim1"
+	ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "4Gi")))
+	ni.DraActiveClaims[claimKey] = newDRAActiveClaim(newDRAClaim("default", "claim1",
+		draTestDeviceResult(draTestDeviceA)), TaskID("task-1"))
+
+	task := newDRATask(TaskID("task-1"), Releasing, claimKey)
+	ni.AddDraReleasing(task)
+	require.Contains(t, ni.DraReleasing, claimKey)
+
+	ni.RemoveDraReleasing(task)
+	assert.NotContains(t, ni.DraReleasing, claimKey)
+	assert.True(t, ni.DraActiveClaims[claimKey].Refs[task.UID], "the ref must be restored")
+}
+
+func TestNodeInfoComputeDraReleasing(t *testing.T) {
+	const claimKey = "default/claim1"
+	ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "4Gi")))
+	ni.DraActiveClaims[claimKey] = newDRAActiveClaim(newDRAClaim("default", "claim1",
+		draTestDeviceResult(draTestDeviceA)), TaskID("releasing-task"), TaskID("running-task"))
+
+	ni.Tasks[TaskID("releasing-task")] = newDRATask(TaskID("releasing-task"), Releasing, claimKey)
+	ni.Tasks[TaskID("running-task")] = newDRATask(TaskID("running-task"), Running, claimKey)
+
+	ni.ComputeDraReleasing()
+
+	// The releasing task drops one ref but the running task still holds the claim.
+	assert.NotContains(t, ni.DraReleasing, claimKey)
+	assert.True(t, ni.DraActiveClaims[claimKey].Refs[TaskID("running-task")])
+
+	// Once the running task releases too, the claim devices enter the releasing set.
+	running := ni.Tasks[TaskID("running-task")]
+	running.Status = Releasing
+	ni.ComputeDraReleasing()
+	assert.Contains(t, ni.DraReleasing, claimKey)
+}
+
+func TestNodeInfoComputeActiveClaimRefs(t *testing.T) {
+	localClaim := newDRAClaim("default", "local", draTestDeviceResult(draTestDeviceA))
+	sharedClaim := newDRAClaim("default", "shared", draTestDeviceResult(draTestDeviceB))
+	adminResult := draTestDeviceResult(draTestDeviceA)
+	adminResult.AdminAccess = ptr.To(true)
+	adminOnlyClaim := newDRAClaim("default", "admin-only", adminResult)
+
+	claims := map[string]*ActiveClaim{
+		"default/local":      newDRAActiveClaim(localClaim),
+		"default/shared":     newDRAActiveClaim(sharedClaim),
+		"default/admin-only": newDRAActiveClaim(adminOnlyClaim),
+	}
+	// Only draTestDeviceA is local to this node; draTestDeviceB makes the claim
+	// shared across nodes, and the admin-only claim frees nothing when released.
+	localDevices := sets.New(draTestDeviceA)
+
+	ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "4Gi")))
+	ni.Tasks[TaskID("running")] = newDRATask(TaskID("running"), Running, "default/local")
+	ni.Tasks[TaskID("pending")] = newDRATask(TaskID("pending"), Pending, "default/local")
+
+	ni.ComputeActiveClaimRefs(claims, localDevices)
+
+	// Only the local claim is recorded, referenced by the non-Pending task.
+	require.Contains(t, ni.DraActiveClaims, "default/local")
+	assert.Equal(t, map[TaskID]bool{TaskID("running"): true}, ni.DraActiveClaims["default/local"].Refs)
+	assert.NotContains(t, ni.DraActiveClaims, "default/shared")
+	assert.NotContains(t, ni.DraActiveClaims, "default/admin-only")
+}
+
+func TestNodeInfoComputeAllocatedState(t *testing.T) {
+	ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "4Gi")))
+	ni.DraSlices = []*resourceapi.ResourceSlice{{
+		Spec: resourceapi.ResourceSliceSpec{
+			Driver:  draTestDeviceA.Driver.String(),
+			Pool:    resourceapi.ResourcePool{Name: draTestDeviceA.Pool.String()},
+			Devices: []resourceapi.Device{{Name: draTestDeviceA.Device.String()}},
+		},
+	}}
+
+	sharedID := structured.MakeSharedDeviceID(draTestDeviceA, &[]k8stypes.UID{"share-1"}[0])
+	allocatedState := &structured.AllocatedState{
+		// draTestDeviceA is on this node's slice, draTestDeviceB is not and must be
+		// filtered out of the node-level view.
+		AllocatedDevices:         sets.New(draTestDeviceA, draTestDeviceB),
+		AllocatedSharedDeviceIDs: sets.New(sharedID),
+		AggregatedCapacity:       structured.NewConsumedCapacityCollection(),
+	}
+
+	ni.ComputeAllocatedState(allocatedState)
+
+	assert.True(t, ni.DraAllocated.Devices.Has(draTestDeviceA))
+	assert.False(t, ni.DraAllocated.Devices.Has(draTestDeviceB))
+	assert.True(t, ni.DraAllocated.SharedDevices.Has(sharedID))
+	assert.Equal(t, allocatedState.AggregatedCapacity, ni.DraAllocated.AggregatedCapacity)
 }

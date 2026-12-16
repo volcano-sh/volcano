@@ -1341,6 +1341,27 @@ func TestTaskInfoPodAnnotationsAreCloned(t *testing.T) {
 	assert.NotContains(t, cloned.PodAnnotations, "new")
 }
 
+func TestTaskInfoCloneDRAFields(t *testing.T) {
+	task := NewTaskInfo(&v1.Pod{})
+	task.ResourceClaimKeys = []string{"default/claim1"}
+	task.DRAResourceClaimKeys = map[string]bool{"default/claim1": true}
+	task.DRAResreq = map[string]*DRAResource{"gpu.com": {Count: 1}}
+	task.DRAPreAllocatedDevices = NewDRADeviceState()
+
+	cloned := task.Clone()
+
+	assert.Equal(t, task.ResourceClaimKeys, cloned.ResourceClaimKeys)
+	assert.Equal(t, task.DRAResourceClaimKeys, cloned.DRAResourceClaimKeys)
+	assert.Equal(t, task.DRAResreq, cloned.DRAResreq)
+	assert.Equal(t, task.DRAPreAllocatedDevices, cloned.DRAPreAllocatedDevices)
+
+	// Mutating the clone must not leak into the original.
+	cloned.ResourceClaimKeys[0] = "default/other"
+	assert.Equal(t, "default/claim1", task.ResourceClaimKeys[0])
+	cloned.DRAResourceClaimKeys["default/other"] = true
+	assert.NotContains(t, task.DRAResourceClaimKeys, "default/other")
+}
+
 func newTaskWithStatus(uid string, status TaskStatus, nodeName string) *TaskInfo {
 	return &TaskInfo{
 		UID: TaskID(uid),
