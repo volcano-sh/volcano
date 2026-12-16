@@ -104,6 +104,26 @@ stops executing the `jobEnqueueableFn` registered in the following plugins and r
 registered in `overcommit` returns a value belows `0`, `jobEnqueueableFn`, which is called in `enqueue` action, will return
 `false` and never call the `jobEnqueueableFn` registered in the `proportion` plugin.
 
+### Order tasks by resource request with binpack
+
+By default, binpack scores nodes and leaves task ordering unchanged. To try larger
+GPU requests first, add the following to the binpack entry in your scheduler
+configuration:
+
+```yaml
+- name: binpack
+  enableTaskOrder: true
+  arguments:
+    binpack.resources: nvidia.com/gpu
+    binpack.taskOrder.resource: nvidia.com/gpu
+```
+
+This uses one named resource and compares the requests that must fit at allocation,
+including init containers. Tasks with equal requests follow the remaining task
+ordering rules. Keep the priority plugin ahead of binpack to retain priority
+precedence. This is a packing heuristic and does not guarantee that the scheduler
+will find every feasible placement.
+
 ## FAQ
 * How can I decide which plugins should be grouped into a tier? How many tiers should I set for my business?
 > In most scenarios, users should not concern about how to divide plugins to different tiers. It's OK to configure all
