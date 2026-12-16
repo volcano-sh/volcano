@@ -144,6 +144,10 @@ type PredicatesPlugin struct {
 	ScoreOrder        []string
 	PredicateCache    *predicateCache
 	Handle            fwk.Handle
+
+	// draExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004).
+	// It is nil unless the DynamicResourceAllocation and DRAExtendedResource feature gates are enabled.
+	draExtendedResources *api.Resource
 }
 
 // New return predicate plugin
@@ -227,6 +231,7 @@ type BindContextExtension struct {
 
 func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	pl := ssn.PodLister
+	pp.draExtendedResources = ssn.DRAExtendedResources()
 
 	nodeMap := ssn.NodeMap
 	handle := k8s.NewFramework(nodeMap,
@@ -350,7 +355,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			ssn.AddHintProvider(name, &hintprovider.KubeHintProvider{Ext: ext})
 		}
 		// Volcano's built-in node resource predicate is not a wrapped Kubernetes plugin.
-		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{})
+		ssn.AddHintProvider(resourcefit.ProviderName, &hintprovider.ResourceFitHintProvider{DRAExtendedResources: pp.draExtendedResources})
 	}
 
 	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
@@ -934,6 +939,8 @@ func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, st
 // Currently, if a pod has any of the following resources, we assume that the pod needs to pass extension information:
 // 1. With volumes (for VolumeBinding plugin)
 // 2. With resourceClaims (for DRA plugin)
+// 3. With extended resources mapped to a DeviceClass (for DRA plugin, KEP-5004): the DRA plugin
+// creates the ResourceClaim for them in PreBind, so these pods need PreBind even without resourceClaims.
 // If a pod doesn't contain any of the above resources, the pod doesn't need to set up extension information in bind context.
 func (pp *PredicatesPlugin) needsPreBind(task *api.TaskInfo) bool {
 	// Check if pod has volumes that need binding (only when VolumeBinding is enabled)
@@ -949,6 +956,15 @@ func (pp *PredicatesPlugin) needsPreBind(task *api.TaskInfo) bool {
 	if pp.enabledPredicates.dynamicResourceAllocationEnable {
 		if len(task.Pod.Spec.ResourceClaims) > 0 {
 			return true
+		}
+		// The node is not checked: when the node serves the resource through a device plugin,
+		// the DRA plugin has no claim to create and its PreBind returns early.
+		if pp.features.EnableDRAExtendedResource && pp.draExtendedResources != nil {
+			for name := range task.Resreq.ScalarResources {
+				if _, ok := pp.draExtendedResources.ScalarResources[name]; ok {
+					return true
+				}
+			}
 		}
 	}
 
