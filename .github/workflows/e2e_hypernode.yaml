@@ -23,6 +23,9 @@ jobs:
           - name: ownership-transition
             mode: controller-manager
             profile: ownership-transition
+          - name: subjob-cache
+            mode: controller-manager
+            profile: subjob-cache
     steps:
       - name: Free Disk Space
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
