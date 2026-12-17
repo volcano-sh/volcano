@@ -37,6 +37,7 @@ func ApplyPluginConfDefaults(option *conf.PluginOption) {
 	setDefaultIfNil(&option.EnablePreemptive)
 	setDefaultIfNil(&option.EnabledQueueOrder)
 	setDefaultIfNil(&option.EnabledPredicate)
+	setDefaultIfNil(&option.EnabledBatchPredicate)
 	setDefaultIfNil(&option.EnabledBestNode)
 	setDefaultIfNil(&option.EnabledNodeOrder)
 	setDefaultIfNil(&option.EnabledTargetJob)

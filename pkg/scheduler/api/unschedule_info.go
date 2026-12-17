@@ -332,6 +332,25 @@ func (f *FitErrors) SetNodeError(nodeName string, err error) {
 	f.nodes[nodeName] = fe
 }
 
+// Merge merges the node errors from another FitErrors into f and returns f.
+// The hyperNode scope and the common error message of f take precedence; they are
+// inherited from fe only when f does not carry them yet.
+func (f *FitErrors) Merge(fe *FitErrors) *FitErrors {
+	if fe == nil {
+		return f
+	}
+	for name, feErr := range fe.nodes {
+		f.nodes[name] = feErr
+	}
+	if f.hyperNode == "" {
+		f.hyperNode = fe.hyperNode
+	}
+	if f.err == "" {
+		f.err = fe.err
+	}
+	return f
+}
+
 // GetUnschedulableAndUnresolvableNodes returns the set of nodes that has no help from preempting pods from it
 func (f *FitErrors) GetUnschedulableAndUnresolvableNodes() map[string]sets.Empty {
 	ret := make(map[string]sets.Empty)

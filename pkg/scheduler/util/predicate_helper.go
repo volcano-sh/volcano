@@ -34,6 +34,7 @@ import (
 
 type PredicateHelper interface {
 	PredicateNodes(task *api.TaskInfo, nodes []*api.NodeInfo, fn api.PredicateFn, enableErrorCache bool, nodesInShard sets.Set[string]) ([]*api.NodeInfo, *api.FitErrors)
+	BatchPredicateNodes(task *api.TaskInfo, nodes []*api.NodeInfo, fn api.BatchPredicateFn) ([]*api.NodeInfo, *api.FitErrors)
 }
 
 type predicateHelper struct {
@@ -151,6 +152,39 @@ func (ph *predicateHelper) PredicateNodes(task *api.TaskInfo, nodes []*api.NodeI
 	lastProcessedNodeIndex.Store(newIndex)
 
 	return predicateNodes, fe
+}
+
+// BatchPredicateNodes returns the nodes that survive the batch predicate function,
+// recording the per-node rejection statuses in the returned FitErrors.
+func (ph *predicateHelper) BatchPredicateNodes(task *api.TaskInfo, nodes []*api.NodeInfo, fn api.BatchPredicateFn) ([]*api.NodeInfo, *api.FitErrors) {
+	fe := api.NewFitErrors()
+
+	survivors, statusByNode, err := fn(task, nodes)
+	if err != nil {
+		batchErr := fmt.Sprintf("batch predicate failed: %v", err)
+		for _, node := range nodes {
+			fe.SetNodeError(node.Name, api.NewFitError(task, node, batchErr))
+		}
+		return nil, fe
+	}
+
+	nodeByName := make(map[string]*api.NodeInfo, len(nodes))
+	for _, node := range nodes {
+		nodeByName[node.Name] = node
+	}
+	for nodeName, statuses := range statusByNode {
+		if len(statuses) == 0 {
+			continue
+		}
+		node, found := nodeByName[nodeName]
+		if !found {
+			klog.V(4).InfoS("Batch predicate reported unknown node", "node", nodeName)
+			continue
+		}
+		fe.SetNodeError(nodeName, api.NewFitErrWithStatus(task, node, statuses...))
+	}
+
+	return survivors, fe
 }
 
 func taskGroupID(task *api.TaskInfo) string {
