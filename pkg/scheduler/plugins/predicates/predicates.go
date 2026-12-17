@@ -229,7 +229,8 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	pl := ssn.PodLister
 
 	nodeMap := ssn.NodeMap
-	handle := k8s.NewFramework(nodeMap,
+	handle := k8s.NewFramework(nil,
+		k8s.WithSnapshotSharedLister(ssn.KubeSnapshot()),
 		k8s.WithSharedDRAManager(ssn.SharedDRAManager()),
 		k8s.WithSharedCSIManager(nodevolumelimits.NewCSIManager(ssn.InformerFactory().Storage().V1().CSINodes().Lister())),
 		k8s.WithClientSet(ssn.KubeClient()),
