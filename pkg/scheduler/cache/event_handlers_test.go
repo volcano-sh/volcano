@@ -1846,6 +1846,8 @@ func TestSchedulerCache_RequeuesHyperNodeClaimWhenParentReleasesChild(t *testing
 			}
 			oldParent := schedulingapi.BuildHyperNode("old-spine", 2, members)
 			newParent := schedulingapi.BuildHyperNode("new-spine", 2, members)
+			oldParent.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+			newParent.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
 			for _, hn := range []*topologyv1alpha1.HyperNode{rack, oldParent, newParent} {
 				require.NoError(t, store.Add(hn))
 			}
