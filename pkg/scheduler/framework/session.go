@@ -50,6 +50,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/gate"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -92,8 +93,10 @@ type Session struct {
 
 	// NodeMap is like Nodes except that it uses k8s NodeInfo api and should only
 	// be used in k8s compatible api scenarios such as in predicates and nodeorder plugins.
-	NodeMap   map[string]fwk.NodeInfo
-	PodLister *PodLister
+	NodeMap          map[string]fwk.NodeInfo
+	kubeSnapshotOnce sync.Once
+	kubeSnapshot     *k8s.Snapshot
+	PodLister        *PodLister
 
 	Tiers          []conf.Tier
 	Configurations []conf.Configuration
@@ -980,6 +983,14 @@ func (ssn *Session) AddEventHandler(eh *EventHandler) {
 // UpdateSchedulerNumaInfo update SchedulerNumaInfo
 func (ssn *Session) UpdateSchedulerNumaInfo(AllocatedSets map[string]api.ResNumaSets) {
 	ssn.cache.UpdateSchedulerNumaInfo(AllocatedSets)
+}
+
+// KubeSnapshot returns the session's shared Kubernetes snapshot, creating it on first use.
+func (ssn *Session) KubeSnapshot() *k8s.Snapshot {
+	ssn.kubeSnapshotOnce.Do(func() {
+		ssn.kubeSnapshot = k8s.NewSnapshot(ssn.NodeMap)
+	})
+	return ssn.kubeSnapshot
 }
 
 // KubeClient returns the kubernetes client
