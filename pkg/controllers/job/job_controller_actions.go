@@ -997,7 +997,7 @@ func (cc *jobcontroller) calcPGMinResources(job *batch.Job) *v1.ResourceList {
 		tp := TaskPriority{0, task}
 		pc := task.Template.Spec.PriorityClassName
 
-		if pc != "" {
+		if pc != "" && cc.pcLister != nil {
 			priorityClass, err := cc.pcLister.Get(pc)
 			if err != nil || priorityClass == nil {
 				klog.Warningf("Ignore task %s priority class %s: %v", task.Name, pc, err)
