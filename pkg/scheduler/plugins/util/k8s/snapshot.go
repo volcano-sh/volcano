@@ -105,26 +105,34 @@ func NewEmptySnapshot() *Snapshot {
 // NewSnapshot initializes a Snapshot struct and returns it. It's only used in batch scheduler(session scheduling) now.
 // For agent scheduler(fast path scheduling), it needs to use NewEmptySnapshot and update the snapshot from cache incrementally.
 func NewSnapshot(nodeInfoMap map[string]fwk.NodeInfo) *Snapshot {
-	nodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	havePodsWithAffinityNodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	havePodsWithRequiredAntiAffinityNodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	for _, v := range nodeInfoMap {
-		nodeInfoList = append(nodeInfoList, v)
-		if len(v.GetPodsWithAffinity()) > 0 {
-			havePodsWithAffinityNodeInfoList = append(havePodsWithAffinityNodeInfoList, v)
+	s := NewEmptySnapshot()
+	s.fwkInfo.nodeInfoMap = nodeInfoMap
+	s.fwkInfo.nodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	s.fwkInfo.havePodsWithAffinityNodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	for name, node := range nodeInfoMap {
+		s.fwkInfo.nodeInfoList = append(s.fwkInfo.nodeInfoList, node)
+		if len(node.GetPodsWithAffinity()) > 0 {
+			s.affinityNodeIndex[name] = len(s.fwkInfo.havePodsWithAffinityNodeInfoList)
+			s.fwkInfo.havePodsWithAffinityNodeInfoList = append(s.fwkInfo.havePodsWithAffinityNodeInfoList, node)
 		}
-		if len(v.GetPodsWithRequiredAntiAffinity()) > 0 {
-			havePodsWithRequiredAntiAffinityNodeInfoList = append(havePodsWithRequiredAntiAffinityNodeInfoList, v)
+		if len(node.GetPodsWithRequiredAntiAffinity()) > 0 {
+			s.antiAffinityNodeIndex[name] = len(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList)
+			s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = append(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, node)
 		}
 	}
 
-	s := NewEmptySnapshot()
-	s.fwkInfo.nodeInfoMap = nodeInfoMap
-	s.fwkInfo.nodeInfoList = nodeInfoList
-	s.fwkInfo.havePodsWithAffinityNodeInfoList = havePodsWithAffinityNodeInfoList
-	s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = havePodsWithRequiredAntiAffinityNodeInfoList
-
 	return s
+}
+
+// UpdateNodeAffinityLists keeps the affinity node indexes in sync when a
+// scheduling trial adds or removes a Pod from an existing framework NodeInfo.
+func (s *Snapshot) UpdateNodeAffinityLists(nodeName string) {
+	if _, found := s.fwkInfo.nodeInfoMap[nodeName]; !found {
+		return
+	}
+	s.updateAffinityList(nodeName)
+	s.updateRequiredAntiAffinity(nodeName)
 }
 
 func (s *Snapshot) AddOrUpdateNodes(nodes []*api.NodeInfo) {
