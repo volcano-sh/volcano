@@ -25,19 +25,14 @@ import (
 	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 )
 
-// PodFilter is a function to filter a pod. If pod passed return true else return false.
-type PodFilter func(*v1.Pod) bool
+// PodFilter reports whether a Pod should be included when listing Pods.
+type PodFilter = k8s.PodFilter
 
-// PodsLister interface represents anything that can list pods for a scheduler.
-type PodsLister interface {
-	// Returns the list of pods.
-	List(labels.Selector) ([]*v1.Pod, error)
-	// This is similar to "List()", but the returned slice does not
-	// contain pods that don't pass `podFilter`.
-	FilteredList(podFilter PodFilter, selector labels.Selector) ([]*v1.Pod, error)
-}
+// PodsLister lists Pods by label or with an additional filter.
+type PodsLister = k8s.PodsLister
 
 // PodLister is used in predicate and nodeorder plugin
 type PodLister struct {
