@@ -36,7 +36,6 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
-	scheduler "volcano.sh/volcano/pkg/scheduler/framework"
 )
 
 // Snapshot is a snapshot of cache NodeInfo and NodeTree order. The scheduler takes a
@@ -294,8 +293,17 @@ func (s *Snapshot) updateRequiredAntiAffinity(nodeName string) {
 	}
 }
 
-// Pods returns a PodLister
-func (s *Snapshot) Pods() scheduler.PodsLister {
+// PodFilter reports whether a Pod should be included when listing Pods.
+type PodFilter func(*v1.Pod) bool
+
+// PodsLister lists Pods by label or with an additional filter.
+type PodsLister interface {
+	List(selector labels.Selector) ([]*v1.Pod, error)
+	FilteredList(filter PodFilter, selector labels.Selector) ([]*v1.Pod, error)
+}
+
+// Pods returns the snapshot's Pod lister.
+func (s *Snapshot) Pods() PodsLister {
 	return podLister(s.fwkInfo.nodeInfoList)
 }
 
@@ -387,7 +395,7 @@ func (p podLister) List(selector labels.Selector) ([]*v1.Pod, error) {
 }
 
 // FilteredList returns a filtered list of pods in the snapshot.
-func (p podLister) FilteredList(filter scheduler.PodFilter, selector labels.Selector) ([]*v1.Pod, error) {
+func (p podLister) FilteredList(filter PodFilter, selector labels.Selector) ([]*v1.Pod, error) {
 	// podFilter is expected to return true for most or all of the pods. We
 	// can avoid expensive array growth without wasting too much memory by
 	// pre-allocating capacity.

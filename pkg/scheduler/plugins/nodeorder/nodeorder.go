@@ -180,27 +180,13 @@ func calculateWeight(args framework.Arguments) priorityWeight {
 func (pp *NodeOrderPlugin) OnSessionOpen(ssn *framework.Session) {
 	nodeMap := ssn.NodeMap
 	// Initialize k8s scheduling plugins
-	handle := k8s.NewFramework(nodeMap,
+	handle := k8s.NewFramework(nil,
+		k8s.WithSnapshotSharedLister(ssn.KubeSnapshot()),
 		k8s.WithClientSet(ssn.KubeClient()),
 		k8s.WithInformerFactory(ssn.InformerFactory()),
 	)
 	pp.Handle = handle
 	pp.InitPlugin()
-
-	// The predicates plugin adds and removes in-session Pods on the NodeInfos
-	// shared through ssn.NodeMap. Refresh this Snapshot's affinity-node lists
-	// so scoring sees affinity terms of Pods placed earlier in the Session.
-	// Event handlers run in plugin order, so this relies on predicates being
-	// configured before nodeorder, as in the default configurations.
-	updateAffinityLists := func(event *framework.Event) {
-		if snapshot, ok := handle.SnapshotSharedLister().(*k8s.Snapshot); ok {
-			snapshot.UpdateNodeAffinityLists(event.Task.NodeName)
-		}
-	}
-	ssn.AddEventHandler(&framework.EventHandler{
-		AllocateFunc:   updateAffinityLists,
-		DeallocateFunc: updateAffinityLists,
-	})
 
 	ssn.AddNodeOrderFn(pp.Name(), func(task *api.TaskInfo, node *api.NodeInfo) (float64, error) {
 		nodeInfo := nodeMap[node.Name]
