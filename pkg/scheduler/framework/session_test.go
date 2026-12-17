@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
@@ -12,7 +13,51 @@ import (
 	"volcano.sh/apis/pkg/apis/scheduling"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/cache"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
+	"volcano.sh/volcano/pkg/scheduler/util"
 )
+
+func TestSessionKubeSnapshot(t *testing.T) {
+	schedulerCache := cache.NewDefaultMockSchedulerCache("test-scheduler")
+	resources := api.BuildResourceList("4", "8Gi")
+	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n1", resources, nil)))
+
+	ssn := OpenSession(schedulerCache, nil, nil)
+	assert.Nil(t, ssn.kubeSnapshot, "opening a session with no snapshot consumers should not build a snapshot")
+	nodeInfo := ssn.NodeMap["n1"]
+
+	// Start two first callers together to exercise concurrent initialization.
+	start := make(chan struct{})
+	snapshots := make(chan *k8s.Snapshot, 2)
+	for range cap(snapshots) {
+		go func() {
+			<-start
+			snapshots <- ssn.KubeSnapshot()
+		}()
+	}
+	close(start)
+	first, second := <-snapshots, <-snapshots
+	CloseSession(ssn)
+
+	require.NotNil(t, first)
+	assert.Same(t, first, second)
+	got, err := first.Get("n1")
+	require.NoError(t, err)
+	assert.Same(t, nodeInfo, got)
+
+	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n2", resources, nil)))
+	nextSession := OpenSession(schedulerCache, nil, nil)
+	defer CloseSession(nextSession)
+	assert.Nil(t, nextSession.kubeSnapshot)
+	nextSnapshot := nextSession.KubeSnapshot()
+	require.NotNil(t, nextSnapshot)
+	assert.NotSame(t, first, nextSnapshot)
+	_, err = nextSnapshot.Get("n2")
+	assert.NoError(t, err)
+	_, err = first.Get("n2")
+	assert.Error(t, err)
+}
 
 func TestRefreshAllocatedHyperNodeOnTopologyGenerationChange(t *testing.T) {
 	root := api.NewHyperNodeInfo(&topologyv1alpha1.HyperNode{
