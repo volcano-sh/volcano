@@ -318,6 +318,11 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 		specChanged = membersChanged || tierChanged || oldSpec.TierName != hn.Spec.TierName
 	}
 
+	// A deterministic parent choice is needed when informer delivery order
+	// differs after a scheduler restart. Creation time is only a stable proxy:
+	// it does not record when a HyperNode first claimed a member.
+	preferredParentConflict := membersChanged && hni.hasPreferredParentConflict(hn)
+
 	// Reject invalid relationships before changing the last usable topology.
 	if membersChanged {
 		if err := hni.validateHyperNodeMembers(hn); err != nil {
@@ -387,9 +392,15 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 			return err
 		}
 
-		if err := hni.rebuildCache(name, nodes); err != nil {
+		var rebuildErr error
+		if preferredParentConflict {
+			rebuildErr = hni.rebuildAllCache(nodes)
+		} else {
+			rebuildErr = hni.rebuildCache(name, nodes)
+		}
+		if rebuildErr != nil {
 			hni.setReady(false)
-			return err
+			return rebuildErr
 		}
 
 		// For each child released above, find every other HyperNode whose spec
@@ -424,6 +435,37 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 	return nil
 }
 
+// hasPreferredParentConflict reports whether hn should take a claimed child
+// from its currently cached parent according to the stable parent ordering.
+func (hni *HyperNodesInfo) hasPreferredParentConflict(hn *topologyv1alpha1.HyperNode) bool {
+	for _, member := range hn.Spec.Members {
+		if member.Type != topologyv1alpha1.MemberTypeHyperNode || member.Selector.ExactMatch == nil {
+			continue
+		}
+		child := hni.hyperNodes[member.Selector.ExactMatch.Name]
+		if child == nil || child.Parent == "" || child.Parent == hn.Name {
+			continue
+		}
+		currentParent := hni.hyperNodes[child.Parent]
+		if currentParent != nil && currentParent.HyperNode != nil && hyperNodeComesBefore(hn, currentParent.HyperNode) {
+			return true
+		}
+	}
+	return false
+}
+
+// hyperNodeComesBefore defines the deterministic winner for conflicting
+// parent claims: older objects win, with name as a stable timestamp tie-break.
+func hyperNodeComesBefore(a, b *topologyv1alpha1.HyperNode) bool {
+	if a == nil || b == nil {
+		return b != nil
+	}
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
+}
+
 // validateHyperNodeMembers checks the proposed child edges against the cached tree.
 func (hni *HyperNodesInfo) validateHyperNodeMembers(hn *topologyv1alpha1.HyperNode) error {
 	var ancestors sets.Set[string]
@@ -442,7 +484,10 @@ func (hni *HyperNodesInfo) validateHyperNodeMembers(hn *topologyv1alpha1.HyperNo
 			return fmt.Errorf("cyclic dependency detected: HyperNode %s cannot have ancestor %s as a member", hn.Name, name)
 		}
 		if child := hni.hyperNodes[name]; child != nil && child.Parent != "" && child.Parent != hn.Name {
-			return fmt.Errorf("HyperNode %s already has a parent %s, and cannot set another parent %s", name, child.Parent, hn.Name)
+			currentParent := hni.hyperNodes[child.Parent]
+			if currentParent == nil || currentParent.HyperNode == nil || !hyperNodeComesBefore(hn, currentParent.HyperNode) {
+				return fmt.Errorf("HyperNode %s already has a parent %s, and cannot set another parent %s", name, child.Parent, hn.Name)
+			}
 		}
 	}
 	return nil
@@ -500,6 +545,16 @@ func (hni *HyperNodesInfo) BuildHyperNodeCache(hn *HyperNodeInfo, processed sets
 			}
 
 			if err := hni.addChild(hn.Name, memberName); err != nil {
+				child := hni.hyperNodes[memberName]
+				if child != nil && child.Parent != "" && child.Parent != hn.Name {
+					currentParent := hni.hyperNodes[child.Parent]
+					if currentParent != nil && currentParent.HyperNode != nil && hyperNodeComesBefore(currentParent.HyperNode, hn.HyperNode) {
+						// The cache rebuild visits preferred parents first. Ignore
+						// later conflicting claims to keep ownership deterministic.
+						klog.V(3).InfoS("Ignoring lower-priority HyperNode parent claim", "child", memberName, "parent", hn.Name, "err", err)
+						continue
+					}
+				}
 				return err
 			}
 
@@ -768,6 +823,35 @@ func (hni *HyperNodesInfo) rebuildCache(name string, nodes []*corev1.Node) error
 		}
 	}
 
+	return nil
+}
+
+// rebuildAllCache reconstructs derived topology in deterministic parent order.
+// It is used when a newly observed, higher-priority parent supersedes the
+// currently cached parent.
+func (hni *HyperNodesInfo) rebuildAllCache(nodes []*corev1.Node) error {
+	for name := range hni.hyperNodes {
+		delete(hni.realNodesSet, name)
+		hni.resetParent(name)
+		hni.resetChildren(name)
+	}
+
+	names := make([]string, 0, len(hni.hyperNodes))
+	for name := range hni.hyperNodes {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return hyperNodeComesBefore(hni.hyperNodes[names[i]].HyperNode, hni.hyperNodes[names[j]].HyperNode)
+	})
+
+	all := sets.New(names...)
+	processed := sets.New[string]()
+	ancestorsChain := sets.New[string]()
+	for _, name := range names {
+		if err := hni.BuildHyperNodeCache(hni.hyperNodes[name], processed, ancestorsChain, all, nodes); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
