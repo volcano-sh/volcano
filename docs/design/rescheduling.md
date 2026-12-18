@@ -2,6 +2,18 @@
 
 @[Thor-wl](https://github.com/Thor-wl); Dec 25th, 2021
 
+> **Implementation status:** this document is the original design proposal. Today the `rescheduling` plugin
+> implements only:
+> * the `lowNodeUtilization` strategy, the only strategy that is registered
+> (`pkg/scheduler/plugins/rescheduling/rescheduling.go`);
+> * the `interval` and `metricsPeriod` arguments and the `strategies` argument.
+>
+> Not implemented: the `offlineOnly`, `lowPriorityFirst`, `shortLifeTimeFirst`, `bigObjectFirst` and
+> `moreReplicasFirst` strategies, and the `queueSelector` and `labelSelector` arguments (the Queue Filter and Label
+> Filter). A strategy name that is not registered is skipped without any message, and the two selectors are never
+> read, so setting them does not restrict which pods can be evicted. In `lowNodeUtilization`, the `pods` threshold
+> is also not applied.
+
 ## Motivation
 As what [Issue1777](https://github.com/volcano-sh/volcano/issues/1777) describes, **Rescheduling** is important for the 
 following reasons:
@@ -21,42 +33,42 @@ and label filter.
 4. Execute the process above periodically.
 
 ### Resource Filter
-* Queue Filter
+* Queue Filter (not implemented)
 
   `Queue filtering` will filter resources in specified queue. Then the rescheduling process only works on the result set.
 
-* Label Filter
+* Label Filter (not implemented)
 
   `Label Filter` will filter pods with specified labels. Then the rescheduling process only works on the result set.
 
 ### Rescheduling Strategy
-* OfflineOnly
+* OfflineOnly (not implemented)
 
     `OfflineOnly`, abbreviated as `OLO`, will only pick out offline workloads, which are attached with annotation
 `preemptable: true`, and then reschedule them only.
 
-* LowPriorityFirst
+* LowPriorityFirst (not implemented)
 
     `LowPriorityFirst`, abbreviated as `LPF`, will sort workloads by priority and then reschedule pods in ascending 
 order.
 
-* ShortLifeTimeFirst
+* ShortLifeTimeFirst (not implemented)
 
   `ShortLifeTimeFirst`, abbreviated as `SLTF`, will sort workloads by running time. Pods with the shortest lift time 
 will be rescheduled first. This strategy can make sure workloads with long task type goes healthily without interruptions.
 
-* BigObjectFirst
+* BigObjectFirst (not implemented)
 
     `BigObjectFirst`, abbreviated as `BOF`, will select workloads which request the most **dominate resource** and reschedule
 them first. It helps improve system throughout and avoid small workloads' starvation.
 
-* MoreReplicasFirst
+* MoreReplicasFirst (not implemented)
   
     `MoreReplicasFirst`, abbreviated as `MRF`, will sort workloads by replicas number. Workloads with the most replicas
 will be rescheduled first. This strategy is friendly to `gang scheduling` for it will consider the `minAvailable` in 
 volcano jobs.
 
-* Others
+* Others (not implemented)
     Implement the [Policy and Strategies](https://github.com/kubernetes-sigs/descheduler#policy-and-strategies) listed 
 for [Descheduler](https://github.com/kubernetes-sigs/descheduler)
 
@@ -78,25 +90,29 @@ tiers:
         arguments:
           interval: 5m           ## optional, the strategies will be called in this duration periodically. 5 minutes by default.
           metricsPeriod: 5m      ## optional, the metrics will be used during this plugin. 5 minutes by default.
-          strategies:            ## required, strategies working in order
-            - name: offlineOnly
-            - name: lowPriorityFirst
+          strategies:            ## optional, strategies working in order. lowNodeUtilization by default.
+            ## offlineOnly and lowPriorityFirst are not implemented; they are skipped without a message.
+            # - name: offlineOnly
+            # - name: lowPriorityFirst
             - name: lowNodeUtilization
               params:
                 thresholds:
                   "cpu" : 20
                   "memory": 20
-                  "pods": 20
+                  ## "pods" is not applied by the current implementation.
+                  # "pods": 20
                 targetThresholds:
                   "cpu" : 50
                   "memory": 50
-                  "pods": 50
-          queueSelector:         ## optional, select workloads in specified queues as potential evictees. All queues by default.
-            - default
-            - test-queue
-          labelSelector:         ## optional, select workloads with specified labels as potential evictees. All labels by default.
-            business: offline
-            team: test
+                  # "pods": 50
+          ## queueSelector and labelSelector are not implemented: they are never read, so they do not
+          ## restrict which pods are evicted.
+          # queueSelector:         ## optional, select workloads in specified queues as potential evictees. All queues by default.
+          #   - default
+          #   - test-queue
+          # labelSelector:         ## optional, select workloads with specified labels as potential evictees. All labels by default.
+          #   business: offline
+          #   team: test
   - plugins:
       - name: overcommit
       - name: drf
