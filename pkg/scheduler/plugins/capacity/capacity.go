@@ -99,6 +99,10 @@ type queueAttr struct {
 	resourceClaimRefs map[string]int
 	// reservedSubtree is the aggregate Resreq of gate-reserved tasks in this queue and its descendants.
 	reservedSubtree *api.Resource
+	// reservedBeyondInqueue is the part of the queue's (and its descendants') gate-reserved tasks
+	// that inqueue does not already cover, summed per job. Allocation counts every gate
+	// reservation, enqueue counts inqueue plus this, so both see the same capacity.
+	reservedBeyondInqueue *api.Resource
 }
 
 // draQuotaAttr holds DRA quota tracking state for a queue
@@ -800,6 +804,14 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		}
 		deductedResources := job.DeductSchGatedResources(job.GetMinResources())
 		attr.inqueue.Add(deductedResources)
+		// The job was Pending, so its gate reservations were all counted beyond inqueue. Its
+		// minResources are now in inqueue: keep beyond inqueue only what they do not cover.
+		var coveredReserved *api.Resource
+		if utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) {
+			coveredReserved = jobReservedBeyondInqueue(job, api.EmptyResource()).
+				Sub(jobReservedBeyondInqueue(job, deductedResources))
+			attr.reservedBeyondInqueue.Sub(coveredReserved)
+		}
 		var minDRAReq map[string]*api.DRAResource
 		if cp.dynamicResourceAllocationEnable && attr.dra != nil {
 			minDRAReq = job.GetMinDRAResources()
@@ -812,6 +824,9 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 			for _, ancestorID := range attr.ancestors {
 				ancestorAttr := cp.queueOpts[ancestorID]
 				ancestorAttr.inqueue.Add(deductedResources)
+				if coveredReserved != nil {
+					ancestorAttr.reservedBeyondInqueue.Sub(coveredReserved)
+				}
 				if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && minDRAReq != nil {
 					updateDRAInqueue(ancestorAttr.dra, minDRAReq)
 				}
@@ -1135,27 +1150,9 @@ func (cp *capacityPlugin) buildQueueAttrs(ssn *framework.Session) {
 			}
 		}
 
-		if job.PodGroup.Status.Phase == scheduling.PodGroupInqueue {
-			// calculate inqueue resource for inqueue jobs
-			// deduct already-allocated task resources from minResources to avoid double-counting:
-			// tasks in Allocated/Binding state are already tracked in attr.allocated (via AllocatedStatus),
-			// but the PodGroup stays Inqueue until tasks reach Running/Bound (ScheduledStatus).
-			// Without this deduction, the same resources appear in both attr.allocated and attr.inqueue.
-			if job.PodGroup.Spec.MinResources != nil {
-				inqueued := util.GetInqueueResource(job, job.Allocated)
-				attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
-			}
-		}
-
-		// calculate inqueue resource for running jobs
-		// the judgement 'job.PodGroup.Status.Running >= job.PodGroup.Spec.MinMember' will work on cases such as the following condition:
-		// Considering a Spark job is completed(driver pod is completed) while the podgroup keeps running, the allocated resource will be reserved again if without the judgement.
-		if job.PodGroup.Status.Phase == scheduling.PodGroupRunning &&
-			job.PodGroup.Spec.MinResources != nil &&
-			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
-			inqueued := util.GetInqueueResource(job, job.Allocated)
-			attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
-		}
+		inqueue := jobInqueue(job)
+		attr.inqueue.Add(inqueue)
+		attr.reservedBeyondInqueue.Add(jobReservedBeyondInqueue(job, inqueue))
 		attr.elastic.Add(job.GetElasticResources())
 		klog.V(5).Infof("Queue %s allocated <%s> request <%s> inqueue <%s> elastic <%s>",
 			attr.name, attr.allocated.String(), attr.request.String(), attr.inqueue.String(), attr.elastic.String())
@@ -1250,6 +1247,7 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 		oldAllocated := attr.allocated.Clone()
 		oldRequest := attr.request.Clone()
 		oldInqueue := attr.inqueue.Clone()
+		oldBeyondInqueue := attr.reservedBeyondInqueue.Clone()
 		oldElastic := attr.elastic.Clone()
 		var oldDRA *draQuotaAttr
 		if attr.dra != nil {
@@ -1272,29 +1270,15 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 			}
 		}
 
-		if job.PodGroup.Status.Phase == scheduling.PodGroupInqueue {
-			// same double-counting fix as buildQueueAttrs: deduct already-allocated resources
-			// so tasks in Allocated/Binding state are not counted in both attr.allocated and attr.inqueue.
-			if job.PodGroup.Spec.MinResources != nil {
-				inqueued := util.GetInqueueResource(job, job.Allocated)
-				attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
-			}
-		}
-
-		// calculate inqueue resource for running jobs
-		// the judgement 'job.PodGroup.Status.Running >= job.PodGroup.Spec.MinMember' will work on cases such as the following condition:
-		// Considering a Spark job is completed(driver pod is completed) while the podgroup keeps running, the allocated resource will be reserved again if without the judgement.
-		if job.PodGroup.Status.Phase == scheduling.PodGroupRunning &&
-			job.PodGroup.Spec.MinResources != nil &&
-			int32(util.CalculateAllocatedTaskNum(job)) >= job.PodGroup.Spec.MinMember {
-			inqueued := util.GetInqueueResource(job, job.Allocated)
-			attr.inqueue.Add(job.DeductSchGatedResources(inqueued))
-		}
+		inqueue := jobInqueue(job)
+		attr.inqueue.Add(inqueue)
+		attr.reservedBeyondInqueue.Add(jobReservedBeyondInqueue(job, inqueue))
 		attr.elastic.Add(job.GetElasticResources())
 
 		allocatedDelta := attr.allocated.Clone().Sub(oldAllocated)
 		requestDelta := attr.request.Clone().Sub(oldRequest)
 		inqueueDelta := attr.inqueue.Clone().Sub(oldInqueue)
+		beyondInqueueDelta := attr.reservedBeyondInqueue.Clone().Sub(oldBeyondInqueue)
 		elasticDelta := attr.elastic.Clone().Sub(oldElastic)
 
 		var draDelta map[string]*api.DRAResource
@@ -1307,6 +1291,7 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 			ancestorAttr.allocated.Add(allocatedDelta)
 			ancestorAttr.request.Add(requestDelta)
 			ancestorAttr.inqueue.Add(inqueueDelta)
+			ancestorAttr.reservedBeyondInqueue.Add(beyondInqueueDelta)
 			ancestorAttr.elastic.Add(elasticDelta)
 			if cp.dynamicResourceAllocationEnable && ancestorAttr.dra != nil && draDelta != nil {
 				// Only propagate Delta for DeviceClasses that are configured in ancestor's capability
@@ -1449,6 +1434,8 @@ func (cp *capacityPlugin) newQueueAttr(queue *api.QueueInfo) *queueAttr {
 		realCapability:    api.EmptyResource(),
 		resourceClaimRefs: make(map[string]int),
 		reservedSubtree:   api.EmptyResource(),
+
+		reservedBeyondInqueue: api.EmptyResource(),
 	}
 	if len(queue.Queue.Spec.Capability) != 0 {
 		attr.capability = api.NewResource(queue.Queue.Spec.Capability)
@@ -1644,6 +1631,48 @@ func (cp *capacityPlugin) removeTaskFromReservedCache(queueID api.QueueID, taskI
 	klog.V(4).Infof("Removed task <%s> from reserved cache for queue <%s>", taskID, queueID)
 }
 
+// jobInqueue returns what job adds to its queue's inqueue: the remaining minResources
+// (minus what is already allocated and what other scheduling gates hold back) of an
+// Inqueue PodGroup, or of a Running one that still has minMember tasks allocated. A
+// Running PodGroup below minMember adds nothing, so a PodGroup whose tasks have finished
+// while it stays Running does not reserve its minResources again.
+func jobInqueue(job *api.JobInfo) *api.Resource {
+	pg := job.PodGroup
+	if pg == nil || pg.Spec.MinResources == nil {
+		return api.EmptyResource()
+	}
+	tracked := pg.Status.Phase == scheduling.PodGroupInqueue ||
+		(pg.Status.Phase == scheduling.PodGroupRunning &&
+			int32(util.CalculateAllocatedTaskNum(job)) >= pg.Spec.MinMember)
+	if !tracked {
+		return api.EmptyResource()
+	}
+	return job.DeductSchGatedResources(util.GetInqueueResource(job, job.Allocated))
+}
+
+// isGateReserved reports whether task holds a gate reservation: its queue allocation gate
+// was removed, but it is still Pending. Allocation counts such tasks against their queue.
+func isGateReserved(task *api.TaskInfo) bool {
+	return task.Status == api.Pending && !task.SchGated && api.HasQueueAllocationGateAnnotation(task.Pod)
+}
+
+// jobReservedBeyondInqueue returns the part of job's gate reservations that its inqueue does
+// not cover, per resource. A reservation inside the job's remaining minResources is already
+// in inqueue, so it adds nothing here; one beyond it (minMember below the replica count,
+// or a job inqueue does not track, such as a Running PodGroup whose driver failed) does.
+func jobReservedBeyondInqueue(job *api.JobInfo, inqueue *api.Resource) *api.Resource {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) {
+		return api.EmptyResource()
+	}
+	reserved := api.EmptyResource()
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		if isGateReserved(task) {
+			reserved.Add(task.Resreq)
+		}
+	}
+	return api.ExceededPart(reserved, inqueue)
+}
+
 // buildQueueReservedTasksCache rebuilds the reserved tasks cache for this scheduling cycle from
 // pending tasks that already passed capacity (no gate but carrying the gate annotation).
 func (cp *capacityPlugin) buildQueueReservedTasksCache(ssn *framework.Session) {
@@ -1651,7 +1680,7 @@ func (cp *capacityPlugin) buildQueueReservedTasksCache(ssn *framework.Session) {
 
 	for _, job := range ssn.Jobs {
 		for _, task := range job.TaskStatusIndex[api.Pending] {
-			if !task.SchGated && api.HasQueueAllocationGateAnnotation(task.Pod) {
+			if isGateReserved(task) {
 				cp.addTaskToReservedCache(job.Queue, task)
 			}
 		}
@@ -1764,11 +1793,28 @@ func (cp *capacityPlugin) checkQueueAllocatableHierarchically(ssn *framework.Ses
 func (cp *capacityPlugin) jobEnqueueable(queue *api.QueueInfo, job *api.JobInfo) (bool, []string) {
 	attr := cp.queueOpts[queue.UID]
 	minReq := job.GetMinResources()
+	reservedBeyondInqueue := attr.reservedBeyondInqueue
+	if reservedBeyondInqueue == nil {
+		reservedBeyondInqueue = api.EmptyResource()
+	}
 
-	klog.V(5).Infof("job %s min resource <%s>, queue %s capability <%s> allocated <%s> inqueue <%s> elastic <%s>",
-		job.Name, minReq.String(), queue.Name, attr.realCapability.String(), attr.allocated.String(), attr.inqueue.String(), attr.elastic.String())
+	klog.V(5).Infof("job %s min resource <%s>, queue %s capability <%s> allocated <%s> inqueue <%s> reserved beyond inqueue <%s> elastic <%s>",
+		job.Name, minReq.String(), queue.Name, attr.realCapability.String(), attr.allocated.String(), attr.inqueue.String(), reservedBeyondInqueue.String(), attr.elastic.String())
 	// The queue resource quota limit has not reached
-	r := minReq.Clone().Add(attr.allocated).Add(attr.inqueue).Sub(attr.elastic)
+	need := minReq.Clone()
+	var own *api.Resource
+	if utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) {
+		// The job's own gate reservations are already in the queue's reservedBeyondInqueue, so
+		// count only the larger of them and its minResources, not both (a Pending job that
+		// kept an approved pod would otherwise block itself).
+		own = jobReservedBeyondInqueue(job, jobInqueue(job))
+		need.SetMaxResource(own)
+	}
+	r := need.Add(attr.allocated).Add(attr.inqueue).Sub(attr.elastic)
+	if own != nil {
+		// Gate reservations of other jobs that inqueue does not cover, which allocation already counts.
+		r.Add(reservedBeyondInqueue).Sub(own)
+	}
 
 	valid, reasons := r.LessEqualWithDimensionAndResourcesName(attr.realCapability, minReq)
 	if !valid {
@@ -1842,21 +1888,22 @@ func (qa *queueAttr) Clone() *queueAttr {
 	}
 
 	cloned := &queueAttr{
-		queueID:           qa.queueID,
-		name:              qa.name,
-		share:             qa.share,
-		deserved:          qa.deserved.Clone(),
-		allocated:         qa.allocated.Clone(),
-		request:           qa.request.Clone(),
-		elastic:           qa.elastic.Clone(),
-		inqueue:           qa.inqueue.Clone(),
-		dra:               qa.dra.Clone(),
-		capability:        qa.capability.Clone(),
-		realCapability:    qa.realCapability.Clone(),
-		guarantee:         qa.guarantee.Clone(),
-		resourceClaimRefs: make(map[string]int, len(qa.resourceClaimRefs)),
-		children:          make(map[api.QueueID]*queueAttr),
-		reservedSubtree:   qa.reservedSubtree.Clone(),
+		queueID:               qa.queueID,
+		name:                  qa.name,
+		share:                 qa.share,
+		deserved:              qa.deserved.Clone(),
+		allocated:             qa.allocated.Clone(),
+		request:               qa.request.Clone(),
+		elastic:               qa.elastic.Clone(),
+		inqueue:               qa.inqueue.Clone(),
+		dra:                   qa.dra.Clone(),
+		capability:            qa.capability.Clone(),
+		realCapability:        qa.realCapability.Clone(),
+		guarantee:             qa.guarantee.Clone(),
+		resourceClaimRefs:     make(map[string]int, len(qa.resourceClaimRefs)),
+		children:              make(map[api.QueueID]*queueAttr),
+		reservedSubtree:       qa.reservedSubtree.Clone(),
+		reservedBeyondInqueue: qa.reservedBeyondInqueue.Clone(),
 	}
 
 	if len(qa.ancestors) > 0 {

@@ -18,6 +18,7 @@ package schedulinggates
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -409,4 +410,274 @@ var _ = ginkgo.Describe("Scheduling Gates E2E Test", func() {
 		err = ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), "pod-hier-2", metav1.DeleteOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
+
+	// A pod whose gate was removed but that never schedules holds a reservation,
+	// while its job adds nothing to the queue's inqueue (none of its tasks is still
+	// allocated). Allocation counts the reservation, but enqueue must count it too,
+	// or new jobs are admitted into capacity that is already taken and their pods
+	// stay gated.
+	ginkgo.It("Orphaned reservation is counted at enqueue and keeps new PodGroups Pending", func() {
+		const (
+			queueName = "gates-orphan-queue"
+			orphanPG  = "test-pg-orphan"
+			newPG     = "test-pg-new"
+			orphanPod = "pod-orphan"
+		)
+
+		cmc := useCapacityPlugin()
+		defer cmc.UndoChanged()
+
+		ctx := e2eutil.InitTestContext(e2eutil.Options{
+			NodesNumLimit: 2,
+			NodesResourceLimit: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2000m"),
+				corev1.ResourceMemory: resource.MustParse("2048Mi"),
+			},
+		})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		createOpenQueue(ctx, queueName, corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1000m"),
+			corev1.ResourceMemory: resource.MustParse("1024Mi"),
+		})
+		defer e2eutil.DeleteQueue(ctx, queueName)
+
+		ginkgo.By("Orphaned pod (cpu 800m) is ungated and stays Pending, holding a reservation")
+		// No minResources: the PodGroup adds nothing to inqueue, the same accounting
+		// state as a job none of whose tasks is still allocated.
+		createPodGroup(ctx, orphanPG, queueName, nil)
+		createGatedPod(ctx, orphanPod, orphanPG, queueName, corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("800m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		}, map[string]string{"kubernetes.io/fake-node": "fake"})
+		gomega.Eventually(func() bool {
+			pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), orphanPod, metav1.GetOptions{})
+			return err == nil && !e2eutil.PodHasSchedulingGates(pod, schedulingv1beta1.QueueAllocationGateKey)
+		}, e2eutil.FiveMinute, 500*time.Millisecond).Should(gomega.BeTrue())
+
+		ginkgo.By("New PodGroup (minResources cpu 500m) is not admitted: 800m reserved + 500m exceeds 1000m")
+		pg := createPodGroup(ctx, newPG, queueName, &corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		})
+		// A new PodGroup starts with an empty phase, which the scheduler treats as
+		// Pending (JobInfo.IsPending). Only admission (Inqueue or later) is a failure.
+		gomega.Consistently(func() schedulingv1beta1.PodGroupPhase {
+			return podGroupPhase(ctx, newPG)
+		}, 30*time.Second, 1*time.Second).Should(
+			gomega.BeElementOf(schedulingv1beta1.PodGroupPhase(""), schedulingv1beta1.PodGroupPending),
+			"enqueue must count the orphan's reservation, so the new PodGroup must not be admitted")
+
+		ginkgo.By("Orphaned pod deleted, the new PodGroup is admitted")
+		err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), orphanPod, metav1.DeleteOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = e2eutil.WaitPodGroupPhase(ctx, pg, schedulingv1beta1.PodGroupInqueue)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
+
+	// Guards the enqueue fix against double counting: a reservation inside an
+	// admitted job's minResources is already in inqueue, so it must not be counted
+	// again. Passes before the fix too; a fix that adds every reservation at enqueue
+	// would break it.
+	ginkgo.It("Reservation inside an admitted job's minResources is not counted twice at enqueue", func() {
+		const (
+			queueName = "gates-nodouble-queue"
+			pgA       = "test-pg-a"
+			pgB       = "test-pg-b"
+			podA      = "pod-a"
+		)
+
+		cmc := useCapacityPlugin()
+		defer cmc.UndoChanged()
+
+		ctx := e2eutil.InitTestContext(e2eutil.Options{
+			NodesNumLimit: 2,
+			NodesResourceLimit: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2000m"),
+				corev1.ResourceMemory: resource.MustParse("2048Mi"),
+			},
+		})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		createOpenQueue(ctx, queueName, corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1000m"),
+			corev1.ResourceMemory: resource.MustParse("1024Mi"),
+		})
+		defer e2eutil.DeleteQueue(ctx, queueName)
+
+		ginkgo.By("Admitted job A (minResources cpu 800m) has an ungated Pending pod of the same size")
+		req := corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("800m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		}
+		createPodGroup(ctx, pgA, queueName, &req)
+		createGatedPod(ctx, podA, pgA, queueName, req, map[string]string{"kubernetes.io/fake-node": "fake"})
+		gomega.Eventually(func() bool {
+			pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), podA, metav1.GetOptions{})
+			return err == nil && !e2eutil.PodHasSchedulingGates(pod, schedulingv1beta1.QueueAllocationGateKey)
+		}, e2eutil.FiveMinute, 500*time.Millisecond).Should(gomega.BeTrue())
+
+		ginkgo.By("Job B (minResources cpu 200m) is admitted: 800m inqueue + 200m fits in 1000m")
+		pg := createPodGroup(ctx, pgB, queueName, &corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("200m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		})
+		err := e2eutil.WaitPodGroupPhase(ctx, pg, schedulingv1beta1.PodGroupInqueue)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+			"job A's reservation is already in inqueue and must not be counted twice")
+
+		// Clean up the pod so DeleteQueue can close the queue
+		err = ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), podA, metav1.DeleteOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
+
+	// An admitted job with more pods than its minimum: its minResources cover only one
+	// pod, but allocation approves all four. Allocation counts all four reservations, so
+	// enqueue must count the three that minResources does not cover, or new jobs are
+	// admitted into capacity that is already taken and their pods stay gated.
+	ginkgo.It("Reservations beyond an admitted job's minResources are counted at enqueue", func() {
+		const (
+			queueName = "gates-beyond-queue"
+			pgA       = "test-pg-a"
+			pgB       = "test-pg-b"
+			podCount  = 4
+		)
+
+		cmc := useCapacityPlugin()
+		defer cmc.UndoChanged()
+
+		ctx := e2eutil.InitTestContext(e2eutil.Options{
+			NodesNumLimit: 2,
+			NodesResourceLimit: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2000m"),
+				corev1.ResourceMemory: resource.MustParse("2048Mi"),
+			},
+		})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		createOpenQueue(ctx, queueName, corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1000m"),
+			corev1.ResourceMemory: resource.MustParse("1024Mi"),
+		})
+		defer e2eutil.DeleteQueue(ctx, queueName)
+
+		ginkgo.By("Job A (minResources cpu 200m, one pod) has four ungated Pending pods of cpu 200m")
+		podReq := corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("200m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		}
+		minReq := podReq
+		createPodGroup(ctx, pgA, queueName, &minReq)
+		podNames := make([]string, podCount)
+		for i := range podNames {
+			podNames[i] = fmt.Sprintf("pod-a-%d", i)
+			createGatedPod(ctx, podNames[i], pgA, queueName, podReq, map[string]string{"kubernetes.io/fake-node": "fake"})
+		}
+		for _, name := range podNames {
+			gomega.Eventually(func() bool {
+				pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), name, metav1.GetOptions{})
+				return err == nil && !e2eutil.PodHasSchedulingGates(pod, schedulingv1beta1.QueueAllocationGateKey)
+			}, e2eutil.FiveMinute, 500*time.Millisecond).Should(gomega.BeTrue())
+		}
+
+		ginkgo.By("New PodGroup (minResources cpu 500m) is not admitted: 800m reserved + 500m exceeds 1000m")
+		pg := createPodGroup(ctx, pgB, queueName, &corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		})
+		gomega.Consistently(func() schedulingv1beta1.PodGroupPhase {
+			return podGroupPhase(ctx, pgB)
+		}, 30*time.Second, 1*time.Second).Should(
+			gomega.BeElementOf(schedulingv1beta1.PodGroupPhase(""), schedulingv1beta1.PodGroupPending),
+			"enqueue must count the reservations beyond job A's minResources, so the new PodGroup must not be admitted")
+
+		ginkgo.By("Job A's pods deleted, the new PodGroup is admitted")
+		for _, name := range podNames {
+			err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+		err := e2eutil.WaitPodGroupPhase(ctx, pg, schedulingv1beta1.PodGroupInqueue)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
 })
+
+// useCapacityPlugin replaces the proportion plugin with capacity in the e2e scheduler
+// config. The caller must defer UndoChanged on the result.
+func useCapacityPlugin() *e2eutil.ConfigMapCase {
+	cmc := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+	_ = cmc.ChangeBy(func(data map[string]string) (bool, map[string]string) {
+		return e2eutil.ModifySchedulerConfig(data, func(sc *e2eutil.SchedulerConfiguration) bool {
+			for _, tier := range sc.Tiers {
+				for i, plugin := range tier.Plugins {
+					if plugin.Name == "proportion" {
+						tier.Plugins[i] = e2eutil.PluginOption{Name: "capacity"}
+						return true
+					}
+				}
+			}
+			return false
+		})
+	})
+	return cmc
+}
+
+// createOpenQueue creates a queue with the given capability and waits until it is open.
+func createOpenQueue(ctx *e2eutil.TestContext, name string, capability corev1.ResourceList) {
+	_, err := ctx.Vcclient.SchedulingV1beta1().Queues().Create(context.TODO(),
+		&schedulingv1beta1.Queue{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       schedulingv1beta1.QueueSpec{Weight: 1, Capability: capability},
+		}, metav1.CreateOptions{})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = e2eutil.WaitQueueStatus(func() (bool, error) {
+		q, err := ctx.Vcclient.SchedulingV1beta1().Queues().Get(context.TODO(), name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return q.Status.State == schedulingv1beta1.QueueStateOpen, nil
+	})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+// createPodGroup creates a PodGroup with minMember 1 in the given queue. A nil
+// minResources leaves it unset.
+func createPodGroup(ctx *e2eutil.TestContext, name, queue string, minResources *corev1.ResourceList) *schedulingv1beta1.PodGroup {
+	pg, err := ctx.Vcclient.SchedulingV1beta1().PodGroups(ctx.Namespace).Create(context.TODO(),
+		&schedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ctx.Namespace},
+			Spec: schedulingv1beta1.PodGroupSpec{
+				MinMember:    1,
+				Queue:        queue,
+				MinResources: minResources,
+			},
+		}, metav1.CreateOptions{})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return pg
+}
+
+// createGatedPod creates a pod that opts in to the queue allocation gate.
+func createGatedPod(ctx *e2eutil.TestContext, name, pgName, queue string, req corev1.ResourceList, nodeSelector map[string]string) *corev1.Pod {
+	pod := e2eutil.CreatePod(ctx, e2eutil.PodSpec{
+		Name: name,
+		Req:  req,
+		Annotations: map[string]string{
+			"scheduling.k8s.io/group-name":           pgName,
+			schedulingv1beta1.QueueAllocationGateKey: "true",
+			schedulingv1beta1.QueueNameAnnotationKey: queue,
+		},
+		SchedulerName: "volcano",
+		RestartPolicy: corev1.RestartPolicyNever,
+		NodeSelector:  nodeSelector,
+	})
+	gomega.Expect(e2eutil.PodHasSchedulingGates(pod, schedulingv1beta1.QueueAllocationGateKey)).
+		To(gomega.BeTrue(), "webhook must inject the QueueAllocationGate")
+	return pod
+}
+
+// podGroupPhase returns the current phase of the named PodGroup.
+func podGroupPhase(ctx *e2eutil.TestContext, name string) schedulingv1beta1.PodGroupPhase {
+	pg, err := ctx.Vcclient.SchedulingV1beta1().PodGroups(ctx.Namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return pg.Status.Phase
+}
