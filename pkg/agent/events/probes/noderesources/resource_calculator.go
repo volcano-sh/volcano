@@ -87,10 +87,11 @@ func (r *historicalUsageCalculator) RefreshCfg(cfg *api.ColocationConfig) error 
 	set := sets.New[string]()
 	typ := strings.Split(*cfg.OverSubscriptionConfig.OverSubscriptionTypes, ",")
 	for _, resType := range typ {
+		resType = strings.TrimSpace(resType)
 		if resType == "" {
 			continue
 		}
-		set.Insert(strings.TrimSpace(resType))
+		set.Insert(resType)
 	}
 	r.resourceTypes = set
 	return nil
@@ -160,10 +161,11 @@ func (r *historicalUsageCalculator) getOverSubscriptionTypes(node *v1.Node) map[
 	ret = make(map[v1.ResourceName]bool)
 	typ := strings.Split(value, ",")
 	for _, resType := range typ {
+		resType = strings.TrimSpace(resType)
 		if resType == "" {
 			continue
 		}
-		ret[v1.ResourceName(strings.TrimSpace(resType))] = true
+		ret[v1.ResourceName(resType)] = true
 	}
 	return ret
 }
