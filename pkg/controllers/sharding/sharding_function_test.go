@@ -20,8 +20,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8slisterv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -174,4 +178,61 @@ func TestSchedulerConfigParsing(t *testing.T) {
 	assert.Equal(t, 0.0, volcanoConfig.Policies[0].Arguments["minCPUUtil"])
 	assert.Equal(t, 0.4, volcanoConfig.Policies[0].Arguments["maxCPUUtil"])
 	assert.Equal(t, "node-limit", volcanoConfig.Policies[1].Name)
+}
+
+type failingNodeLister struct {
+	k8slisterv1.NodeLister
+	nodes       []*corev1.Node
+	missingName string
+}
+
+func (f *failingNodeLister) List(selector labels.Selector) ([]*corev1.Node, error) {
+	return f.nodes, nil
+}
+
+func (f *failingNodeLister) Get(name string) (*corev1.Node, error) {
+	if name == f.missingName {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, name)
+	}
+	return f.NodeLister.Get(name)
+}
+
+// TestRefreshNodeMetricsContinuesOnError verifies that a failure on one node
+// does not abort metrics refresh for the remaining nodes.
+func TestRefreshNodeMetricsContinuesOnError(t *testing.T) {
+	healthyNode := CreateTestNode("healthy-node", "8", false, nil)
+	missingNode := CreateTestNode("missing-node", "8", false, nil)
+
+	opt := &TestControllerOption{
+		InitialObjects:  []runtime.Object{healthyNode},
+		ShardSyncPeriod: 2 * time.Second,
+	}
+
+	testCtrl := newTestShardingController(t, opt)
+	defer closeTestShardingController(testCtrl)
+
+	controller := testCtrl.Controller
+
+	// Clear cached metrics so refreshNodeMetrics must recalculate for both nodes.
+	controller.metricsMutex.Lock()
+	controller.nodeMetricsCache = make(map[string]*NodeMetrics)
+	controller.metricsMutex.Unlock()
+
+	origLister := controller.nodeLister
+	controller.nodeLister = &failingNodeLister{
+		NodeLister:  origLister,
+		nodes:       []*corev1.Node{missingNode, healthyNode},
+		missingName: missingNode.Name,
+	}
+
+	controller.refreshNodeMetrics()
+
+	controller.metricsMutex.RLock()
+	missingMetrics := controller.GetNodeMetrics(missingNode.Name)
+	healthyMetrics := controller.GetNodeMetrics(healthyNode.Name)
+	controller.metricsMutex.RUnlock()
+
+	assert.Nil(t, missingMetrics, "missing node should not have metrics")
+	assert.NotNil(t, healthyMetrics, "healthy node metrics should still be refreshed")
+	assert.Equal(t, healthyNode.Name, healthyMetrics.NodeName)
 }
