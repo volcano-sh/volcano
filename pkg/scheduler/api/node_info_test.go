@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/cpuset"
@@ -49,6 +50,73 @@ func makeNodeOthers(nodeName string, node *v1.Node) map[string]interface{} {
 		others[vnpu.DeviceName] = d
 	}
 	return others
+}
+
+func TestNodeInfoRetainsReleasingVGPU(t *testing.T) {
+	previous := vgpu.VGPUEnable
+	vgpu.VGPUEnable = true
+	t.Cleanup(func() { vgpu.VGPUEnable = previous })
+
+	node := NewNodeInfo(buildNode("n1", nil, BuildResourceList("8000m", "10G", ScalarResource{Name: "pods", Value: "20"})))
+	sharing, ok := vgpu.GetSharingHandler("hami-core")
+	if !ok {
+		t.Fatal("missing HAMi sharing handler")
+	}
+	card := vgpu.NewGPUDevice(0, 40960)
+	card.UUID = "GPU-0"
+	card.Type = "NVIDIA"
+	card.Number = 10
+	node.Others[vgpu.DeviceName] = &vgpu.GPUDevices{
+		Name: node.Name, Sharing: sharing, Device: map[int]*vgpu.GPUDevice{0: card},
+	}
+	pod := buildPod("ns", "victim", "n1", v1.PodRunning, BuildResourceList("1000m", "1G"), nil, nil)
+	pod.Annotations = map[string]string{vgpu.AssignedIDsAnnotations: "GPU-0,NVIDIA,38912,20"}
+	pod.UID = "victim"
+	task := NewTaskInfo(pod)
+	if err := node.AddTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if card.UsedMem != 38912 {
+		t.Fatalf("running pod card usage = %d, want 38912", card.UsedMem)
+	}
+	task.Status = Releasing
+	node.UpdateTask(task)
+	if card.UsedMem != 38912 || card.UsedNum != 1 || card.UsedCore != 20 {
+		t.Errorf("releasing pod lost its card usage: memory=%d slots=%d cores=%d", card.UsedMem, card.UsedNum, card.UsedCore)
+	}
+	request := buildPod("ns", "request", "", v1.PodPending, BuildResourceList("100m", "1G"), nil, nil)
+	request.Spec.Containers[0].Resources.Limits = v1.ResourceList{
+		"volcano.sh/vgpu-number": resource.MustParse("1"),
+		"volcano.sh/vgpu-memory": resource.MustParse("20480"),
+	}
+	current := node.Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+	if code, _, _ := current.FilterNode(request, "spread"); code == 0 {
+		t.Error("normal allocation accepted a card with insufficient free memory")
+	}
+
+	futureNode := node.WithFutureVGPU(request)
+	future := futureNode.Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+	if code, msg, err := future.FilterNode(request, "spread"); code != 0 || err != nil {
+		t.Errorf("preemption could not use future vGPU capacity: %d %s %v", code, msg, err)
+	}
+	for _, view := range []*NodeInfo{node.WithFutureVGPU(request), futureNode.WithFutureVGPU(request)} {
+		devices := view.Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+		if !reflect.DeepEqual(future.Device[0], devices.Device[0]) {
+			t.Errorf("repeating projection changed card accounting: got %+v, want %+v", devices.Device[0], future.Device[0])
+		}
+	}
+
+	if card.UsedMem != 38912 {
+		t.Errorf("future predicate changed live device memory to %d", card.UsedMem)
+	}
+
+	node.RemoveTask(task)
+	if card.UsedMem != 0 || card.UsedNum != 0 || card.UsedCore != 0 {
+		t.Errorf("removed pod still holds card usage: memory=%d slots=%d cores=%d", card.UsedMem, card.UsedNum, card.UsedCore)
+	}
+	if code, msg, err := current.FilterNode(request, "spread"); code != 0 || err != nil {
+		t.Errorf("normal allocation could not use released vGPU capacity: %d %s %v", code, msg, err)
+	}
 }
 
 func TestNodeInfo_AddPod(t *testing.T) {

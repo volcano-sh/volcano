@@ -252,7 +252,12 @@ func runSimulateTrialAtHyperNode(
 		if err := ssn.PrePredicateFn(task); err != nil {
 			return nil, false
 		}
-		predicateNodes, _ := ph.PredicateNodes(task, nodes, func(t *api.TaskInfo, n *api.NodeInfo) error {
+		// Fit and scoring must see the same simulated device pool.
+		futureNodes := make([]*api.NodeInfo, 0, len(nodes))
+		for _, node := range nodes {
+			futureNodes = append(futureNodes, node.WithFutureVGPU(task.Pod))
+		}
+		predicateNodes, _ := ph.PredicateNodes(task, futureNodes, func(t *api.TaskInfo, n *api.NodeInfo) error {
 			return simulatePredicate(ssn, t, n)
 		}, enablePredCache, ssn.NodesInShard)
 		if len(predicateNodes) == 0 {

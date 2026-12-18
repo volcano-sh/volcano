@@ -245,6 +245,15 @@ func (gs *GPUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
 
 // SubResource frees the gpu hold by the pod
 func (gs *GPUDevices) SubResource(pod *v1.Pod) {
+	gs.removeResource(pod, true)
+}
+
+// RemoveSimulatedPod removes a pod from a copied device pool without updating metrics.
+func (gs *GPUDevices) RemoveSimulatedPod(pod *v1.Pod) {
+	gs.removeResource(pod, false)
+}
+
+func (gs *GPUDevices) removeResource(pod *v1.Pod, recordMetrics bool) {
 	if gs == nil {
 		return
 	}
@@ -260,7 +269,7 @@ func (gs *GPUDevices) SubResource(pod *v1.Pod) {
 					err := gs.Sharing.SubPod(gsdevice, uint(deviceused.Usedmem), uint(deviceused.Usedcores), string(pod.UID), deviceused.UUID)
 					if err != nil {
 						klog.ErrorS(err, "sub resource failed")
-					} else {
+					} else if recordMetrics {
 						gs.SubPodMetrics(index, string(pod.UID), pod.Name)
 					}
 					break

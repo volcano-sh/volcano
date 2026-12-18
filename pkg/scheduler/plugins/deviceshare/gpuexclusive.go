@@ -279,6 +279,13 @@ func (a *exclusiveGPUDevices) SubResource(pod *v1.Pod) {
 	delete(a.podUIDs, podKey(pod))
 }
 
+// RemoveSimulatedPod releases a pod from a copied pool and its exclusivity rules.
+func (a *exclusiveGPUDevices) RemoveSimulatedPod(pod *v1.Pod) {
+	a.inner.RemoveSimulatedPod(pod)
+	a.untrackPod(pod)
+	delete(a.podUIDs, podKey(pod))
+}
+
 func (a *exclusiveGPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	return a.inner.AddQueueResource(pod)
 }
