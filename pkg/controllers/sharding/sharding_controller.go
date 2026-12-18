@@ -528,21 +528,26 @@ func (sc *ShardingController) createShard(schedulerName string, nodesDesired []s
 		Spec: shardv1alpha1.NodeShardSpec{
 			NodesDesired: nodesDesired,
 		},
-		Status: shardv1alpha1.NodeShardStatus{
-			LastUpdateTime: metav1.Now(),
-			NodesToAdd:     nodesDesired,
-			NodesToRemove:  []string{},
-		},
 	}
 
 	// create a new shard
-	_, err = sc.vcClient.ShardV1alpha1().NodeShards().Create(sc.ctx, shard, metav1.CreateOptions{})
+	createdShard, err := sc.vcClient.ShardV1alpha1().NodeShards().Create(sc.ctx, shard, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
 			klog.Infof("Shard %s was created concurrently by another process", schedulerName)
 			return nil
 		}
 		return fmt.Errorf("failed to create shard %s: %v", schedulerName, err)
+	}
+
+	statusShard := createdShard.DeepCopy()
+	statusShard.Status = shardv1alpha1.NodeShardStatus{
+		LastUpdateTime: metav1.Now(),
+		NodesToAdd:     nodesDesired,
+		NodesToRemove:  []string{},
+	}
+	if _, err := sc.vcClient.ShardV1alpha1().NodeShards().UpdateStatus(sc.ctx, statusShard, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("failed to update status for created shard %s: %v", schedulerName, err)
 	}
 
 	klog.Infof("Successfully created shard %s with %d nodes", schedulerName, len(nodesDesired))
@@ -570,16 +575,22 @@ func (sc *ShardingController) applyAssignment(schedulerName string, assignment *
 	currentNodesInUse := shard.Status.NodesInUse
 	newShard := shard.DeepCopy()
 	newShard.Spec.NodesDesired = assignment.NodesDesired
-	newShard.Status.LastUpdateTime = metav1.Now()
 	nodesToAdd, nodesToRemove := sc.findNodesToAddRemove(currentNodesInUse, assignment.NodesDesired)
-	newShard.Status.NodesToAdd = nodesToAdd
-	newShard.Status.NodesToRemove = nodesToRemove
 	klog.V(6).Infof("%s - current shard: %s, assignment: %s, NodesToadd: %s, NodesToRemove: %s", schedulerName, currentNodesInUse, assignment.NodesDesired, nodesToAdd, nodesToRemove)
 
-	// Apply update
-	_, err = sc.vcClient.ShardV1alpha1().NodeShards().Update(sc.ctx, newShard, metav1.UpdateOptions{})
+	// Apply spec update
+	updatedShard, err := sc.vcClient.ShardV1alpha1().NodeShards().Update(sc.ctx, newShard, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to update shard %s: %v", schedulerName, err)
+	}
+
+	// Persist status via the status subresource
+	statusShard := updatedShard.DeepCopy()
+	statusShard.Status.LastUpdateTime = metav1.Now()
+	statusShard.Status.NodesToAdd = nodesToAdd
+	statusShard.Status.NodesToRemove = nodesToRemove
+	if _, err := sc.vcClient.ShardV1alpha1().NodeShards().UpdateStatus(sc.ctx, statusShard, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("failed to update shard %s status: %v", schedulerName, err)
 	}
 
 	klog.V(6).Infof("Assignment changed for %s: %d -> %d nodes", schedulerName, len(shard.Spec.NodesDesired), len(assignment.NodesDesired))
