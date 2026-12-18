@@ -408,6 +408,7 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 
 	type tentativeAlloc struct {
 		device *GPUDevice
+		devID  string
 		mem    uint
 		core   uint
 	}
@@ -416,19 +417,7 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 			if alloc.device == nil {
 				continue
 			}
-			if alloc.device.UsedNum > 0 {
-				alloc.device.UsedNum--
-			}
-			if alloc.device.UsedMem >= alloc.mem {
-				alloc.device.UsedMem -= alloc.mem
-			} else {
-				alloc.device.UsedMem = 0
-			}
-			if alloc.device.UsedCore >= alloc.core {
-				alloc.device.UsedCore -= alloc.core
-			} else {
-				alloc.device.UsedCore = 0
-			}
+			gs.Sharing.RollbackTryAddPod(alloc.device, alloc.mem, alloc.core, alloc.devID)
 		}
 	}
 
@@ -489,6 +478,7 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 			}
 			tentativeAllocs = append(tentativeAllocs, tentativeAlloc{
 				device: gs.Device[i],
+				devID:  uuid,
 				mem:    memreqForCard,
 				core:   uint(val.Coresreq),
 			})
