@@ -694,7 +694,7 @@ func (sc *SchedulerCache) nodeCanAddCache(node *v1.Node) bool {
 			return true
 		}
 	}
-	klog.Infof("node %s ignore add/update/delete into schedulerCache", node.Name)
+	klog.V(4).InfoS("Skipping node cache update: node does not match scheduler node selectors", "node", node.Name)
 	return false
 }
 
