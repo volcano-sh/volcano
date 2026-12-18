@@ -17,6 +17,8 @@ limitations under the License.
 package vgpu
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto" // auto-registry collectors in default registry
 )
@@ -81,7 +83,17 @@ var (
 		},
 		[]string{"devID", "NodeName", "podName"},
 	)
+
+	// A snapshot rebuilds metrics one device at a time. Index the exported
+	// label sets by UUID so a device reset only visits pods on that device.
+	podMetricsMu       sync.Mutex
+	podMetricsByDevice = make(map[string]map[podMetricLabels]struct{})
 )
+
+type podMetricLabels struct {
+	nodeName string
+	podName  string
+}
 
 func (gs *GPUDevices) GetStatus() string {
 	return ""
@@ -93,9 +105,43 @@ func ResetDeviceMetrics(UUID string, nodeName string, memory float64) {
 	VGPUDevicesAllocatedCores.WithLabelValues(UUID, nodeName).Set(0)
 	VGPUDevicesAllocatedMemory.WithLabelValues(UUID, nodeName).Set(0)
 
-	VGPUPodMemoryAllocated.DeletePartialMatch(prometheus.Labels{"devID": UUID})
-	VGPUPodCoreAllocated.DeletePartialMatch(prometheus.Labels{"devID": UUID})
+	podMetricsMu.Lock()
+	defer podMetricsMu.Unlock()
+	for labels := range podMetricsByDevice[UUID] {
+		deletePodSeries(UUID, labels)
+	}
+	delete(podMetricsByDevice, UUID)
 }
+
+func deletePodSeries(uuid string, labels podMetricLabels) {
+	VGPUPodMemoryAllocated.DeleteLabelValues(uuid, labels.nodeName, labels.podName)
+	VGPUPodCoreAllocated.DeleteLabelValues(uuid, labels.nodeName, labels.podName)
+}
+
+// Update both gauges and their index under the same lock so a concurrent reset
+// cannot miss a series or leave an entry for a series that has been removed.
+func updatePodMetrics(uuid, nodeName, podName string, usage *GPUUsage) {
+	podMetricsMu.Lock()
+	defer podMetricsMu.Unlock()
+	labels := podMetricLabels{nodeName: nodeName, podName: podName}
+	pods := podMetricsByDevice[uuid]
+	if usage == nil {
+		deletePodSeries(uuid, labels)
+		delete(pods, labels)
+		if len(pods) == 0 {
+			delete(podMetricsByDevice, uuid)
+		}
+		return
+	}
+	if pods == nil {
+		pods = make(map[podMetricLabels]struct{})
+		podMetricsByDevice[uuid] = pods
+	}
+	pods[labels] = struct{}{}
+	VGPUPodMemoryAllocated.WithLabelValues(uuid, nodeName, podName).Set(float64(usage.UsedMem))
+	VGPUPodCoreAllocated.WithLabelValues(uuid, nodeName, podName).Set(float64(usage.UsedCore))
+}
+
 func (gs *GPUDevices) AddPodMetrics(index int, podUID, podName string) {
 	UUID := gs.Device[index].UUID
 	NodeName := gs.Device[index].Node
@@ -106,8 +152,7 @@ func (gs *GPUDevices) AddPodMetrics(index int, podUID, podName string) {
 		VGPUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedMem))
 		return
 	}
-	VGPUPodMemoryAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedMem))
-	VGPUPodCoreAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedCore))
+	updatePodMetrics(UUID, NodeName, podName, usage)
 	VGPUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Inc()
 	VGPUDevicesAllocatedCores.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedCore))
 	VGPUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedMem))
@@ -118,20 +163,17 @@ func (gs *GPUDevices) SubPodMetrics(index int, podUID, podName string) {
 	NodeName := gs.Device[index].Node
 	usage := gs.Device[index].PodMap[podUID]
 	if usage == nil {
-		VGPUPodMemoryAllocated.DeleteLabelValues(UUID, NodeName, podName)
-		VGPUPodCoreAllocated.DeleteLabelValues(UUID, NodeName, podName)
+		updatePodMetrics(UUID, NodeName, podName, nil)
 		VGPUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedNum))
 		VGPUDevicesAllocatedCores.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedCore))
 		VGPUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedMem))
 		return
 	}
-	VGPUPodMemoryAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedMem))
-	VGPUPodCoreAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedCore))
 	if usage.UsedMem == 0 {
 		delete(gs.Device[index].PodMap, podUID)
-		VGPUPodMemoryAllocated.DeleteLabelValues(UUID, NodeName, podName)
-		VGPUPodCoreAllocated.DeleteLabelValues(UUID, NodeName, podName)
+		usage = nil
 	}
+	updatePodMetrics(UUID, NodeName, podName, usage)
 	VGPUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Dec()
 	VGPUDevicesAllocatedCores.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedCore))
 	VGPUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(gs.Device[index].UsedMem))
