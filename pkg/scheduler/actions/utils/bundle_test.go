@@ -18,8 +18,10 @@ package utils
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
@@ -103,8 +105,8 @@ func TestSelectBundles_RespectsAllowWhole(t *testing.T) {
 }
 
 func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
-	lowPriJob := &api.JobInfo{Priority: 1}
-	highPriJob := &api.JobInfo{Priority: 10}
+	lowPriJob := &api.JobInfo{UID: "low", Priority: 1}
+	highPriJob := &api.JobInfo{UID: "high", Priority: 10}
 	safe := &Bundle{
 		Type:     BundleSafe,
 		Job:      highPriJob,
@@ -113,7 +115,7 @@ func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
 	}
 	wholeLowROI := &Bundle{
 		Type:      BundleWhole,
-		Job:       lowPriJob,
+		Job:       &api.JobInfo{UID: "other-low", Priority: 1},
 		Tasks:     []*api.TaskInfo{{UID: "w1", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
 		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
 		GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
@@ -125,15 +127,23 @@ func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
 		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
 		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
 	}
-	bundles := []*Bundle{wholeLowROI, safe, wholeHighROI}
+	wholeLowestPriority := &Bundle{
+		Type:      BundleWhole,
+		Job:       &api.JobInfo{UID: "lowest", Priority: -1},
+		Tasks:     []*api.TaskInfo{{UID: "w3", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
+		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+		GlobalRes: (&api.Resource{MilliCPU: 8000}).Clone(),
+	}
+	bundles := []*Bundle{wholeLowROI, safe, wholeHighROI, wholeLowestPriority}
 
 	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), func(l, r *api.JobInfo) bool {
 		return l.Priority < r.Priority
 	})
 
 	assert.Equal(t, api.TaskID("s1"), bundles[0].Tasks[0].UID)
-	assert.Equal(t, api.TaskID("w2"), bundles[1].Tasks[0].UID)
-	assert.Equal(t, api.TaskID("w1"), bundles[2].Tasks[0].UID)
+	assert.Equal(t, api.TaskID("w3"), bundles[1].Tasks[0].UID)
+	assert.Equal(t, api.TaskID("w2"), bundles[2].Tasks[0].UID)
+	assert.Equal(t, api.TaskID("w1"), bundles[3].Tasks[0].UID)
 }
 
 func TestSortBundlesForReclaim_UsesQueueOrderThenROI(t *testing.T) {
@@ -185,31 +195,75 @@ func TestSortBundlesForReclaim_UsesQueueOrderThenROI(t *testing.T) {
 	assert.Equal(t, api.TaskID("d"), bundles[0].Tasks[0].UID)
 }
 
-func TestSortBundlesForPreempt_UsesVictimJobOrder(t *testing.T) {
-	jobA := &api.JobInfo{UID: "ja"}
-	jobB := &api.JobInfo{UID: "jb"}
-
-	a := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobA,
-		Tasks:     []*api.TaskInfo{{UID: "a", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+func TestSortBundlesForPreempt_DeterministicTieBreaker(t *testing.T) {
+	tests := []struct {
+		name     string
+		jobA     api.JobID
+		jobB     api.JobID
+		createdA int64
+		createdB int64
+		want     []api.TaskID
+	}{
+		{name: "newer job first", jobA: "ja", jobB: "jb", createdA: 2, createdB: 1, want: []api.TaskID{"a", "b"}},
+		{name: "older job last", jobA: "ja", jobB: "jb", createdA: 1, createdB: 2, want: []api.TaskID{"b", "a"}},
+		{name: "equal timestamps use job UID", jobA: "ja", jobB: "jb", createdA: 1, createdB: 1, want: []api.TaskID{"a", "b"}},
 	}
-	b := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobB,
-		Tasks:     []*api.TaskInfo{{UID: "b", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &Bundle{
+				Type: BundleWhole,
+				Job: &api.JobInfo{UID: tc.jobA, Priority: 10,
+					CreationTimestamp: metav1.NewTime(time.Unix(tc.createdA, 0))},
+				Tasks:     []*api.TaskInfo{{UID: "a", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+			}
+			b := &Bundle{
+				Type: BundleWhole,
+				Job: &api.JobInfo{UID: tc.jobB, Priority: 10,
+					CreationTimestamp: metav1.NewTime(time.Unix(tc.createdB, 0))},
+				Tasks:     []*api.TaskInfo{{UID: "b", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+			}
+			bundles := []*Bundle{b, a}
+			SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), nil)
+			assert.Equal(t, tc.want, []api.TaskID{bundles[0].Tasks[0].UID, bundles[1].Tasks[0].UID})
+		})
 	}
-	bundles := []*Bundle{a, b}
+}
 
-	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), func(l, r *api.JobInfo) bool {
-		return l.UID > r.UID
-	})
-
-	assert.Equal(t, api.TaskID("b"), bundles[0].Tasks[0].UID)
+func TestSortBundlesForPreempt_PluginOrderBeforeROI(t *testing.T) {
+	tests := []struct {
+		name         string
+		pluginOrders bool
+		want         []api.JobID
+	}{
+		{name: "plugin decision precedes ROI", pluginOrders: true, want: []api.JobID{"a", "z"}},
+		{name: "plugin tie uses ROI before creation time and UID", want: []api.JobID{"z", "a"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			highROI := &Bundle{
+				Type:      BundleWhole,
+				Job:       &api.JobInfo{UID: "z", Priority: 10, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+			}
+			lowROI := &Bundle{
+				Type:      BundleWhole,
+				Job:       &api.JobInfo{UID: "a", Priority: 10, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
+				GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
+			}
+			bundles := []*Bundle{lowROI, highROI}
+			SortBundlesForPreempt(bundles, &api.Resource{MilliCPU: 1000}, func(l, r *api.JobInfo) bool {
+				// Model a plugin preferring the lower-ROI victim, or returning a tie.
+				return tc.pluginOrders && l.UID < r.UID
+			})
+			assert.Equal(t, tc.want, []api.JobID{bundles[0].Job.UID, bundles[1].Job.UID})
+		})
+	}
 }
 
 func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {

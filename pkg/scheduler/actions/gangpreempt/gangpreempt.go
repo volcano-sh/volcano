@@ -17,6 +17,9 @@ limitations under the License.
 package gangpreempt
 
 import (
+	"slices"
+
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/actions/utils"
@@ -145,9 +148,44 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 	if len(pending) == 0 {
 		return nil
 	}
-
+	// The pending tasks are placed together with the evictions, so one task
+	// that must not preempt blocks preemption for the whole gang.
+	if slices.ContainsFunc(pending, func(task *api.TaskInfo) bool {
+		return task.Pod != nil && task.Pod.Spec.PreemptionPolicy != nil && *task.Pod.Spec.PreemptionPolicy == v1.PreemptNever
+	}) {
+		klog.V(3).Infof("Job <%s/%s> has a task with preemptionPolicy Never, skip preempt", preemptorJob.Namespace, preemptorJob.Name)
+		return nil
+	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, preemptorJob, gp.maxDomains)
+	for _, domain := range domains {
+		domainNodes := ssn.RealNodesList[domain]
+		if len(domainNodes) == 0 {
+			continue
+		}
+		domainIdle := utils.SumIdleAndReleasing(domainNodes)
+		if !jobNeed.LessEqual(domainIdle, api.Zero) {
+			continue
+		}
+		jobHN := ssn.HyperNodes[domain]
+		if jobHN == nil {
+			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
+		}
+
+		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, nil, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
+		if ok {
+			placement := framework.NewStatement(ssn)
+			if err := placement.RecoverOperations(plan); err != nil {
+				placement.Discard()
+				return nil
+			}
+			stmt.Merge(placement)
+			return subJobHyperNodes
+		}
+	}
+
+	// Only select new victims after every candidate domain has failed to place
+	// the job using resources already idle or releasing in this session.
 	for _, domain := range domains {
 		domainNodes := ssn.RealNodesList[domain]
 		if len(domainNodes) == 0 {
@@ -224,7 +262,8 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		return nil
 	}
 	utils.SortBundlesForPreempt(bundles, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
+		// Reverse plugin order without the creation-time/UID fallback.
+		return ssn.JobOrderCompareFn(l, r) > 0
 	})
 
 	evictCtx := &api.EvictionContext{
@@ -246,7 +285,8 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		return nil
 	}
 	utils.SortBundlesForPreempt(valid, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
+		// Reverse plugin order without the creation-time/UID fallback.
+		return ssn.JobOrderCompareFn(l, r) > 0
 	})
 	selected := make([]*utils.Bundle, 0, len(valid))
 	for _, bundle := range valid {
