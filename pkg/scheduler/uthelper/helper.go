@@ -31,6 +31,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/dynamic-resource-allocation/structured"
+	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	vcapisv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -163,6 +167,7 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	// need to immediately run the cache to make sure the resources are added
 	schedulerCache.Run(test.stop)
 	schedulerCache.WaitForCacheSync(test.stop)
+	test.waitForDRACaches(schedulerCache)
 
 	for _, node := range test.Nodes {
 		schedulerCache.AddOrUpdateNode(node)
@@ -205,6 +210,48 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	schedulerCache.HyperNodesInfo = schedulingapi.NewHyperNodesInfoWithCache(test.HyperNodesMap, test.HyperNodesSetByTier, test.HyperNodes, ready)
 
 	return schedulerCache
+}
+
+// waitForDRACaches waits until the DRA caches have the ResourceClaims, their
+// allocated devices and the ResourceSlices of the test. They are filled by
+// informer event handlers, which WaitForCacheSync does not wait for. A pod
+// added too early does not find its ResourceClaim and is dropped.
+func (test *TestCommonStruct) waitForDRACaches(schedulerCache *cache.SchedulerCache) {
+	mgr := schedulerCache.SharedDRAManager()
+	if mgr == nil || (len(test.ResourceClaims) == 0 && len(test.ResourceSlices) == 0) {
+		return
+	}
+	synced := func(context.Context) (bool, error) {
+		resourceSlices, err := mgr.ResourceSlices().ListWithDeviceTaintRules()
+		if err != nil || len(resourceSlices) < len(test.ResourceSlices) {
+			return false, nil
+		}
+		allocated, err := mgr.ResourceClaims().ListAllAllocatedDevices()
+		if err != nil {
+			return false, nil
+		}
+		for _, claim := range test.ResourceClaims {
+			if _, err := mgr.ResourceClaims().Get(claim.Namespace, claim.Name); err != nil {
+				return false, nil
+			}
+			if claim.Status.Allocation == nil {
+				continue
+			}
+			for _, result := range claim.Status.Allocation.Devices.Results {
+				// Devices with admin access or shares are tracked elsewhere.
+				if ptr.Deref(result.AdminAccess, false) || result.ShareID != nil {
+					continue
+				}
+				if !allocated.Has(structured.MakeDeviceID(result.Driver, result.Pool, result.Device)) {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+	if err := wait.PollUntilContextTimeout(context.Background(), time.Millisecond, 10*time.Second, true, synced); err != nil {
+		klog.Errorf("The DRA caches did not catch up with the test resources: %v", err)
+	}
 }
 
 // Run choose to run passed in actions; if no actions provided, will panic
