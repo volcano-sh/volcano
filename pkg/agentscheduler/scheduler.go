@@ -63,6 +63,7 @@ type Scheduler struct {
 	disableDefaultConf bool
 	workerCount        int
 	shardingMode       string
+	queueConf          schedcache.SchedulingQueueConfig
 }
 
 type Worker struct {
@@ -81,7 +82,15 @@ func NewAgentScheduler(config *rest.Config, opt *options.ServerOption) (*Schedul
 			return nil, fmt.Errorf("failed creating filewatcher for %s: %v", opt.SchedulerConf, err)
 		}
 	}
-	cache := schedcache.New(config, opt)
+	queueConf, err := readSchedulingQueueConfig(opt.SchedulerConf)
+	if err != nil {
+		if opt.DisableDefaultSchedulerConfig {
+			return nil, fmt.Errorf("failed to load schedulingQueue config from %s: %v", opt.SchedulerConf, err)
+		}
+		klog.Errorf("Failed to load schedulingQueue config from %s, using defaults: %v", opt.SchedulerConf, err)
+		queueConf = schedcache.DefaultSchedulingQueueConfig()
+	}
+	cache := schedcache.New(config, opt, queueConf)
 	scheduler := &Scheduler{
 		schedulerConf:      opt.SchedulerConf,
 		fileWatcher:        watcher,
@@ -90,6 +99,7 @@ func NewAgentScheduler(config *rest.Config, opt *options.ServerOption) (*Schedul
 		disableDefaultConf: opt.DisableDefaultSchedulerConfig,
 		workerCount:        int(opt.ScheduleWorkerCount),
 		shardingMode:       opt.ShardingMode,
+		queueConf:          queueConf,
 	}
 
 	return scheduler, nil
@@ -256,6 +266,14 @@ func (sched *Scheduler) loadSchedulerConf() {
 		}
 		klog.Errorf("Scheduler config %s is invalid: %v", config, err)
 		return
+	}
+
+	newQueueConf, qErr := parseSchedulingQueueConfig(config)
+	switch {
+	case qErr != nil:
+		klog.Warningf("schedulingQueue section in %s is invalid and will be ignored: %v", sched.schedulerConf, qErr)
+	case newQueueConf != sched.queueConf:
+		klog.Warningf("schedulingQueue settings in %s changed (new: %+v, running: %+v); restart the agent scheduler to apply them", sched.schedulerConf, newQueueConf, sched.queueConf)
 	}
 
 	sched.mutex.Lock()
