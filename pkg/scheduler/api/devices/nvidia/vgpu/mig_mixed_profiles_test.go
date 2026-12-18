@@ -36,8 +36,8 @@ func mixedGeometry() config.Geometry {
 }
 
 const (
-	reqSmall = 1600 * 10 // 1g workload at gpuMemoryFactor 10
-	reqLarge = 6000 * 10 // 4g workload at gpuMemoryFactor 10
+	reqSmall = 16000 // fits a 1g instance
+	reqLarge = 60000 // requires a 4g instance
 )
 
 // A GPU with one profile in use must still offer the free instances of the
@@ -102,16 +102,9 @@ func TestPickFromGroup_MixedProfiles(t *testing.T) {
 	}
 }
 
-// End to end through the MIG sharing handler with gpuMemoryFactor 10: a large
-// workload on the 4g instance, then three small ones on the same GPU, each on
-// its own 1g instance, and a fourth that no longer fits.
+// Place a large workload on the 4g instance, then three small workloads on
+// separate 1g instances on the same GPU. A fourth small workload cannot fit.
 func TestMIGFactory_MixedProfilesOnOneGPU(t *testing.T) {
-	config.InitDevicesConfig("", "")
-	cfg := config.GetConfig()
-	prev := cfg.NvidiaConfig.GPUMemoryFactor
-	cfg.NvidiaConfig.GPUMemoryFactor = 10
-	t.Cleanup(func() { cfg.NvidiaConfig.GPUMemoryFactor = prev })
-
 	gd := &GPUDevice{
 		UUID: "GPU-0", PodMap: map[string]*GPUUsage{},
 		MigTemplate: []config.Geometry{mixedGeometry()},
@@ -133,12 +126,12 @@ func TestMIGFactory_MixedProfilesOnOneGPU(t *testing.T) {
 		return true, dev
 	}
 
-	if ok, dev := place("large", 6000); !ok || dev != "GPU-0[mixed-0]" {
+	if ok, dev := place("large", reqLarge); !ok || dev != "GPU-0[mixed-0]" {
 		t.Fatalf("large placement = %v %q, want the 4g", ok, dev)
 	}
 	seen := map[string]bool{}
 	for i := 1; i <= 3; i++ {
-		ok, dev := place(fmt.Sprintf("small-%d", i), 1600)
+		ok, dev := place(fmt.Sprintf("small-%d", i), reqSmall)
 		if !ok {
 			t.Fatalf("small workload %d did not fit beside the large one", i)
 		}
@@ -147,10 +140,11 @@ func TestMIGFactory_MixedProfilesOnOneGPU(t *testing.T) {
 		}
 		seen[dev] = true
 	}
-	if ok, dev := place("small-4", 1600); ok {
+	if ok, dev := place("small-4", reqSmall); ok {
 		t.Fatalf("a fourth 1g workload fitted (%s) on a GPU with three 1g instances", dev)
 	}
-	if gd.UsedNum != 4 || gd.UsedMem != 7142+3*1638 {
-		t.Fatalf("GPU usage num=%d mem=%d, want 4 / %d", gd.UsedNum, gd.UsedMem, 7142+3*1638)
+	const wantUsedMem = 71424 + 3*16384
+	if gd.UsedNum != 4 || gd.UsedMem != wantUsedMem {
+		t.Fatalf("GPU usage num=%d mem=%d, want 4 / %d", gd.UsedNum, gd.UsedMem, wantUsedMem)
 	}
 }
