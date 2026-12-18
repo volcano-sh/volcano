@@ -614,7 +614,7 @@ var _ = Describe("NamespaceQueue", func() {
 		Expect(e2eutil.UpdateClusterQueueAllowedNamespaces(
 			fixture.Ctx, schedulingv1beta1.DefaultQueue, []string{"*"},
 		)).NotTo(HaveOccurred())
-		namespaceQueueName := fixture.CreateNamespaceQueue("cluster/default")
+		namespaceQueueName := fixture.CreateAuthorizedNamespaceQueue("cluster/default")
 
 		job := e2eutil.CreateJob(fixture.Ctx, &e2eutil.JobSpec{
 			Name: e2eutil.UniqueName("nq-upgrade-job"), Namespace: fixture.Ctx.Namespace,
