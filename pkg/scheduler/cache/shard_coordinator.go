@@ -57,7 +57,7 @@ func (sc *SchedulerCache) RefreshNodeShards() {
 		}
 	}
 	if nodeShardInfo == nil {
-		klog.Errorf("Sharding is enabled but no shard is defined for this scheduler!")
+		klog.Errorf("Sharding is enabled but NodeShard %q for this scheduler is not found, check --scheduler-sharding-name", options.ServerOpts.ShardName)
 		return
 	}
 	sc.InUseNodesInShard = sc.getAvailableNodesFromShard(nodeShardInfo)

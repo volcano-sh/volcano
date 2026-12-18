@@ -271,6 +271,9 @@ spec:
             {{- if .Values.custom.scheduler_sharding_mode }}
             - --scheduler-sharding-mode={{.Values.custom.scheduler_sharding_mode}}
             {{- end}}
+            {{- if .Values.custom.scheduler_sharding_name }}
+            - --scheduler-sharding-name={{.Values.custom.scheduler_sharding_name}}
+            {{- end }}
             - -v={{.Values.custom.scheduler_log_level}}
             - 2>&1
           env:
