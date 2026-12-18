@@ -30,6 +30,7 @@ import (
 	drautils "k8s.io/kubernetes/test/e2e/dra/utils"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	admissionapi "k8s.io/pod-security-admission/api"
+	"k8s.io/utils/ptr"
 
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	e2eutil "volcano.sh/volcano/test/e2e/util"
@@ -454,6 +455,7 @@ func buildQuotaDriverDevices() []resourcev1.Device {
 					Value: resource.MustParse("400"),
 				},
 			},
+			AllowMultipleAllocations: ptr.To(true),
 		})
 	}
 	return devices

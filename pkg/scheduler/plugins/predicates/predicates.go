@@ -144,6 +144,9 @@ type PredicatesPlugin struct {
 	ScoreOrder        []string
 	PredicateCache    *predicateCache
 	Handle            fwk.Handle
+
+	// draPipelined are the DRA devices promised to tasks pipelined in this session.
+	draPipelined draPipelinedDevices
 }
 
 // New return predicate plugin
@@ -354,10 +357,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	}
 
 	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		draSimulateAdd(cycleState, taskToAdd.Pod)
 		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToAdd, nodeInfo, fwk.PreFilterExtensions.AddPod)
 	})
 
 	ssn.AddSimulateRemoveTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToRemove *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		draSimulateRemove(cycleState, taskToRemove.Pod)
 		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToRemove, nodeInfo, fwk.PreFilterExtensions.RemovePod)
 	})
 
@@ -372,6 +377,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 			if status := plugin.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
+				if name == dynamicresources.Name {
+					rechecked := pp.draRecheckFilterResult(ctx, task, node, cycleState, api.ConvertPredicateStatus(status))
+					if rechecked.Code == api.Success {
+						continue
+					}
+				}
 				return fmt.Errorf("running Filter on plugin %q for node %s: %w", name, node.Name, status.AsError())
 			}
 		}
@@ -441,6 +452,7 @@ func (pp *PredicatesPlugin) runPreFilterExtensions(
 // It is safe here to directly use the state to run plugins because we have already initialized the cycle state
 // for each pending pod when open session and will not meet nil state.
 func (pp *PredicatesPlugin) PrePredicate(task *api.TaskInfo, state *k8sframework.CycleState, nodeInfoList []fwk.NodeInfo) error {
+	util.ResetDRAFutureIdle(state)
 	// Run all PreFilter plugins
 	for _, name := range pp.PreFilterOrder {
 		plugin, exists := pp.PreFilterPlugins[name]
@@ -779,6 +791,10 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 
 		status := plugin.Filter(context.TODO(), state, task.Pod, nodeInfo)
 		filterStatus := api.ConvertPredicateStatus(status)
+		if name == dynamicresources.Name {
+			// The claims may fit once the devices being released on the node are free.
+			filterStatus = pp.draRecheckFilterResult(context.TODO(), task, node, state, filterStatus)
+		}
 		if filterStatus.Code != api.Success {
 			if filterStatus.Plugin == "" {
 				filterStatus.Plugin = name
@@ -905,7 +921,13 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 		if !exists {
 			continue
 		}
-		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		var status *fwk.Status
+		if name == dynamicresources.Name && event.Task.Status == api.Pipelined {
+			// Devices which are still being released cannot be reserved upstream.
+			status = pp.draReservePipelined(ssn, event.Task, state, plugin)
+		} else {
+			status = plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		}
 		if !status.IsSuccess() {
 			klog.Errorf("Reserve plugin %s failed for pod %s/%s: %v", name, event.Task.Namespace, event.Task.Name, status.AsError())
 			event.Err = status.AsError()
@@ -917,6 +939,8 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *framework.Event) {
 	state := ssn.GetCycleState(event.Task.UID)
 	pp.runUnreservePluginsWithState(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+	// Undo draReservePipelined.
+	pp.draPipelined.drop(event.Task.UID)
 }
 
 func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, state *k8sframework.CycleState, pod *v1.Pod, nodeName string) {

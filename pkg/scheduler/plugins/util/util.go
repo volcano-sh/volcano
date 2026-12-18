@@ -24,9 +24,13 @@ package util
 
 import (
 	"fmt"
+	"maps"
 	"strings"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/dynamic-resource-allocation/structured"
+	fwk "k8s.io/kube-scheduler/framework"
 	v1helper "k8s.io/kubernetes/pkg/scheduler/util"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -184,4 +188,84 @@ func FormatResourceNames(prefix, verb string, resourceNames []string) string {
 	}
 
 	return fmt.Sprintf("%s: %s", prefix, strings.Join(parts, ", "))
+}
+
+const draFutureIdleKey fwk.StateKey = "volcano.sh/dra-future-idle"
+
+// draFutureIdleNodes are the nodes where the DRA devices of one task are held
+// by pods being released. If the task goes to such a node, it has to wait
+// there (be pipelined) until the devices are free.
+//
+//	P needs 1 GPU. n1: GPU free. n2: GPU held by a terminating pod.
+//	-> draFutureIdleNodes of P = {"n2": [the GPU of n2]}
+//
+// It is kept in the CycleState of the task. Nodes are filtered in parallel,
+// so the map needs a lock.
+type draFutureIdleNodes struct {
+	mu sync.Mutex
+	// devices are the devices which the DRA allocator picked for the task
+	// on each node, by node name.
+	allocated map[string]*structured.AllocatedState
+}
+
+// Clone implements fwk.StateData.
+func (n *draFutureIdleNodes) Clone() fwk.StateData {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return &draFutureIdleNodes{allocated: maps.Clone(n.allocated)}
+}
+
+func draFutureIdleNodesOf(cs fwk.CycleState) *draFutureIdleNodes {
+	if v, err := cs.Read(draFutureIdleKey); err == nil {
+		if n, ok := v.(*draFutureIdleNodes); ok {
+			return n
+		}
+	}
+	return nil
+}
+
+// ResetDRAFutureIdle removes all marks of the task. It must be called before
+// the nodes are filtered for the task; marking has no effect otherwise.
+func ResetDRAFutureIdle(cs fwk.CycleState) {
+	cs.Write(draFutureIdleKey, &draFutureIdleNodes{allocated: map[string]*structured.AllocatedState{}})
+}
+
+// MarkDRAFutureIdle marks the node for the task, with the devices which the
+// DRA allocator picked for it there.
+func MarkDRAFutureIdle(cs fwk.CycleState, nodeName string, devices *structured.AllocatedState) {
+	if n := draFutureIdleNodesOf(cs); n != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.allocated[nodeName] = devices
+	}
+}
+
+// UnmarkDRAFutureIdle removes the mark of the node for the task.
+func UnmarkDRAFutureIdle(cs fwk.CycleState, nodeName string) {
+	if n := draFutureIdleNodesOf(cs); n != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		delete(n.allocated, nodeName)
+	}
+}
+
+// IsDRAFutureIdle reports whether the task has to wait on the node for DRA
+// devices held by pods being released. Such a task is pipelined, not bound.
+// Unlike node.FutureIdle(), it is false when the devices are free now.
+func IsDRAFutureIdle(cs fwk.CycleState, nodeName string) bool {
+	_, marked := DRAFutureIdleDevices(cs, nodeName)
+	return marked
+}
+
+// DRAFutureIdleDevices returns the devices picked for the task on the node,
+// and false if the node is not marked.
+func DRAFutureIdleDevices(cs fwk.CycleState, nodeName string) (*structured.AllocatedState, bool) {
+	n := draFutureIdleNodesOf(cs)
+	if n == nil {
+		return nil, false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	devices, marked := n.allocated[nodeName]
+	return devices, marked
 }
