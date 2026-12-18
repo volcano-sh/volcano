@@ -190,13 +190,17 @@ func (sc *ShardCoordinator) processUpdates(stopCh <-chan struct{}) {
 
 // performUpdate executes the actual UpdateNodeShardStatus call
 func (sc *ShardCoordinator) performUpdate() {
+	sc.mutex.RLock()
 	latest := atomic.LoadInt64(&sc.latestRevision)
+	nodesToUse := sc.nodeToUse
+	sc.mutex.RUnlock()
+
 	// Double-check if update is still needed
 	if atomic.LoadInt64(&sc.lastSyncedRevision) >= latest {
 		return
 	}
 
-	if err := sc.cache.UpdateNodeShardStatus(sc.schedulerShardName, sc.nodeToUse); err == nil {
+	if err := sc.cache.UpdateNodeShardStatus(sc.schedulerShardName, nodesToUse); err == nil {
 		atomic.StoreInt64(&sc.lastSyncedRevision, latest)
 		klog.V(3).Infof("Successfully updated NodeShard status")
 	} else {
