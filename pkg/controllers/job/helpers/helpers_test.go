@@ -18,6 +18,7 @@ package helpers
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -742,4 +743,17 @@ func TestResolveWorkerNames(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenRandomStr(t *testing.T) {
+	// The clock doesn't move inside the bubble, so both calls see the same time.
+	synctest.Test(t, func(t *testing.T) {
+		first, second := GenRandomStr(12), GenRandomStr(12)
+		if len(first) != 12 || len(second) != 12 {
+			t.Errorf("expected strings of length 12, but got %q and %q", first, second)
+		}
+		if first == second {
+			t.Errorf("expected different strings at the same instant, but got %q twice", first)
+		}
+	})
 }
