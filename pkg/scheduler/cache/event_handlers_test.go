@@ -2393,6 +2393,21 @@ func TestPruneUnassignedNumaPods(t *testing.T) {
 	}
 }
 
+func TestPruneUnassignedNumaPods_ChecksOnlyNodesWithEntries(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	podMeta := podMetaFrom(pod)
+	sc.Nodes["n1"].UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMeta: resSets("0-1"),
+	}
+
+	sc.pruneUnassignedNumaPods()
+
+	_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+	assert.False(t, kept, "entry without a cached task must be pruned")
+	assert.Nil(t, sc.Nodes["n2"].UnassignedNumaPods)
+}
+
 // A bind-failure resync releases the entry unless the pod is actually on that node; stale
 // resyncs may observe the pod bound elsewhere.
 func TestSyncTask_ReconcilesUnassignedNumaPods(t *testing.T) {

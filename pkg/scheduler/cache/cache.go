@@ -1643,6 +1643,16 @@ func keepNumaReservation(status schedulingapi.TaskStatus) bool {
 // missed events and stale resyncs.
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) pruneUnassignedNumaPods() {
+	var nodesWithEntries []*schedulingapi.NodeInfo
+	for _, node := range sc.Nodes {
+		if len(node.UnassignedNumaPods) != 0 {
+			nodesWithEntries = append(nodesWithEntries, node)
+		}
+	}
+	if len(nodesWithEntries) == 0 {
+		return
+	}
+
 	// UID -> the node the cached task is on; AddBindTask writes it back to the task.
 	inflight := make(map[k8stypes.UID]string)
 	for _, job := range sc.Jobs {
@@ -1653,7 +1663,7 @@ func (sc *SchedulerCache) pruneUnassignedNumaPods() {
 		}
 	}
 
-	for _, node := range sc.Nodes {
+	for _, node := range nodesWithEntries {
 		for podMeta := range node.UnassignedNumaPods {
 			if nodeName, ok := inflight[podMeta.UID]; ok && nodeName == node.Name {
 				continue
