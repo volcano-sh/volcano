@@ -430,16 +430,15 @@ func TestMIGFactory_TryAddPod_WithMemoryFactor(t *testing.T) {
 	config.InitDevicesConfig("", "")
 
 	testCases := []struct {
-		name                string
-		memoryFactor        uint
-		requestMem          uint
-		core                uint
-		migTemplate         []config.Geometry
-		expectedFound       bool
-		expectedGroup       string
-		expectedMemReturned uint
-		expectedDeviceMem   uint
-		description         string
+		name              string
+		memoryFactor      uint
+		requestMem        uint
+		core              uint
+		migTemplate       []config.Geometry
+		expectedFound     bool
+		expectedGroup     string
+		expectedDeviceMem uint
+		description       string
 	}{
 		{
 			name:         "MemoryFactor=1, request 10MB matches 1g.10gb",
@@ -455,11 +454,10 @@ func TestMIGFactory_TryAddPod_WithMemoryFactor(t *testing.T) {
 					},
 				},
 			},
-			expectedFound:       true,
-			expectedGroup:       "group1",
-			expectedMemReturned: 10240, // MIG device memory (raw)
-			expectedDeviceMem:   10240, // Device records: usedMem / factor = 10240 / 1 = 10240
-			description:         "With factor=1, 10MB request matches 1g.10gb (10240MB), device records 10240MB",
+			expectedFound:     true,
+			expectedGroup:     "group1",
+			expectedDeviceMem: 10240, // Device records: usedMem / factor = 10240 / 1 = 10240
+			description:       "With factor=1, 10MB request matches 1g.10gb (10240MB), device records 10240MB",
 		},
 		{
 			name:         "MemoryFactor=2, request 6GB matches 1g.10gb",
@@ -475,11 +473,10 @@ func TestMIGFactory_TryAddPod_WithMemoryFactor(t *testing.T) {
 					},
 				},
 			},
-			expectedFound:       true,
-			expectedGroup:       "group1",
-			expectedMemReturned: 20480, // MIG device memory (raw)
-			expectedDeviceMem:   10240,
-			description:         "With factor=2, 6GB request matches 2g.20gb",
+			expectedFound:     true,
+			expectedGroup:     "group1",
+			expectedDeviceMem: 10240,
+			description:       "With factor=2, 6GB request matches 2g.20gb",
 		},
 	}
 
@@ -524,10 +521,9 @@ func TestMIGFactory_TryAddPod_WithMemoryFactor(t *testing.T) {
 						t.Errorf("Expected group %s, got %s in devID %s\nDescription: %s",
 							tc.expectedGroup, group, devID, tc.description)
 					}
-					actualMem := addMigUsed(device, group, position)
-					if actualMem != tc.expectedMemReturned {
-						t.Errorf("addMigUsed returned memory = %d, want %d\nDescription: %s",
-							actualMem, tc.expectedMemReturned, tc.description)
+					if !migInstanceUsed(device, group, position) {
+						t.Errorf("TryAddPod did not record MIG instance %s[%d]\nDescription: %s",
+							group, position, tc.description)
 					}
 				}
 

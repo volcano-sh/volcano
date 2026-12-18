@@ -36,6 +36,22 @@ func (f HAMICoreFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, st
 	return true, gd.UUID
 }
 
+// RollbackTryAddPod undoes a tentative TryAddPod reservation.
+func (f HAMICoreFactory) RollbackTryAddPod(gd *GPUDevice, mem uint, core uint, _ string) {
+	if gd.UsedNum > 0 {
+		gd.UsedNum--
+	}
+	gd.UsedMem = subUintFloorZero(gd.UsedMem, mem)
+	gd.UsedCore = subUintFloorZero(gd.UsedCore, core)
+}
+
+func subUintFloorZero(a, b uint) uint {
+	if a < b {
+		return 0
+	}
+	return a - b
+}
+
 func (f HAMICoreFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, devID string) error {
 	if _, ok := gd.PodMap[podUID]; ok {
 		return nil
