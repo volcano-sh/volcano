@@ -57,6 +57,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/actions/backfill"
 	"volcano.sh/volcano/pkg/scheduler/actions/preempt"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/gpushare"
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
@@ -1761,8 +1762,11 @@ func TestOnAllocateRestoresEvictedTask(t *testing.T) {
 // handler with Restore set. The victim must come back exactly once, with its
 // resource accounting restored and still on the GPU its annotation names.
 func TestDiscardRestoresEvictedTaskDeviceState(t *testing.T) {
-	gpushare.GpuSharingEnable = true
-	t.Cleanup(func() { gpushare.GpuSharingEnable = false })
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.GPUSharingEnable = true
+	devices.SetDeviceFlags(flags)
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 	api.RegisterDevice(gpushare.DeviceName)
 
 	gpuResource := apiv1.ResourceName(gpushare.VolcanoGPUResource)
