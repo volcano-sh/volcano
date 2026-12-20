@@ -134,8 +134,9 @@ func (gs *GPUDevices) removePodFromDeviceMap(pod *v1.Pod, ids []int) {
 }
 
 func (gs *GPUDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if GpuSharingEnable && getGPUMemoryOfPod(pod) > 0 ||
-		GpuNumberEnable && getGPUNumberOfPod(pod) > 0 {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable && getGPUMemoryOfPod(pod) > 0 ||
+		flags.GPUNumberEnable && getGPUNumberOfPod(pod) > 0 {
 		return true
 	}
 	return false
@@ -161,14 +162,15 @@ func (gs *GPUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) (*de
 
 func (gs *GPUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, string, error) {
 	klog.V(4).Infoln("DeviceSharing:Into FitInPod", pod.Name)
-	if GpuSharingEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable {
 		fit, err := checkNodeGPUSharingPredicate(pod, gs)
 		if err != nil || !fit {
 			klog.Errorln("deviceSharing err=", err.Error())
 			return devices.Unschedulable, fmt.Sprintf("GpuShare %s", err.Error()), err
 		}
 	}
-	if GpuNumberEnable {
+	if flags.GPUNumberEnable {
 		fit, err := checkNodeGPUNumberPredicate(pod, gs)
 		if err != nil || !fit {
 			klog.Errorln("deviceSharing err=", err.Error())
@@ -213,7 +215,7 @@ func (gs *GPUDevices) ScoreNode(pod *v1.Pod, schedulePolicy string) float64 {
 func (gs *GPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*devices.DeviceReservation, error) {
 	klog.V(4).Infoln("DeviceSharing:Into AllocateToPod", pod.Name)
 	if getGPUMemoryOfPod(pod) > 0 {
-		if NodeLockEnable {
+		if devices.GetDeviceFlags().NodeLockEnable {
 			nodelock.UseClient(kubeClient)
 			err := nodelock.LockNode(gs.Name, "gpu")
 			if err != nil {

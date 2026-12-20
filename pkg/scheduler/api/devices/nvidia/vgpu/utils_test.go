@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 )
 
 func TestCheckGPUtype(t *testing.T) {
@@ -378,8 +379,11 @@ func TestDeviceHasPodFromSameGroup(t *testing.T) {
 }
 
 func TestSortedDeviceIndicesByPolicy_PicksExpectedDevice(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	testCases := []struct {
 		name      string
@@ -462,8 +466,11 @@ func TestGPUScore(t *testing.T) {
 }
 
 func TestBinpackStacksSequentialPods(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	gs := makeGPUDevices("node-1", 3, 16384, 4)
 	uuids := make([]string, 0, 3)
