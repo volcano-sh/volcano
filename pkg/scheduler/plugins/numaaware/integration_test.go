@@ -273,14 +273,19 @@ func TestIntegration_SnapshotPrunesByTaskState(t *testing.T) {
 
 			jobID := api.JobID(fmt.Sprintf("%s/%s", pod.Namespace,
 				pod.Annotations[schedulingv1beta1.KubeGroupNameAnnotationKey]))
+			nodeTasks := env.cache.Nodes[integrationNodeName].Tasks
 			if tt.dropTask {
 				delete(env.cache.Jobs, jobID)
+				delete(nodeTasks, api.PodKey(pod))
 			} else {
 				task, ok := env.cache.Jobs[jobID].Tasks[api.TaskID(pod.UID)]
 				require.True(t, ok, "precondition: task must be in the cache")
 				task.Status = tt.status
-				if tt.taskNode != "" {
+				if tt.taskNode != "" && tt.taskNode != integrationNodeName {
 					task.NodeName = tt.taskNode
+					delete(nodeTasks, api.PodKey(pod))
+				} else if nodeTask, ok := nodeTasks[api.PodKey(pod)]; ok {
+					nodeTask.Status = tt.status
 				}
 			}
 

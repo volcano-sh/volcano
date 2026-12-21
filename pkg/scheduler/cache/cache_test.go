@@ -238,6 +238,7 @@ func TestAddBindTask_ReservesNumaResources(t *testing.T) {
 	resSets, ok := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
 	require.True(t, ok, "reservation should be written before the bind is queued")
 	assert.True(t, resSets["cpu"].Equals(mustParseCPUSet("0-1")))
+	assert.True(t, sc.nodesWithUnassignedNumaPods.Has("n1"), "node must be added to the cleanup index")
 }
 
 func TestDefaultBinderBindUsesTaskPodAnnotations(t *testing.T) {

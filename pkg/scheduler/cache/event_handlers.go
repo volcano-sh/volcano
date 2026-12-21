@@ -247,13 +247,21 @@ func (sc *SchedulerCache) clearUnassignedNumaTask(ti *schedulingapi.TaskInfo) {
 // the volatile TaskInfo.NodeName.
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) clearUnassignedNumaPodByUID(uid k8stypes.UID) {
-	for _, node := range sc.Nodes {
+	for nodeName := range sc.nodesWithUnassignedNumaPods {
+		node := sc.Nodes[nodeName]
+		if node == nil {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
+			continue
+		}
 		for podMeta, resSets := range node.UnassignedNumaPods {
 			if podMeta.UID != uid {
 				continue
 			}
 			delete(node.UnassignedNumaPods, podMeta)
 			klog.V(3).Infof("deleted unassigned pod %v with resourceSet %v on node %s", podMeta, resSets, node.Name)
+		}
+		if len(node.UnassignedNumaPods) == 0 {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
 		}
 	}
 }
@@ -266,14 +274,24 @@ func (sc *SchedulerCache) reconcileUnassignedNumaPod(pod *v1.Pod) {
 	if pod == nil || pod.Spec.NodeName == "" {
 		return
 	}
-	for _, node := range sc.Nodes {
-		for podMeta, resSets := range node.UnassignedNumaPods {
-			if podMeta.UID != pod.UID || node.Name == pod.Spec.NodeName {
-				continue
+	for nodeName := range sc.nodesWithUnassignedNumaPods {
+		node := sc.Nodes[nodeName]
+		if node == nil {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
+			continue
+		}
+		if node.Name != pod.Spec.NodeName {
+			for podMeta, resSets := range node.UnassignedNumaPods {
+				if podMeta.UID != pod.UID {
+					continue
+				}
+				delete(node.UnassignedNumaPods, podMeta)
+				klog.V(3).Infof("released unassigned pod %v with resourceSet %v on node %s, pod is on node %q",
+					podMeta, resSets, node.Name, pod.Spec.NodeName)
 			}
-			delete(node.UnassignedNumaPods, podMeta)
-			klog.V(3).Infof("released unassigned pod %v with resourceSet %v on node %s, pod is on node %q",
-				podMeta, resSets, node.Name, pod.Spec.NodeName)
+		}
+		if len(node.UnassignedNumaPods) == 0 {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
 		}
 	}
 }

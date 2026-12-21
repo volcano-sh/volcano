@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -162,6 +161,12 @@ type SchedulerCache struct {
 	HyperNodesInfo       *schedulingapi.HyperNodesInfo
 	// InUseNodesInShard cached the nodes that are immediatly available for current shard (desiredNodes of this shard - inUseNodes in other shards)
 	InUseNodesInShard sets.Set[string]
+
+	// nodesWithUnassignedNumaPods tracks nodes that may hold NUMA pre-occupation entries so
+	// cleanup paths avoid scanning all nodes. It may contain nodes whose UnassignedNumaPods is
+	// empty (e.g. cleared by RefreshNumaSchedulerInfoByCrd); pruneUnassignedNumaPods drops them
+	// at the start of each session.
+	nodesWithUnassignedNumaPods sets.Set[string]
 
 	NamespaceCollection map[string]*schedulingapi.NamespaceCollection
 
@@ -1186,6 +1191,10 @@ func (sc *SchedulerCache) reserveBindNumaResources(node *schedulingapi.NodeInfo,
 		if node.UnassignedNumaPods == nil {
 			node.UnassignedNumaPods = make(map[schedulingapi.PodMeta]schedulingapi.ResNumaSets)
 		}
+		if sc.nodesWithUnassignedNumaPods == nil {
+			sc.nodesWithUnassignedNumaPods = sets.New[string]()
+		}
+		sc.nodesWithUnassignedNumaPods.Insert(node.Name)
 		podMeta := schedulingapi.PodMeta{UID: task.Pod.UID, Name: task.Pod.Name, Namespace: task.Pod.Namespace}
 		node.UnassignedNumaPods[podMeta] = resSets
 		klog.V(3).Infof("reserved resources %v for pod %v on node %s before bind", resSets, podMeta, node.Name)
@@ -1643,23 +1652,25 @@ func keepNumaReservation(status schedulingapi.TaskStatus) bool {
 // missed events and stale resyncs.
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) pruneUnassignedNumaPods() {
-	// UID -> the node the cached task is on; AddBindTask writes it back to the task.
-	inflight := make(map[k8stypes.UID]string)
-	for _, job := range sc.Jobs {
-		for uid, task := range job.Tasks {
-			if keepNumaReservation(task.Status) {
-				inflight[k8stypes.UID(uid)] = task.NodeName
-			}
+	for nodeName := range sc.nodesWithUnassignedNumaPods {
+		node := sc.Nodes[nodeName]
+		if node == nil {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
+			continue
 		}
-	}
-
-	for _, node := range sc.Nodes {
 		for podMeta := range node.UnassignedNumaPods {
-			if nodeName, ok := inflight[podMeta.UID]; ok && nodeName == node.Name {
+			// A task that may still hold the reservation must be on the entry's node,
+			// and non-terminated tasks on a node live in node.Tasks.
+			task, found := node.Tasks[podMeta.PodKey()]
+			if found && task.UID == schedulingapi.TaskID(podMeta.UID) &&
+				task.NodeName == node.Name && keepNumaReservation(task.Status) {
 				continue
 			}
 			delete(node.UnassignedNumaPods, podMeta)
 			klog.V(3).Infof("pruned unassigned numa pod %v from node %s: no in-flight task for this node in cache", podMeta, node.Name)
+		}
+		if len(node.UnassignedNumaPods) == 0 {
+			delete(sc.nodesWithUnassignedNumaPods, nodeName)
 		}
 	}
 }
