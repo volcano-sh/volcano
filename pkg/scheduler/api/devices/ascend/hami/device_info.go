@@ -232,7 +232,7 @@ func (ads *AscendDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 }
 
 func (ads *AscendDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if !AscendHAMiVNPUEnable {
+	if !devices.GetDeviceFlags().AscendHAMiVNPUEnable {
 		return false
 	}
 	randDev, err := ads.getFirstDevice()
@@ -317,7 +317,7 @@ func (ads *AscendDevices) ScoreNode(pod *v1.Pod, policy string) float64 {
 
 func (ads *AscendDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) error {
 	klog.V(4).Infof("Allocate device %s to Pod %s", ads.Type, pod.Name)
-	if NodeLockEnable {
+	if devices.GetDeviceFlags().NodeLockEnable {
 		nodelock.UseClient(kubeClient)
 		err := nodelock.LockNode(ads.NodeName, ads.Type)
 		if err != nil {
