@@ -792,11 +792,11 @@ func TestAscendDevices_AddResource(t *testing.T) {
 }
 
 func TestAllocateAddsNodeLockAscendWhenEnabled(t *testing.T) {
-	prev := NodeLockEnable
-	NodeLockEnable = true
-	defer func() {
-		NodeLockEnable = prev
-	}()
+	prev := devices.GetDeviceFlags()
+	next := prev
+	next.NodeLockEnable = true
+	devices.SetDeviceFlags(next)
+	defer devices.SetDeviceFlags(prev)
 	cleanupKeys := setupReleaseTestKeys()
 	defer cleanupKeys()
 
