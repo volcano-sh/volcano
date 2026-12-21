@@ -29,6 +29,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/hintutil"
 )
 
 const (
@@ -205,6 +206,7 @@ func (rsf *resourceStrategyFitPlugin) OnSessionOpen(ssn *framework.Session) {
 	defer func() {
 		klog.V(5).Infof("Leaving resourceStrategyFit plugin. %s ...", rsf.ResourceStrategyFit.String())
 	}()
+	ssn.AddHintProvider(rsf.Name(), hintutil.NewResourceProvider())
 
 	predicateFn := func(task *api.TaskInfo, node *api.NodeInfo) error {
 		predicateStatus := make([]*api.Status, 0)
