@@ -291,6 +291,7 @@ func (sc *SchedulerCache) addPod(pod *v1.Pod) error {
 		// fall through to the drop path below.
 		if isPendingPVCError(err) {
 			klog.V(4).Infof("PVC for pod <%s/%s> not yet in informer cache, add task and retry: %v", pod.Namespace, pod.Name, err)
+			pi.PendingPVCResync = true
 			if addErr := sc.addTask(pi); addErr != nil {
 				return addErr
 			}

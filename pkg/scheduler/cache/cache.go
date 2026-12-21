@@ -1547,6 +1547,11 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 		}
 
 		clonedJob := value.Clone()
+		for _, task := range clonedJob.Tasks {
+			if task.PendingPVCResync {
+				clonedJob.DeleteTaskInfo(task)
+			}
+		}
 
 		cloneJobLock.Lock()
 		snapshot.Jobs[value.UID] = clonedJob
