@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -24,10 +25,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
+	sv1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
+	volumeutil "k8s.io/kubernetes/pkg/volume/util"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -1627,9 +1630,356 @@ func TestAddPodWithUnresolvedPVCCachesTaskForResync(t *testing.T) {
 		assert.NotNil(t, task.Pod, "cached task must carry its pod reference")
 		assert.Equal(t, "pod-with-pvc", task.Name)
 		assert.Equal(t, "default", task.Namespace)
+		assert.True(t, task.PendingPVCResync, "unscheduled task with unresolved PVC must be marked PendingPVCResync")
 	}
 
 	// The task must be queued for resync so it is retried once the PVC
 	// informer catches up.
 	assert.Equal(t, 1, sc.errTasks.Len(), "task must be enqueued for resync")
+}
+
+func setupPVCResyncTestCache(t *testing.T, pgName string, pgPhase scheduling.PodGroupPhase) (*SchedulerCache, schedulingapi.JobID, string) {
+	t.Helper()
+
+	sc := newMockSchedulerCache("volcano")
+	sc.HyperNodesInfo = schedulingapi.NewHyperNodesInfo(sc.nodeInformer.Lister())
+	sc.pvInformer = sc.informerFactory.Core().V1().PersistentVolumes()
+	sc.scInformer = sc.informerFactory.Storage().V1().StorageClasses()
+
+	driverName := "ebs.csi.aws.com"
+	storageClass := &sv1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "csi-sc"},
+		Provisioner: driverName,
+	}
+	assert.NoError(t, sc.scInformer.Informer().GetIndexer().Add(storageClass))
+
+	queue := &schedulingapi.QueueInfo{
+		UID:   "default",
+		Name:  "default",
+		Queue: &scheduling.Queue{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+	}
+	sc.Queues[queue.UID] = queue
+
+	jobID := schedulingapi.JobID("default/" + pgName)
+	job := schedulingapi.NewJobInfo(jobID)
+	job.SetPodGroup(&schedulingapi.PodGroup{
+		PodGroup: scheduling.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      pgName,
+				Namespace: "default",
+				UID:       types.UID(pgName + "-uid"),
+			},
+			Spec: scheduling.PodGroupSpec{
+				Queue:        "default",
+				MinMember:    1,
+				MinResources: &v1.ResourceList{},
+			},
+			Status: scheduling.PodGroupStatus{
+				Phase: pgPhase,
+			},
+		},
+		Version: schedulingapi.PodGroupVersionV1Beta1,
+	})
+	sc.Jobs[jobID] = job
+
+	return sc, jobID, driverName
+}
+
+func TestAddPodWithUnresolvedPVCSnapshotGateAndResync(t *testing.T) {
+	sc, jobID, driverName := setupPVCResyncTestCache(t, "pg-gate-resync", scheduling.PodGroupInqueue)
+	scName := "csi-sc"
+	pvcName := "data-pvc"
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-pvc",
+			Namespace: "default",
+			UID:       types.UID("pod-pvc-uid"),
+			Annotations: map[string]string{
+				schedulingv1.KubeGroupNameAnnotationKey: "pg-gate-resync",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			Volumes: []v1.Volume{
+				{
+					Name: "data",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							ClaimName: pvcName,
+						},
+					},
+				},
+			},
+		},
+	}
+	_, err := sc.kubeClient.CoreV1().Pods("default").Create(context.TODO(), pod, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	// 1. Pod ADD before PVC arrives in informer: task is cached with PendingPVCResync=true
+	//    and omitted from Snapshot().
+	assert.NoError(t, sc.addPod(pod))
+	task := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(pod.UID)]
+	if !assert.NotNil(t, task) {
+		return
+	}
+	assert.True(t, task.PendingPVCResync)
+	assert.Equal(t, 1, sc.errTasks.Len())
+
+	snap := sc.Snapshot()
+	if assert.Contains(t, snap.Jobs, jobID) {
+		assert.NotContains(t, snap.Jobs[jobID].Tasks, schedulingapi.TaskID(pod.UID),
+			"unscheduled task awaiting PVC resync must be omitted from Snapshot")
+	}
+
+	// 2. PVC enters informer before syncTask runs: task must remain gated until syncTask rebuilds it.
+	pvc := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: "default"},
+		Spec:       v1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+	}
+	assert.NoError(t, sc.pvcInformer.Informer().GetIndexer().Add(pvc))
+
+	snapBeforeResync := sc.Snapshot()
+	if assert.Contains(t, snapBeforeResync.Jobs, jobID) {
+		assert.NotContains(t, snapBeforeResync.Jobs[jobID].Tasks, schedulingapi.TaskID(pod.UID),
+			"task must remain omitted from Snapshot until syncTask completes")
+	}
+
+	// 3. syncTask succeeds: task is rebuilt with CSI scalar count, BestEffort=false,
+	//    PendingPVCResync=false, and appears in Snapshot().
+	assert.NoError(t, sc.syncTask(task))
+	syncedTask := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(pod.UID)]
+	if !assert.NotNil(t, syncedTask) {
+		return
+	}
+	assert.False(t, syncedTask.PendingPVCResync)
+
+	snapAfterResync := sc.Snapshot()
+	if !assert.Contains(t, snapAfterResync.Jobs, jobID) {
+		return
+	}
+	snapTask := snapAfterResync.Jobs[jobID].Tasks[schedulingapi.TaskID(pod.UID)]
+	if !assert.NotNil(t, snapTask, "task must appear in Snapshot after syncTask completes") {
+		return
+	}
+	csiKey := v1.ResourceName(volumeutil.GetCSIAttachLimitKey(driverName))
+	assert.Equal(t, float64(1), snapTask.Resreq.ScalarResources[csiKey],
+		"synced task must include CSI attach-limit scalar resource")
+	assert.False(t, snapTask.BestEffort,
+		"synced PVC-only task must have BestEffort refreshed to false")
+}
+
+func TestAddBoundPodWithUnresolvedPVCNoSplitBrain(t *testing.T) {
+	sc, jobID, _ := setupPVCResyncTestCache(t, "pg-bound-pvc", scheduling.PodGroupRunning)
+
+	node := buildNode("node-1", api.BuildResourceList("4000m", "8G", []api.ScalarResource{{Name: "pods", Value: "10"}}...))
+	assert.NoError(t, sc.AddOrUpdateNode(node))
+
+	boundPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "bound-pod-pvc",
+			Namespace: "default",
+			UID:       types.UID("bound-pod-pvc-uid"),
+			Annotations: map[string]string{
+				schedulingv1.KubeGroupNameAnnotationKey: "pg-bound-pvc",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			NodeName:      "node-1",
+			Volumes: []v1.Volume{
+				{
+					Name: "data",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							ClaimName: "missing-pvc",
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning,
+		},
+	}
+
+	assert.NoError(t, sc.addPod(boundPod))
+	task := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(boundPod.UID)]
+	if !assert.NotNil(t, task) {
+		return
+	}
+	assert.False(t, task.PendingPVCResync,
+		"already-bound pod must not set PendingPVCResync to avoid split-brain snapshots")
+	assert.Equal(t, 1, sc.errTasks.Len(), "bound pod must still be enqueued for resync")
+
+	snap := sc.Snapshot()
+	if assert.Contains(t, snap.Nodes, "node-1") {
+		assert.Contains(t, snap.Nodes["node-1"].Tasks, schedulingapi.PodKey(boundPod),
+			"bound pod must be present in snapshot.Nodes")
+	}
+	if assert.Contains(t, snap.Jobs, jobID) {
+		assert.Contains(t, snap.Jobs[jobID].Tasks, schedulingapi.TaskID(boundPod.UID),
+			"bound pod must also be present in snapshot.Jobs")
+	}
+}
+
+func TestPendingPodGroupDeferredInSnapshotUntilPVCResync(t *testing.T) {
+	sc, jobID, driverName := setupPVCResyncTestCache(t, "pg-pending-pvc", scheduling.PodGroupPending)
+	scName := "csi-sc"
+	pvcName := "pending-pg-pvc"
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pending-pg-pod",
+			Namespace: "default",
+			UID:       types.UID("pending-pg-pod-uid"),
+			Annotations: map[string]string{
+				schedulingv1.KubeGroupNameAnnotationKey: "pg-pending-pvc",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			Volumes: []v1.Volume{
+				{
+					Name: "data",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							ClaimName: pvcName,
+						},
+					},
+				},
+			},
+		},
+	}
+	_, err := sc.kubeClient.CoreV1().Pods("default").Create(context.TODO(), pod, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	assert.NoError(t, sc.addPod(pod))
+	task := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(pod.UID)]
+	if !assert.NotNil(t, task) {
+		return
+	}
+	assert.True(t, task.PendingPVCResync)
+
+	// Pending PodGroup with a gated task must be omitted from Snapshot so enqueue
+	// cannot evaluate quota/DRA requirements against an incomplete task set.
+	snap := sc.Snapshot()
+	assert.NotContains(t, snap.Jobs, jobID,
+		"PodGroupPending job with PendingPVCResync task must be deferred from Snapshot")
+
+	// Once PVC arrives and syncTask finishes, the job becomes visible in Snapshot with full CSI info.
+	pvc := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: "default"},
+		Spec:       v1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+	}
+	assert.NoError(t, sc.pvcInformer.Informer().GetIndexer().Add(pvc))
+	assert.NoError(t, sc.syncTask(task))
+
+	snapAfter := sc.Snapshot()
+	if !assert.Contains(t, snapAfter.Jobs, jobID, "PodGroupPending job must appear in Snapshot after syncTask") {
+		return
+	}
+	snapTask := snapAfter.Jobs[jobID].Tasks[schedulingapi.TaskID(pod.UID)]
+	if !assert.NotNil(t, snapTask) {
+		return
+	}
+	csiKey := v1.ResourceName(volumeutil.GetCSIAttachLimitKey(driverName))
+	assert.Equal(t, float64(1), snapTask.Resreq.ScalarResources[csiKey])
+}
+
+func TestInqueueJobSiblingPodRemainsSchedulableDuringPVCResync(t *testing.T) {
+	sc, jobID, driverName := setupPVCResyncTestCache(t, "pg-inqueue-sibling", scheduling.PodGroupInqueue)
+	scName := "csi-sc"
+	pvcName := "sibling-pvc"
+
+	readyPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ready-sibling",
+			Namespace: "default",
+			UID:       types.UID("ready-sibling-uid"),
+			Annotations: map[string]string{
+				schedulingv1.KubeGroupNameAnnotationKey: "pg-inqueue-sibling",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: api.BuildResourceList("1000m", "1G"),
+					},
+				},
+			},
+		},
+	}
+	pvcPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-sibling",
+			Namespace: "default",
+			UID:       types.UID("pvc-sibling-uid"),
+			Annotations: map[string]string{
+				schedulingv1.KubeGroupNameAnnotationKey: "pg-inqueue-sibling",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: api.BuildResourceList("2000m", "2G"),
+					},
+				},
+			},
+			Volumes: []v1.Volume{
+				{
+					Name: "data",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							ClaimName: pvcName,
+						},
+					},
+				},
+			},
+		},
+	}
+	_, err := sc.kubeClient.CoreV1().Pods("default").Create(context.TODO(), pvcPod, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	assert.NoError(t, sc.addPod(readyPod))
+	assert.NoError(t, sc.addPod(pvcPod))
+
+	snap := sc.Snapshot()
+	if !assert.Contains(t, snap.Jobs, jobID, "Inqueue job must remain in Snapshot so ready siblings can schedule") {
+		return
+	}
+	assert.Contains(t, snap.Jobs[jobID].Tasks, schedulingapi.TaskID(readyPod.UID),
+		"ready sibling pod must be present in Snapshot")
+	assert.NotContains(t, snap.Jobs[jobID].Tasks, schedulingapi.TaskID(pvcPod.UID),
+		"unresolved-PVC sibling pod must be omitted from Snapshot")
+	assert.Equal(t, float64(1000), snap.Jobs[jobID].TotalRequest.MilliCPU,
+		"TotalRequest in Snapshot should reflect only non-gated tasks")
+
+	// After PVC arrives and syncTask finishes, both siblings appear in Snapshot.
+	pvc := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: "default"},
+		Spec:       v1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+	}
+	assert.NoError(t, sc.pvcInformer.Informer().GetIndexer().Add(pvc))
+	pvcTask := sc.Jobs[jobID].Tasks[schedulingapi.TaskID(pvcPod.UID)]
+	assert.NoError(t, sc.syncTask(pvcTask))
+
+	snapAfter := sc.Snapshot()
+	if !assert.Contains(t, snapAfter.Jobs, jobID) {
+		return
+	}
+	assert.Contains(t, snapAfter.Jobs[jobID].Tasks, schedulingapi.TaskID(readyPod.UID))
+	snapPVCTask := snapAfter.Jobs[jobID].Tasks[schedulingapi.TaskID(pvcPod.UID)]
+	if !assert.NotNil(t, snapPVCTask) {
+		return
+	}
+	csiKey := v1.ResourceName(volumeutil.GetCSIAttachLimitKey(driverName))
+	assert.Equal(t, float64(1), snapPVCTask.Resreq.ScalarResources[csiKey])
+	assert.Equal(t, float64(3000), snapAfter.Jobs[jobID].TotalRequest.MilliCPU)
 }
