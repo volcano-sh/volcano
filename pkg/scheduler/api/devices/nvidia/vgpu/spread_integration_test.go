@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
 )
 
@@ -125,8 +126,11 @@ func getDeviceUUID(devices []ContainerDevices) string {
 // TestSpreadPreventsCoLocation verifies that two pods from the same PodGroup with the
 // spread annotation are placed on DIFFERENT GPU devices.
 func TestSpreadPreventsCoLocation(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	// 2 GPUs, 16GB each, max 4 pods sharing per GPU
 	gs := makeGPUDevices("node-1", 2, 16384, 4)
@@ -159,8 +163,11 @@ func TestSpreadPreventsCoLocation(t *testing.T) {
 // TestBinpackAllowsCoLocation verifies that two pods from the same PodGroup WITHOUT
 // the spread annotation CAN be placed on the SAME GPU device.
 func TestBinpackAllowsCoLocation(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	// 2 GPUs, 16GB each, max 4 pods sharing per GPU
 	gs := makeGPUDevices("node-1", 2, 16384, 4)
@@ -194,8 +201,11 @@ func TestBinpackAllowsCoLocation(t *testing.T) {
 // TestSpreadDifferentGroupsCanShare verifies that pods from DIFFERENT PodGroups
 // can still share the same device even with the spread annotation.
 func TestSpreadDifferentGroupsCanShare(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	// 1 GPU only — forces sharing if both fit
 	gs := makeGPUDevices("node-1", 1, 16384, 4)
@@ -226,8 +236,11 @@ func TestSpreadDifferentGroupsCanShare(t *testing.T) {
 // TestSpreadWithNoRoomFails verifies that when spread is active and there's only
 // one GPU, a second pod from the same PodGroup is rejected (doesn't fit).
 func TestSpreadWithNoRoomFails(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	// Only 1 GPU — no room to spread
 	gs := makeGPUDevices("node-1", 1, 16384, 4)
@@ -251,8 +264,11 @@ func TestSpreadWithNoRoomFails(t *testing.T) {
 // TestMixedAnnotations verifies that within the same PodGroup, only pods with the
 // spread annotation are affected. A pod without the annotation can co-locate freely.
 func TestMixedAnnotations(t *testing.T) {
-	VGPUEnable = true
-	defer func() { VGPUEnable = false }()
+	origFlags := devices.GetDeviceFlags()
+	flags := origFlags
+	flags.VGPUEnable = true
+	devices.SetDeviceFlags(flags)
+	defer devices.SetDeviceFlags(origFlags)
 
 	// 2 GPUs
 	gs := makeGPUDevices("node-1", 2, 16384, 4)
