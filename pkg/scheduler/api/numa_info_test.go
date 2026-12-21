@@ -97,6 +97,33 @@ func TestCheckNumaPodAssigned(t *testing.T) {
 	}
 }
 
+func TestPodMetaPodKey(t *testing.T) {
+	tests := []struct {
+		name string
+		meta PodMeta
+		want TaskID
+	}{
+		{
+			name: "namespaced pod",
+			meta: PodMeta{Namespace: "ns1", Name: "p1"},
+			want: TaskID("ns1/p1"),
+		},
+		{
+			name: "pod without namespace",
+			meta: PodMeta{Name: "p1"},
+			want: TaskID("p1"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.meta.PodKey(); got != tt.want {
+				t.Fatalf("PodKey() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPodMetaMarshalText(t *testing.T) {
 	original := PodMeta{UID: "uid-1", Name: "p1", Namespace: "ns1"}
 

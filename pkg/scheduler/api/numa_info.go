@@ -210,6 +210,14 @@ func (p *PodMeta) UnmarshalText(data []byte) error {
 	return nil
 }
 
+// PodKey returns the key used in NodeInfo.Tasks for the pod, reusing PodKey(*v1.Pod).
+func (p PodMeta) PodKey() TaskID {
+	pod := &v1.Pod{}
+	pod.Namespace = p.Namespace
+	pod.Name = p.Name
+	return PodKey(pod)
+}
+
 // CheckNumaPodAssigned reports whether the pod appears in the CRD's PodAllocations. Records with
 // a UID match by UID only, so a stale same-name record cannot mark a recreated pod as assigned;
 // UID-less records (from the PodResources API) fall back to namespace/name.
