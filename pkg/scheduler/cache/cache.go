@@ -202,6 +202,11 @@ type SchedulerCache struct {
 	// retry deadline expires.
 	unschedulableJobCache *unschedulable.JobCache
 
+	// podGroupUnschedulableEventMu guards lastPodGroupUnschedulableEventMessages,
+	// which stores the last unschedulable event message recorded per PodGroup.
+	podGroupUnschedulableEventMu           sync.Mutex
+	lastPodGroupUnschedulableEventMessages map[string]string
+
 	// sharedDRAManager is used in DRA plugin, contains resourceClaimTracker, resourceSliceLister and deviceClassLister
 	sharedDRAManager fwk.SharedDRAManager
 
@@ -1317,6 +1322,7 @@ func (sc *SchedulerCache) processCleanupJob() {
 		klog.V(5).Infof("Just add pguid:%v, try to delete pguid:%v", newPgVersion, oldPgVersion)
 		if oldPgVersion == newPgVersion {
 			delete(sc.Jobs, currJob.UID)
+			sc.forgetPodGroupUnschedulableEvent(podGroupEventKey(currJob))
 			metrics.DeleteJobMetrics(currJob.Name, string(currJob.Queue), currJob.Namespace)
 			klog.V(3).Infof("Job <%v:%v/%v> was deleted.", currJob.UID, currJob.Namespace, currJob.Name)
 		}
@@ -1838,6 +1844,37 @@ func (sc *SchedulerCache) String() string {
 	return b.String()
 }
 
+func podGroupEventKey(job *schedulingapi.JobInfo) string {
+	if job.PgUID != "" {
+		return string(job.PgUID)
+	}
+	return string(job.UID)
+}
+
+// shouldRecordPodGroupUnschedulableEvent reports whether msg differs from the
+// last unschedulable message recorded for the PodGroup.
+func (sc *SchedulerCache) shouldRecordPodGroupUnschedulableEvent(key, msg string) bool {
+	sc.podGroupUnschedulableEventMu.Lock()
+	defer sc.podGroupUnschedulableEventMu.Unlock()
+
+	if last, ok := sc.lastPodGroupUnschedulableEventMessages[key]; ok && last == msg {
+		return false
+	}
+	if sc.lastPodGroupUnschedulableEventMessages == nil {
+		sc.lastPodGroupUnschedulableEventMessages = make(map[string]string)
+	}
+	sc.lastPodGroupUnschedulableEventMessages[key] = msg
+	return true
+}
+
+// forgetPodGroupUnschedulableEvent clears the cached message so a later
+// unschedulable transition is reported again.
+func (sc *SchedulerCache) forgetPodGroupUnschedulableEvent(key string) {
+	sc.podGroupUnschedulableEventMu.Lock()
+	defer sc.podGroupUnschedulableEventMu.Unlock()
+	delete(sc.lastPodGroupUnschedulableEventMessages, key)
+}
+
 // RecordJobStatusEvent records related events according to job status.
 func (sc *SchedulerCache) RecordJobStatusEvent(job *schedulingapi.JobInfo, updatePG bool) {
 	pgUnschedulable := job.PodGroup != nil &&
@@ -1846,16 +1883,21 @@ func (sc *SchedulerCache) RecordJobStatusEvent(job *schedulingapi.JobInfo, updat
 			job.PodGroup.Status.Phase == scheduling.PodGroupInqueue)
 
 	fitErrStr := job.FitError()
+	eventKey := podGroupEventKey(job)
 	// If pending or unschedulable, record unschedulable event.
 	if pgUnschedulable {
 		msg := fmt.Sprintf("%v/%v tasks in gang unschedulable: %v",
 			len(job.TaskStatusIndex[schedulingapi.Pending]),
 			len(job.Tasks),
 			fitErrStr)
-		// TODO: should we skip pod unschedulable event if pod group is unschedulable due to gates to avoid printing too many messages?
-		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning, string(scheduling.PodGroupUnschedulableType), msg)
-	} else if updatePG {
-		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeNormal, string(scheduling.PodGroupScheduled), string(scheduling.PodGroupReady))
+		if sc.shouldRecordPodGroupUnschedulableEvent(eventKey, msg) {
+			sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning, string(scheduling.PodGroupUnschedulableType), msg)
+		}
+	} else {
+		sc.forgetPodGroupUnschedulableEvent(eventKey)
+		if updatePG {
+			sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeNormal, string(scheduling.PodGroupScheduled), string(scheduling.PodGroupReady))
+		}
 	}
 
 	baseErrorMessage := fitErrStr
