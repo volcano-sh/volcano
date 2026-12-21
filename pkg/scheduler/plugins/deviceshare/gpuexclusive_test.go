@@ -530,3 +530,40 @@ func TestParseExclusiveRulesHandlesEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+// A pod released from one rule must not keep that rule's GPUs reserved just
+// because a pod matching another rule still uses them.
+func TestUntrackPodKeepsOnlySameRuleReservations(t *testing.T) {
+	devices := map[int]*vgpu.GPUDevice{
+		0: makeTestGPUDevice(0, 10, 2, map[string]*vgpu.GPUUsage{
+			"uid-pod-a": {},
+			"uid-pod-b": {},
+		}),
+	}
+	podRules := map[string]map[int]struct{}{
+		"default/pod-a": {0: {}},
+		"default/pod-b": {1: {}},
+	}
+	ruleGPUs := map[int]map[int]struct{}{
+		0: {0: {}},
+		1: {0: {}},
+	}
+	w := makeExclusiveWrapper(devices, testExclusiveConfig(), podRules, ruleGPUs)
+	w.podUIDs["default/pod-a"] = "uid-pod-a"
+	w.podUIDs["default/pod-b"] = "uid-pod-b"
+
+	podA := makeExclusivePod("pod-a", map[string]string{"app": "training", "team": "ml"}, 1)
+	w.untrackPod(podA)
+
+	if gpuSet, ok := w.ruleGPUs[0]; ok && len(gpuSet) != 0 {
+		t.Errorf("rule 0 still reserves GPUs %v although no rule 0 pod remains on them", gpuSet)
+	}
+	if _, ok := w.ruleGPUs[1][0]; !ok {
+		t.Error("rule 1 should keep GPU 0 reserved for pod-b")
+	}
+
+	nextTrainPod := makeExclusivePod("pod-c", map[string]string{"app": "training", "team": "ml"}, 1)
+	if reserved := w.reservedGPUsForPod(nextTrainPod); len(reserved) != 0 {
+		t.Errorf("new rule 0 pod should be able to share GPU 0 with rule 1 pod, got reserved %v", reserved)
+	}
+}
