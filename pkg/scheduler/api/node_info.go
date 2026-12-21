@@ -28,6 +28,7 @@ import (
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/hami"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/mindcluster/ascend310p/vnpu"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/gpushare"
@@ -360,19 +361,20 @@ func (ni *NodeInfo) setNodeOthersResource(node *v1.Node) {
 		return
 	}
 	ignored_list := []string{}
-	if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable || flags.GPUNumberEnable {
 		ni.Others[gpushare.DeviceName] = gpushare.NewGPUDevices(ni.Name, node)
 		ignored_list = append(ignored_list, gpushare.NewGPUDevices(ni.Name, node).GetIgnoredDevices()...)
 	}
-	if vgpu.VGPUEnable {
+	if flags.VGPUEnable {
 		ni.Others[vgpu.DeviceName] = vgpu.NewGPUDevices(ni.Name, node)
 		ignored_list = append(ignored_list, vgpu.NewGPUDevices(ni.Name, node).GetIgnoredDevices()...)
 	}
-	if vnpu.AscendMindClusterVNPUEnable {
+	if flags.AscendMindClusterVNPUEnable {
 		ni.Others[vnpu.DeviceName] = vnpu.NewNPUDevices(ni.Name, node)
 		ignored_list = append(ignored_list, vnpu.NewNPUDevices(ni.Name, node).GetIgnoredDevices()...)
 	}
-	if hami.AscendHAMiVNPUEnable {
+	if flags.AscendHAMiVNPUEnable {
 		for deviceName, devices := range hami.NewAscendDevices(ni.Name, node) {
 			ni.Others[deviceName] = devices
 			ignored_list = append(ignored_list, devices.GetIgnoredDevices()...)
@@ -530,28 +532,29 @@ func (ni *NodeInfo) addResource(pod *v1.Pod) {
 	// at dev := gs.Device[id] ,where gs.Device is nil.
 
 	// Add an if judgment condition to fix the panic.
-	if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable || flags.GPUNumberEnable {
 		if other, exists := ni.Others[gpushare.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.AddResource(pod)
 			}
 		}
 	}
-	if vgpu.VGPUEnable {
+	if flags.VGPUEnable {
 		if other, exists := ni.Others[vgpu.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.AddResource(pod)
 			}
 		}
 	}
-	if vnpu.AscendMindClusterVNPUEnable {
+	if flags.AscendMindClusterVNPUEnable {
 		if other, exists := ni.Others[vnpu.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.AddResource(pod)
 			}
 		}
 	}
-	if hami.AscendHAMiVNPUEnable {
+	if flags.AscendHAMiVNPUEnable {
 		for _, name := range hami.GetAscendDeviceNames() {
 			if other, exists := ni.Others[name]; exists {
 				if devices, ok := other.(Devices); ok {
@@ -564,28 +567,29 @@ func (ni *NodeInfo) addResource(pod *v1.Pod) {
 
 // subResource is used to subtract sharable devices
 func (ni *NodeInfo) subResource(pod *v1.Pod) {
-	if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable || flags.GPUNumberEnable {
 		if other, exists := ni.Others[gpushare.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.SubResource(pod)
 			}
 		}
 	}
-	if vgpu.VGPUEnable {
+	if flags.VGPUEnable {
 		if other, exists := ni.Others[vgpu.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.SubResource(pod)
 			}
 		}
 	}
-	if vnpu.AscendMindClusterVNPUEnable {
+	if flags.AscendMindClusterVNPUEnable {
 		if other, exists := ni.Others[vnpu.DeviceName]; exists {
 			if devices, ok := other.(Devices); ok {
 				devices.SubResource(pod)
 			}
 		}
 	}
-	if hami.AscendHAMiVNPUEnable {
+	if flags.AscendHAMiVNPUEnable {
 		for _, name := range hami.GetAscendDeviceNames() {
 			if other, exists := ni.Others[name]; exists {
 				if devices, ok := other.(Devices); ok {

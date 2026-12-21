@@ -90,6 +90,13 @@ func NewScheduler(config *rest.Config, opt *options.ServerOption) (*Scheduler, e
 // initializes the cache, and begins the scheduling process.
 func (pc *Scheduler) Run(stopCh <-chan struct{}) {
 	pc.loadSchedulerConf()
+
+	// Initialize plugins before starting the cache because some plugins need
+	// structures or resources initialized before cache objects are created.
+	if err := pc.initPlugins(); err != nil {
+		klog.Fatalf("Failed to initialize plugins: %v", err)
+	}
+
 	go pc.watchSchedulerConf(stopCh)
 	// Start cache for policy.
 	pc.cache.SetMetricsConf(pc.metricsConf)
@@ -196,6 +203,30 @@ func (pc *Scheduler) getSchedulerConf() (actions []string, plugins []string) {
 		}
 	}
 	return
+}
+
+func (pc *Scheduler) initPlugins() error {
+	pc.mutex.Lock()
+	tiers := pc.plugins
+	pc.mutex.Unlock()
+
+	for _, tier := range tiers {
+		for _, pluginConf := range tier.Plugins {
+			pb, found := framework.GetPluginBuilder(pluginConf.Name)
+			if !found {
+				klog.Errorf("Failed to get plugin %s.", pluginConf.Name)
+				continue
+			}
+			plugin := pb(pluginConf.Arguments)
+			if initializer, ok := plugin.(framework.PluginInitializer); ok {
+				if err := initializer.BeforeCacheStart(); err != nil {
+					return fmt.Errorf("failed to initialize plugin %s: %w", pluginConf.Name, err)
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 func (pc *Scheduler) watchSchedulerConf(stopCh <-chan struct{}) {

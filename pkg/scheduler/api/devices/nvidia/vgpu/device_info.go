@@ -265,7 +265,7 @@ func (gs *GPUDevices) SubResource(pod *v1.Pod) {
 }
 
 func (gs *GPUDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if VGPUEnable && checkVGPUResourcesInPod(pod) {
+	if devices.GetDeviceFlags().VGPUEnable && checkVGPUResourcesInPod(pod) {
 		return true
 	}
 	return false
@@ -298,7 +298,7 @@ func (gs *GPUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) erro
 }
 
 func (gs *GPUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, string, error) {
-	if VGPUEnable {
+	if devices.GetDeviceFlags().VGPUEnable {
 		klog.V(4).Infoln("hami-vgpu DeviceSharing starts filtering pods", pod.Name)
 		fit, _, score, err := checkNodeGPUSharingPredicateAndScore(pod, gs, true, schedulePolicy)
 		if err != nil || !fit {
@@ -312,14 +312,15 @@ func (gs *GPUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, strin
 }
 
 func (gs *GPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) error {
-	if VGPUEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.VGPUEnable {
 		klog.V(4).Infoln("hami-vgpu DeviceSharing:Into AllocateToPod", pod.Name)
 		fit, device, _, err := checkNodeGPUSharingPredicateAndScore(pod, gs, false, "")
 		if err != nil || !fit {
 			klog.ErrorS(err, "Failed to allocate vgpu task", "pod", pod.Name)
 			return err
 		}
-		if NodeLockEnable {
+		if flags.NodeLockEnable {
 			nodelock.UseClient(kubeClient)
 			err = nodelock.LockNode(gs.Name, DeviceName)
 			if err != nil {

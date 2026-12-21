@@ -17,18 +17,44 @@ limitations under the License.
 package deviceshare
 
 import (
+	"slices"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
+	deviceconfig "volcano.sh/volcano/pkg/scheduler/api/devices/config"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/vgpu"
+	"volcano.sh/volcano/pkg/scheduler/cache"
+	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
+func resetDeviceShareState(t *testing.T) {
+	t.Helper()
+
+	origFlags := devices.GetDeviceFlags()
+	origRegistered := slices.Clone(api.RegisteredDevices)
+	origIgnored := api.IgnoredDevicesList.List()
+
+	devices.SetDeviceFlags(devices.DeviceFlags{})
+	api.RegisteredDevices = nil
+	api.IgnoredDevicesList.Set(nil)
+
+	t.Cleanup(func() {
+		devices.SetDeviceFlags(origFlags)
+		api.RegisteredDevices = origRegistered
+		api.IgnoredDevicesList.Set(origIgnored)
+	})
+}
+
 func TestArguments(t *testing.T) {
+	resetDeviceShareState(t)
 	framework.RegisterPluginBuilder(PluginName, New)
 	defer framework.CleanupPluginBuilders()
 
@@ -60,6 +86,9 @@ func TestArguments(t *testing.T) {
 	if deviceshare.schedulePolicy != "binpack" {
 		t.Errorf("policy should be binpack, but not %s", deviceshare.schedulePolicy)
 	}
+	if devices.GetDeviceFlags().VGPUEnable {
+		t.Errorf("New should not set VGPUEnable before BeforeCacheStart")
+	}
 }
 
 func addResource(resourceList v1.ResourceList, name v1.ResourceName, need string) {
@@ -86,7 +115,9 @@ func TestVgpuScore(t *testing.T) {
 	gpunumber := v1.ResourceName("volcano.sh/vgpu-number")
 	gpumemory := v1.ResourceName("volcano.sh/vgpu-memory")
 
-	vgpu.VGPUEnable = true
+	origFlags := devices.GetDeviceFlags()
+	devices.SetDeviceFlags(devices.DeviceFlags{VGPUEnable: true})
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 
 	p1 := util.BuildPod("c1", "p3", "", v1.PodPending, api.BuildResourceList("2", "10Gi"), "pg1", make(map[string]string), make(map[string]string))
 	addResource(p1.Spec.Containers[0].Resources.Requests, gpunumber, "1")
@@ -162,7 +193,9 @@ func Test_FilterNode(t *testing.T) {
 	gpunumber := v1.ResourceName("volcano.sh/vgpu-number")
 	gpuvcore := v1.ResourceName("volcano.sh/vgpu-cores")
 
-	vgpu.VGPUEnable = true
+	origFlags := devices.GetDeviceFlags()
+	devices.SetDeviceFlags(devices.DeviceFlags{VGPUEnable: true})
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 
 	p1 := util.BuildPod("ns", "p1", "", v1.PodPending, api.BuildResourceList("2", "10Gi"), "pg1", make(map[string]string), make(map[string]string))
 	addResource(p1.Spec.Containers[0].Resources.Requests, gpunumber, "3")
@@ -195,6 +228,241 @@ func Test_FilterNode(t *testing.T) {
 			} else {
 				if e != nil {
 					t.Errorf("case %d(%s) should not have error, error=%v", i, test.Name, e)
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceShareBeforeCacheStart(t *testing.T) {
+	ascendNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ascend-node",
+			Annotations: map[string]string{
+				"hami.io/node-register-Ascend310P": `[{"id":"dev-0","devmem":21527,"devcore":8,"type":"Ascend310P"}]`,
+			},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceName("huawei.com/Ascend310P"): resource.MustParse("1"),
+			},
+		},
+	}
+	nvidiaNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "nvidia-node",
+			Annotations: map[string]string{
+				deviceconfig.VolcanoVGPURegister: "GPU-test-uuid,1,16384," + vgpu.NvidiaGPUDevice + ",true,hami-core:",
+			},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceName(deviceconfig.VolcanoVGPUNumber): resource.MustParse("1"),
+				v1.ResourceName(deviceconfig.VolcanoVGPUCores):  resource.MustParse("100"),
+				v1.ResourceName(deviceconfig.VolcanoVGPUMemory): resource.MustParse("16384"),
+			},
+		},
+	}
+
+	tests := []struct {
+		name           string
+		args           framework.Arguments
+		wantErr        bool
+		wantRegistered []string
+		checkNode      *v1.Node
+		wantOtherKey   string
+		wantPresent    bool
+	}{
+		{
+			name: "conflicting gpu sharing and gpu number returns error",
+			args: framework.Arguments{
+				GPUSharingPredicate: true,
+				GPUNumberPredicate:  true,
+			},
+			wantErr: true,
+		},
+		{
+			name: "conflicting gpu sharing and vgpu returns error",
+			args: framework.Arguments{
+				GPUSharingPredicate: true,
+				VGPUEnable:          true,
+			},
+			wantErr: true,
+		},
+		{
+			name: "conflicting gpu number and vgpu returns error",
+			args: framework.Arguments{
+				GPUNumberPredicate: true,
+				VGPUEnable:         true,
+			},
+			wantErr: true,
+		},
+		{
+			name: "disabled ascend hami skips registration and NodeInfo population",
+			args: framework.Arguments{
+				AscendHAMiVNPUEnable: false,
+			},
+			checkNode:    ascendNode,
+			wantOtherKey: "Ascend310P",
+			wantPresent:  false,
+		},
+		{
+			name: "enabled ascend hami registers device and populates NodeInfo",
+			args: framework.Arguments{
+				AscendHAMiVNPUEnable: true,
+			},
+			wantRegistered: []string{"Ascend310P"},
+			checkNode:      ascendNode,
+			wantOtherKey:   "Ascend310P",
+			wantPresent:    true,
+		},
+		{
+			name: "enabled nvidia vgpu registers device and populates NodeInfo",
+			args: framework.Arguments{
+				VGPUEnable: true,
+			},
+			wantRegistered: []string{vgpu.DeviceName},
+			checkNode:      nvidiaNode,
+			wantOtherKey:   vgpu.DeviceName,
+			wantPresent:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetDeviceShareState(t)
+
+			p := New(tt.args)
+			initializer, ok := p.(framework.PluginInitializer)
+			if !ok {
+				t.Fatalf("expected plugin %T to implement framework.PluginInitializer", p)
+			}
+
+			err := initializer.BeforeCacheStart()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected BeforeCacheStart error, got nil")
+				}
+				if len(api.RegisteredDevices) != 0 {
+					t.Errorf("failed BeforeCacheStart must not register devices, got %v", api.RegisteredDevices)
+				}
+				if flags := devices.GetDeviceFlags(); flags != (devices.DeviceFlags{}) {
+					t.Errorf("failed BeforeCacheStart must not enable global device flags, got %+v", flags)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected BeforeCacheStart error: %v", err)
+			}
+
+			for _, devName := range tt.wantRegistered {
+				if !slices.Contains(api.RegisteredDevices, devName) {
+					t.Errorf("expected registered device %q in %v", devName, api.RegisteredDevices)
+				}
+			}
+			if len(tt.wantRegistered) == 0 && len(api.RegisteredDevices) != 0 {
+				t.Errorf("expected no registered devices, got %v", api.RegisteredDevices)
+			}
+
+			if tt.checkNode != nil {
+				ni := api.NewNodeInfo(tt.checkNode)
+				_, exists := ni.Others[tt.wantOtherKey]
+				if exists != tt.wantPresent {
+					t.Errorf("NodeInfo.Others[%q] exists=%v, want %v", tt.wantOtherKey, exists, tt.wantPresent)
+				}
+			}
+		})
+	}
+}
+
+func TestOnSessionOpen_ReloadsDeviceShareArgs(t *testing.T) {
+	resetDeviceShareState(t)
+	framework.RegisterPluginBuilder(PluginName, New)
+	defer framework.CleanupPluginBuilders()
+
+	mockCache := &cache.SchedulerCache{
+		Nodes:             map[string]*api.NodeInfo{},
+		Jobs:              map[api.JobID]*api.JobInfo{},
+		Queues:            map[api.QueueID]*api.QueueInfo{},
+		HyperNodesInfo:    api.NewHyperNodesInfo(nil),
+		InUseNodesInShard: sets.Set[string]{},
+	}
+
+	tests := []struct {
+		name               string
+		args               map[string]interface{}
+		wantPolicy         string
+		wantVGPU           bool
+		wantHAMi           bool
+		wantNodeLock       bool
+		wantRegisteredDevs []string
+	}{
+		{
+			name: "enables vgpu and binpack policy",
+			args: map[string]interface{}{
+				SchedulePolicyArgument: "binpack",
+				VGPUEnable:             true,
+				NodeLockEnable:         true,
+			},
+			wantPolicy:         "binpack",
+			wantVGPU:           true,
+			wantHAMi:           false,
+			wantNodeLock:       true,
+			wantRegisteredDevs: []string{vgpu.DeviceName},
+		},
+		{
+			name: "reloads spread policy and switches device flags",
+			args: map[string]interface{}{
+				SchedulePolicyArgument: "spread",
+				VGPUEnable:             false,
+				AscendHAMiVNPUEnable:   true,
+				NodeLockEnable:         false,
+			},
+			wantPolicy:         "spread",
+			wantVGPU:           false,
+			wantHAMi:           true,
+			wantNodeLock:       false,
+			wantRegisteredDevs: []string{vgpu.DeviceName, "Ascend310P"},
+		},
+		{
+			name: "retains prior flags when reloaded arguments conflict",
+			args: map[string]interface{}{
+				SchedulePolicyArgument: "binpack",
+				GPUSharingPredicate:    true,
+				GPUNumberPredicate:     true,
+			},
+			wantPolicy:         "spread",
+			wantVGPU:           false,
+			wantHAMi:           true,
+			wantNodeLock:       false,
+			wantRegisteredDevs: []string{vgpu.DeviceName, "Ascend310P"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tiers := []conf.Tier{{
+				Plugins: []conf.PluginOption{{
+					Name:      PluginName,
+					Arguments: tt.args,
+				}},
+			}}
+			ssn := framework.OpenSession(mockCache, tiers, nil)
+			framework.CloseSession(ssn)
+
+			flags := devices.GetDeviceFlags()
+			if flags.VGPUEnable != tt.wantVGPU {
+				t.Errorf("VGPUEnable = %v, want %v", flags.VGPUEnable, tt.wantVGPU)
+			}
+			if flags.AscendHAMiVNPUEnable != tt.wantHAMi {
+				t.Errorf("AscendHAMiVNPUEnable = %v, want %v", flags.AscendHAMiVNPUEnable, tt.wantHAMi)
+			}
+			if flags.NodeLockEnable != tt.wantNodeLock {
+				t.Errorf("NodeLockEnable = %v, want %v", flags.NodeLockEnable, tt.wantNodeLock)
+			}
+			for _, devName := range tt.wantRegisteredDevs {
+				if !slices.Contains(api.RegisteredDevices, devName) {
+					t.Errorf("expected registered device %q in %v", devName, api.RegisteredDevices)
 				}
 			}
 		})

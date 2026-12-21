@@ -866,3 +866,43 @@ func createTestPod(name, namespace string, annotations map[string]string) *v1.Po
 func getTestUID(podName string) types.UID {
 	return types.UID(podName + "-uid-1234")
 }
+
+func TestAllocateReleasesNodeLockWhenEnabled(t *testing.T) {
+	origFlags := devices.GetDeviceFlags()
+	next := origFlags
+	next.NodeLockEnable = true
+	devices.SetDeviceFlags(next)
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
+
+	origLegacy := NodeLockEnable
+	NodeLockEnable = false
+	t.Cleanup(func() { NodeLockEnable = origLegacy })
+
+	cleanupKeys := setupReleaseTestKeys()
+	defer cleanupKeys()
+
+	nodeName := "test-node-lock-release"
+	pod1 := createTestPod("allocate-node-lock-1", "default", map[string]string{})
+	pod2 := createTestPod("allocate-node-lock-2", "default", map[string]string{})
+	client := fake.NewSimpleClientset(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        nodeName,
+			Annotations: map[string]string{},
+		},
+	}, pod1.DeepCopy(), pod2.DeepCopy())
+
+	ads := &AscendDevices{
+		NodeName: nodeName,
+		Type:     "Ascend910A",
+		Devices: map[string]*AscendDevice{
+			"device-1": createTestAscendAllocateDevice("device-1"),
+		},
+	}
+
+	assert.NoError(t, ads.Allocate(client, pod1))
+	gotNode, err := client.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Empty(t, gotNode.Annotations, "expected node lock annotation to be released after first allocation")
+
+	assert.NoError(t, ads.Allocate(client, pod2), "second consecutive allocation should succeed when node lock is released")
+}
