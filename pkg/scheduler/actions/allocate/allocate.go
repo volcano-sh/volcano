@@ -22,6 +22,7 @@ import (
 	"slices"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
@@ -464,10 +465,11 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 
 	var failedCandidateRejections []unschedulable.Rejection
 	hyperNodeGradients, gradientStats := ssn.HyperNodeGradientForJobFn(job, hyperNodeToAllocate, api.PurposeAllocate)
+	minResource := remainingMinResourcesForJob(job)
 	hyperNodeGradients, resourceStats := FilterGradientsByMinResource(
-		ssn, hyperNodeGradients, job.GetMinResources(), job.AllocatedHyperNode,
+		ssn, hyperNodeGradients, minResource, job.AllocatedHyperNode,
 	)
-	job.SetHyperNodeFitErrors(gradientStats, resourceStats, job.GetMinResources(),
+	job.SetHyperNodeFitErrors(gradientStats, resourceStats, minResource,
 		ssn.HyperNodesSetByTier, ssn.HyperNodeTierNameMap, ssn.HyperNodes)
 	jobHyperNodeFitErrorBaseline := job.JobFitErrors
 	if len(hyperNodeGradients) == 0 {
@@ -1338,6 +1340,61 @@ func FilterGradientsByMinResource(
 		return nil, stats
 	}
 	return filtered, stats
+}
+
+// remainingMinResourcesForJob returns the effective minimum resources needed to
+// satisfy MinAvailable when filtering HyperNode gradients. For a fresh job with
+// no ready/waiting tasks, it preserves PodGroup.Spec.MinResources. Once tasks
+// have Succeeded (or are otherwise ready/waiting) while AllocatedHyperNode is
+// empty, it returns a conservative lower bound for only the remaining tasks
+// needed to reach MinAvailable.
+func remainingMinResourcesForJob(job *api.JobInfo) *api.Resource {
+	if job == nil {
+		return nil
+	}
+	if job.ReadyTaskNum() == 0 && job.WaitingTaskNum() == 0 {
+		return job.GetMinResources()
+	}
+	needed := int(job.MinAvailable - job.ReadyTaskNum() - job.WaitingTaskNum() - job.PendingBestEffortTaskNum())
+	result := api.EmptyResource()
+	if needed <= 0 {
+		return result
+	}
+	requests := make([]*api.Resource, 0, len(job.TaskStatusIndex[api.Pending]))
+	names := sets.New[v1.ResourceName](v1.ResourceCPU, v1.ResourceMemory)
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		if !task.HasSchedulingResourceRequests() {
+			continue
+		}
+		requests = append(requests, task.InitResreq)
+		for name := range task.InitResreq.ScalarResources {
+			names.Insert(name)
+		}
+	}
+	needed = min(needed, len(requests))
+	if needed <= 0 {
+		return result
+	}
+	values := make([]float64, len(requests))
+	for name := range names {
+		for i, request := range requests {
+			values[i] = request.Get(name)
+		}
+		slices.Sort(values)
+		var total float64
+		for _, value := range values[:needed] {
+			total += value
+		}
+		switch name {
+		case v1.ResourceCPU:
+			result.MilliCPU = total
+		case v1.ResourceMemory:
+			result.Memory = total
+		default:
+			result.SetScalar(name, total)
+		}
+	}
+	return result
 }
 
 func hyperNodeSatisfiesMinResource(ssn *framework.Session, hyperNodeName string, minResource *api.Resource) bool {
