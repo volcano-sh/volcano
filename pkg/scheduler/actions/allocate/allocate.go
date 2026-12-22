@@ -615,9 +615,11 @@ func (alloc *Action) allocateForSubJob(
 			"fitError", job.JobFitErrors)
 		return nil, 0
 	}
+	allowPipelined := !ssn.JobReady(job)
 	for gradient, hyperNodes := range hyperNodeGradients {
-		stmtBackup := make(map[string]*framework.Statement)         // backup the statement after the subJob is allocated to a hyperNode
-		subJobWorksheetsBackup := make(map[string]*SubJobWorksheet) // backup the subJob worksheet after the subJob is allocated to a hyperNode
+		readyStmtBackup := make(map[string]*framework.Statement)     // backup SubJobReady solutions
+		pipelinedStmtBackup := make(map[string]*framework.Statement) // backup SubJobPipelined solutions
+		subJobWorksheetsBackup := make(map[string]*SubJobWorksheet)  // backup the subJob worksheet after the subJob is allocated to a hyperNode
 		var candidateRejectionsByHyperNode map[string][]unschedulable.Rejection
 
 		for _, hyperNode := range hyperNodes {
@@ -641,15 +643,27 @@ func (alloc *Action) allocateForSubJob(
 			}
 
 			if stmt != nil && len(stmt.Operations()) > 0 {
-				stmtBackup[hyperNode.Name] = framework.SaveOperations(stmt)  // backup successful solution
-				subJobWorksheetsBackup[hyperNode.Name] = subJobWorksheetCopy // backup remains tasks
-				stmt.Discard()                                               // dry run in every hyperNode
+				saved := framework.SaveOperations(stmt)
+				if ssn.SubJobReady(job, subJob) {
+					readyStmtBackup[hyperNode.Name] = saved
+					subJobWorksheetsBackup[hyperNode.Name] = subJobWorksheetCopy
+				} else if allowPipelined {
+					pipelinedStmtBackup[hyperNode.Name] = saved
+					subJobWorksheetsBackup[hyperNode.Name] = subJobWorksheetCopy
+				} else {
+					failedCandidateRejections = append(failedCandidateRejections, candidateRejections...)
+				}
+				stmt.Discard() // dry run in every hyperNode
 			} else {
 				failedCandidateRejections = append(failedCandidateRejections, candidateRejections...)
 			}
 			restoreHyperNodePlacement(job, subJob, placementBeforeTry)
 		}
 
+		stmtBackup := readyStmtBackup
+		if len(stmtBackup) == 0 {
+			stmtBackup = pipelinedStmtBackup
+		}
 		if len(stmtBackup) == 0 {
 			klog.V(5).InfoS("Find solution for subJob fail", "subJob", subJob.UID, "gradient", gradient)
 			continue // try next gradient
