@@ -468,6 +468,12 @@ func (hni *HyperNodesInfo) BuildHyperNodeCache(hn *HyperNodeInfo, processed sets
 				continue
 			}
 
+			// A member that is being deleted must not be linked back, it is
+			// about to be removed from the cache.
+			if child, ok := hni.hyperNodes[memberName]; ok && child.isDeleting {
+				continue
+			}
+
 			if err := hni.addChild(hn.Name, memberName); err != nil {
 				return err
 			}

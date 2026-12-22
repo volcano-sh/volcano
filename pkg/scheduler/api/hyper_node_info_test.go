@@ -1073,3 +1073,28 @@ func TestGetMembers(t *testing.T) {
 		})
 	}
 }
+
+func TestHyperNodesInfo_DeleteHyperNode_ListedByParent(t *testing.T) {
+	leaf := BuildHyperNode("leaf", 1, []MemberConfig{{"node-0", topologyv1alpha1.MemberTypeNode, "exact", nil}})
+	spine := BuildHyperNode("spine", 2, []MemberConfig{{"leaf", topologyv1alpha1.MemberTypeHyperNode, "exact", nil}})
+	core := BuildHyperNode("core", 3, []MemberConfig{{"spine", topologyv1alpha1.MemberTypeHyperNode, "exact", nil}})
+
+	for _, deleted := range []string{"leaf", "spine"} {
+		t.Run(deleted, func(t *testing.T) {
+			informerFactory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(informerFactory.Core().V1().Nodes().Lister())
+			for _, hn := range []*topologyv1alpha1.HyperNode{leaf, spine, core} {
+				assert.NoError(t, hni.UpdateHyperNode(hn.DeepCopy()))
+			}
+
+			assert.NoError(t, hni.DeleteHyperNode(deleted))
+
+			assert.NotContains(t, hni.hyperNodes, deleted)
+			for name, info := range hni.hyperNodes {
+				for child := range info.Children {
+					assert.Contains(t, hni.hyperNodes, child, "%s keeps a dangling child", name)
+				}
+			}
+		})
+	}
+}
