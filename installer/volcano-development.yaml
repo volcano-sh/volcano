@@ -167,11 +167,11 @@ spec:
               path: /healthz
               port: 11251
               scheme: HTTPS
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
-            failureThreshold: 3
+            failureThreshold: 5
+            initialDelaySeconds: 60
+            periodSeconds: 10
             successThreshold: 1
+            timeoutSeconds: 5
           volumeMounts:
             - mountPath: /admission.local.config/certificates
               name: admission-certs
@@ -9327,21 +9327,21 @@ spec:
               path: /healthz
               port: 11251
               scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
-            failureThreshold: 3
+            failureThreshold: 5
+            initialDelaySeconds: 60
+            periodSeconds: 10
             successThreshold: 1
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /healthz
               port: 11251
               scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
             failureThreshold: 3
+            initialDelaySeconds: 3
+            periodSeconds: 5
             successThreshold: 1
+            timeoutSeconds: 5
           args:
             - --logtostderr
             - --enable-healthz=true
@@ -9585,21 +9585,21 @@ spec:
               path: /healthz
               port: 11251
               scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
-            failureThreshold: 3
+            failureThreshold: 5
+            initialDelaySeconds: 60
+            periodSeconds: 10
             successThreshold: 1
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /healthz
               port: 11251
               scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
             failureThreshold: 3
+            initialDelaySeconds: 3
+            periodSeconds: 5
             successThreshold: 1
+            timeoutSeconds: 5
           args:
             - --logtostderr
             - --scheduler-conf=/volcano.scheduler/volcano-scheduler.conf

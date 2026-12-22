@@ -369,34 +369,39 @@ custom:
 # chart runs a single admission replica by default, so a failing readiness
 # probe would remove the only webhook endpoint. It is therefore disabled by
 # default; enable it (and raise custom.admission_replicas) if you want it.
+#
+# Liveness probes use conservative defaults so that slow initialization in
+# large clusters or transient CPU pressure/GC pauses do not cause unnecessary
+# restarts. Readiness probes are more responsive than liveness probes so that
+# a Pod's readiness is updated quickly without triggering a restart.
   admission_liveness_probe:
-    initialDelaySeconds: 10
-    periodSeconds: 20
+    initialDelaySeconds: 60
+    periodSeconds: 10
     timeoutSeconds: 5
-    failureThreshold: 3
+    failureThreshold: 5
     successThreshold: 1
   admission_readiness_probe: ~
   controller_liveness_probe:
-    initialDelaySeconds: 10
-    periodSeconds: 20
+    initialDelaySeconds: 60
+    periodSeconds: 10
     timeoutSeconds: 5
-    failureThreshold: 3
+    failureThreshold: 5
     successThreshold: 1
   controller_readiness_probe:
-    initialDelaySeconds: 10
-    periodSeconds: 20
+    initialDelaySeconds: 3
+    periodSeconds: 5
     timeoutSeconds: 5
     failureThreshold: 3
     successThreshold: 1
   scheduler_liveness_probe:
-    initialDelaySeconds: 10
-    periodSeconds: 20
+    initialDelaySeconds: 60
+    periodSeconds: 10
     timeoutSeconds: 5
-    failureThreshold: 3
+    failureThreshold: 5
     successThreshold: 1
   scheduler_readiness_probe:
-    initialDelaySeconds: 10
-    periodSeconds: 20
+    initialDelaySeconds: 3
+    periodSeconds: 5
     timeoutSeconds: 5
     failureThreshold: 3
     successThreshold: 1
