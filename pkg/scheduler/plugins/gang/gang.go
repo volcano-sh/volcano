@@ -97,6 +97,9 @@ func (gp *gangPlugin) OnSessionOpen(ssn *framework.Session) {
 	preemptableFn := func(preemptor *api.TaskInfo, preemptees []*api.TaskInfo) ([]*api.TaskInfo, int) {
 		var victims []*api.TaskInfo
 		jobOccupiedMap := map[api.JobID]int32{}
+		jobRoleOccupiedMap := map[api.JobID]map[string]int32{}
+		jobSubJobReadyTasks := map[api.JobID]map[api.SubJobID]int32{}
+		jobReadySubGroups := map[api.JobID]map[api.SubJobGID]int32{}
 
 		for _, preemptee := range preemptees {
 			job := ssn.Jobs[preemptee.Job]
@@ -108,15 +111,82 @@ func (gp *gangPlugin) OnSessionOpen(ssn *framework.Session) {
 
 			if _, found := jobOccupiedMap[job.UID]; !found {
 				jobOccupiedMap[job.UID] = job.ReadyTaskNum()
+
+				if job.MinAvailable >= job.TaskMinAvailableTotal && len(job.TaskMinAvailable) > 0 {
+					roleCounts := map[string]int32{}
+					for status, tasks := range job.TaskStatusIndex {
+						if api.AllocatedStatus(status) || status == api.Succeeded {
+							for _, task := range tasks {
+								roleCounts[task.TaskRole]++
+							}
+						} else if status == api.Pending {
+							for _, task := range tasks {
+								if !task.HasSchedulingResourceRequests() {
+									roleCounts[task.TaskRole]++
+								}
+							}
+						}
+					}
+					jobRoleOccupiedMap[job.UID] = roleCounts
+				}
+
+				if len(job.MinSubJobs) > 0 {
+					sjReady := map[api.SubJobID]int32{}
+					groupReady := map[api.SubJobGID]int32{}
+					for sjID, subJob := range job.SubJobs {
+						readyTasks := subJob.ReadyTaskNum() + subJob.PendingBestEffortTaskNum()
+						sjReady[sjID] = readyTasks
+						if readyTasks >= subJob.MinAvailable {
+							groupReady[subJob.GID]++
+						}
+					}
+					jobSubJobReadyTasks[job.UID] = sjReady
+					jobReadySubGroups[job.UID] = groupReady
+				}
 			}
 
-			if jobOccupiedMap[job.UID] > job.MinAvailable {
-				jobOccupiedMap[job.UID]--
-				victims = append(victims, preemptee)
-			} else {
+			if jobOccupiedMap[job.UID] <= job.MinAvailable {
 				klog.V(4).Infof("Can not preempt task <%v/%v> because job %s ready num(%d) <= MinAvailable(%d) for gang-scheduling",
 					preemptee.Namespace, preemptee.Name, job.Name, jobOccupiedMap[job.UID], job.MinAvailable)
+				continue
 			}
+
+			if roleCounts, ok := jobRoleOccupiedMap[job.UID]; ok {
+				if minRole, hasMin := job.TaskMinAvailable[preemptee.TaskRole]; hasMin && minRole > 0 && roleCounts[preemptee.TaskRole] <= minRole {
+					klog.V(4).Infof("Can not preempt task <%v/%v> because job %s role %s ready num(%d) <= MinTaskMember(%d) for gang-scheduling",
+						preemptee.Namespace, preemptee.Name, job.Name, preemptee.TaskRole, roleCounts[preemptee.TaskRole], minRole)
+					continue
+				}
+			}
+
+			var preempteeSubJob *api.SubJobInfo
+			if sjReady, ok := jobSubJobReadyTasks[job.UID]; ok {
+				if sjID, hasSJ := job.TaskToSubJob[preemptee.UID]; hasSJ {
+					if sj, exists := job.SubJobs[sjID]; exists {
+						preempteeSubJob = sj
+						if minSubJobs := job.MinSubJobs[sj.GID]; minSubJobs > 0 {
+							if sjReady[sj.UID] == sj.MinAvailable && jobReadySubGroups[job.UID][sj.GID] <= minSubJobs {
+								klog.V(4).Infof("Can not preempt task <%v/%v> because job %s subGroup %s ready subGroups(%d) <= MinSubGroups(%d) for gang-scheduling",
+									preemptee.Namespace, preemptee.Name, job.Name, sj.GID, jobReadySubGroups[job.UID][sj.GID], minSubJobs)
+								continue
+							}
+						}
+					}
+				}
+			}
+
+			jobOccupiedMap[job.UID]--
+			if roleCounts, ok := jobRoleOccupiedMap[job.UID]; ok {
+				roleCounts[preemptee.TaskRole]--
+			}
+			if preempteeSubJob != nil {
+				sjReady := jobSubJobReadyTasks[job.UID]
+				if sjReady[preempteeSubJob.UID] == preempteeSubJob.MinAvailable {
+					jobReadySubGroups[job.UID][preempteeSubJob.GID]--
+				}
+				sjReady[preempteeSubJob.UID]--
+			}
+			victims = append(victims, preemptee)
 		}
 
 		klog.V(4).Infof("Victims from Gang plugins, victims=%+v preemptor=%s", victims, preemptor)
