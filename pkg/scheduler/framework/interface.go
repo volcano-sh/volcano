@@ -50,6 +50,13 @@ type Plugin interface {
 	OnSessionClose(ssn *Session)
 }
 
+// PluginInitializer is implemented by plugins that need initialization
+// before the scheduler cache starts.
+type PluginInitializer interface {
+	// BeforeCacheStart initializes plugin resources that must be ready before the scheduler cache starts.
+	BeforeCacheStart() error
+}
+
 type BindContextHandler interface {
 	// SetupBindContextExtension allows the plugin to set up extension information in the bind context
 	SetupBindContextExtension(state *k8sframework.CycleState, bindCtx *cache.BindContext)
