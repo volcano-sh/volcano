@@ -478,7 +478,8 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 	for gradient, hyperNodes := range hyperNodeGradients {
 		stmtBackup := make(map[string]*framework.Statement)   // backup the statement after the job is allocated to a hyperNode
 		jobWorksheetsBackup := make(map[string]*JobWorksheet) // backup the job worksheet after the job is allocated to a hyperNode
-		subJobsAllocationScores := make(map[string]float64)   // save the subJobs allocation score of the job allocated to a hyperNode
+		readyAllocationScores := make(map[string]float64)     // save scores for JobReady HyperNode solutions
+		pipelinedAllocationScores := make(map[string]float64) // save scores for JobPipelined HyperNode solutions
 		var candidateRejectionsByHyperNode map[string][]unschedulable.Rejection
 
 		for _, hyperNode := range hyperNodes {
@@ -527,10 +528,14 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 				failedCandidateRejections = append(failedCandidateRejections, candidateRejections...)
 				continue // skip recording this empty solution
 			}
-			if ssn.JobReady(job) || ssn.JobPipelined(job) {
-				stmtBackup[hyperNode.Name] = mergedStmt                          // backup successful solution
-				jobWorksheetsBackup[hyperNode.Name] = jobWorksheetCopy           // backup remains subJobs
-				subJobsAllocationScores[hyperNode.Name] = subJobsAllocationScore // save the subJobs allocation score of the job
+			if ssn.JobReady(job) {
+				stmtBackup[hyperNode.Name] = mergedStmt                        // backup successful JobReady solution
+				jobWorksheetsBackup[hyperNode.Name] = jobWorksheetCopy         // backup remains subJobs
+				readyAllocationScores[hyperNode.Name] = subJobsAllocationScore // save the JobReady allocation score
+			} else if ssn.JobPipelined(job) {
+				stmtBackup[hyperNode.Name] = mergedStmt                            // backup successful JobPipelined solution
+				jobWorksheetsBackup[hyperNode.Name] = jobWorksheetCopy             // backup remains subJobs
+				pipelinedAllocationScores[hyperNode.Name] = subJobsAllocationScore // save the JobPipelined allocation score
 			} else {
 				failedCandidateRejections = append(failedCandidateRejections, candidateRejections...)
 			}
@@ -541,6 +546,10 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 			}
 		}
 
+		subJobsAllocationScores := readyAllocationScores
+		if len(subJobsAllocationScores) == 0 {
+			subJobsAllocationScores = pipelinedAllocationScores
+		}
 		if len(subJobsAllocationScores) == 0 {
 			klog.V(5).InfoS("Find solution for job fail", "job", job.UID, "gradient", gradient)
 			continue // try next gradient
