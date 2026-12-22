@@ -17,10 +17,15 @@ limitations under the License.
 package utils
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
 
+	"k8s.io/klog/v2"
+
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/framework"
 )
 
 type BundleType int
@@ -29,6 +34,34 @@ const (
 	BundleSafe BundleType = iota
 	BundleWhole
 )
+
+// VictimOrderPolicy controls whether gang-aware victim ordering prioritizes
+// disruption cost or workload priority within a victim queue.
+type VictimOrderPolicy string
+
+const (
+	// VictimOrderSafeFirst considers all safe bundles before any whole bundle.
+	VictimOrderSafeFirst VictimOrderPolicy = "safe-first"
+	// VictimOrderPriorityFirst exhausts lower-priority workloads before considering
+	// higher-priority workloads, while still preferring safe over whole within a workload.
+	VictimOrderPriorityFirst VictimOrderPolicy = "priority-first"
+)
+
+const VictimOrderPolicyKey = "victimOrderPolicy"
+
+// VictimOrderFromArguments reads the shared gang preemption and reclaim policy.
+func VictimOrderFromArguments(arguments framework.Arguments, action string) VictimOrderPolicy {
+	value := string(VictimOrderSafeFirst)
+	arguments.GetString(&value, VictimOrderPolicyKey)
+	switch policy := VictimOrderPolicy(value); policy {
+	case VictimOrderSafeFirst, VictimOrderPriorityFirst:
+		return policy
+	default:
+		klog.Warningf("Invalid %s value %q for action %s, falling back to %q",
+			VictimOrderPolicyKey, value, action, VictimOrderSafeFirst)
+		return VictimOrderSafeFirst
+	}
+}
 
 type Bundle struct {
 	Type      BundleType
@@ -44,7 +77,7 @@ type Bundle struct {
 // not-ready. Gang readiness is the conjunction of three checks (mirroring the
 // gang plugin):
 //
-//   - jobSurplus     = ReadyTaskNum() - MinAvailable           (mirrors IsReady)
+//   - jobSurplus counts ready and pending BestEffort tasks above MinAvailable (IsReady)
 //   - roleSurplus[r] = allocated(r)   - TaskMinAvailable[r]    (mirrors CheckTaskReady)
 //   - groupSurplus[g] + subJobBroken                           (mirrors CheckSubJobReady)
 //
@@ -62,14 +95,14 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 		return localTasks[i].UID < localTasks[j].UID
 	})
 
-	jobSurplus := job.ReadyTaskNum() - job.MinAvailable
+	jobSurplus := job.ReadyTaskNum() + job.PendingBestEffortTaskNum() - job.MinAvailable
 	// Job is already not gang-ready; further eviction cannot make it more broken.
 	if jobSurplus < 0 {
 		return []*Bundle{{
 			Type:      BundleSafe,
 			Job:       job,
 			Tasks:     localTasks,
-			LocalRes:  sumTasks(localTasks),
+			LocalRes:  SumResreq(localTasks),
 			GlobalRes: api.EmptyResource(),
 		}}
 	}
@@ -77,7 +110,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 	// Initialize role-based surplus (unit: tasks). roleSurplus[r] is the number
 	// of extra tasks role r can lose before falling below TaskMinAvailable[r].
 	// Mirrors CheckTaskReady's own bypass when MinAvailable < TaskMinAvailableTotal.
-	enforceRoles := job.MinAvailable >= job.TaskMinAvailableTotal
+	enforceRoles := len(job.TaskMinAvailable) > 0 && job.MinAvailable >= job.TaskMinAvailableTotal
 	roleSurplus := map[string]int32{}
 	if enforceRoles {
 		roleReady := map[string]int32{}
@@ -126,16 +159,8 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 	wholeTasks := make([]*api.TaskInfo, 0, len(localTasks))
 
 	for _, task := range localTasks {
-		// roleSafe: after removing this task, is the role still at or above
-		// TaskMinAvailable? Defaults to true when the role has no min.
-		roleSafe := true
-		hasRoleMin := false
-		if enforceRoles {
-			if _, ok := job.TaskMinAvailable[task.TaskRole]; ok {
-				hasRoleMin = true
-				roleSafe = roleSurplus[task.TaskRole] > 0
-			}
-		}
+		surplus, hasRoleMin := roleSurplus[task.TaskRole]
+		roleSafe := !hasRoleMin || surplus > 0
 
 		var sj *api.SubJobInfo
 		// subJobGroupSafe: after removing this task, is the number of ready
@@ -175,7 +200,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 			Type:      BundleSafe,
 			Job:       job,
 			Tasks:     safeTasks,
-			LocalRes:  sumTasks(safeTasks),
+			LocalRes:  SumResreq(safeTasks),
 			GlobalRes: api.EmptyResource(),
 		})
 	}
@@ -184,7 +209,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 			Type:      BundleWhole,
 			Job:       job,
 			Tasks:     wholeTasks,
-			LocalRes:  sumTasks(wholeTasks),
+			LocalRes:  SumResreq(wholeTasks),
 			GlobalRes: sumJobTasks(job),
 		})
 	}
@@ -199,104 +224,168 @@ func FlattenBundles(bundles []*Bundle) []*api.TaskInfo {
 	return out
 }
 
-func ApplyAllowedTasks(bundles []*Bundle, allowed map[api.TaskID]struct{}) []*Bundle {
-	valid := make([]*Bundle, 0, len(bundles))
-	for _, b := range bundles {
-		if len(b.Tasks) == 0 {
-			continue
-		}
-		approved := make([]*api.TaskInfo, 0, len(b.Tasks))
-		for _, t := range b.Tasks {
-			if _, ok := allowed[t.UID]; ok {
-				approved = append(approved, t)
-			}
-		}
-
-		if b.Type == BundleWhole {
-			if len(approved) == len(b.Tasks) {
-				valid = append(valid, b)
-			}
-			continue
-		}
-
-		if len(approved) > 0 {
-			nb := *b
-			nb.Tasks = approved
-			nb.LocalRes = sumTasks(approved)
-			valid = append(valid, &nb)
-		}
+func taskIDs(tasks []*api.TaskInfo) map[api.TaskID]struct{} {
+	ids := make(map[api.TaskID]struct{}, len(tasks))
+	for _, t := range tasks {
+		ids[t.UID] = struct{}{}
 	}
-	return valid
+	return ids
 }
 
-func SelectBundles(bundles []*Bundle, need *api.Resource, allowWhole bool) []*Bundle {
-	selected := make([]*Bundle, 0, len(bundles))
-	freed := api.EmptyResource()
+func allApproved(tasks []*api.TaskInfo, vote map[api.TaskID]struct{}) bool {
+	for _, t := range tasks {
+		if _, ok := vote[t.UID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// FilterVictimBundles keeps plugin budgets cumulative at bundle granularity.
+func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.TaskInfo) []*api.TaskInfo) []*Bundle {
+	if len(bundles) == 0 {
+		return nil
+	}
+	candidates := FlattenBundles(bundles)
+	allowed := taskIDs(filter(candidates))
+	if len(allowed) == len(candidates) && allApproved(candidates, allowed) {
+		if !allowWhole {
+			return slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
+		}
+		return bundles
+	}
+	var prefix []*api.TaskInfo
+	var selected []*Bundle
+	// An empty vote on the full list can still admit a smaller request.
+	// Give the first bundle the same retry as subsequent bundles.
+	retry := len(allowed) == 0 && len(bundles) > 1
 	for _, b := range bundles {
-		if b.Type == BundleWhole && !allowWhole {
+		if !allowWhole && b.Type == BundleWhole {
+			retry = true
 			continue
 		}
-		selected = append(selected, b)
-		freed.Add(b.LocalRes)
-		if need.LessEqual(freed, api.Zero) {
-			break
+		if !allApproved(b.Tasks, allowed) {
+			vote := allowed
+			if retry {
+				vote = taskIDs(filter(append(prefix, b.Tasks...)))
+				if !allApproved(prefix, vote) {
+					continue
+				}
+			}
+			b = approvedBundle(b, vote)
+			retry = true
+			if b == nil {
+				continue
+			}
+			// Keep the broader approval unless we actually spend new allowance.
+			if !allApproved(b.Tasks, allowed) {
+				allowed = vote
+			}
 		}
+		selected = append(selected, b)
+		prefix = append(prefix, b.Tasks...)
 	}
 	return selected
 }
 
-// SortBundlesForPreempt orders SAFE before WHOLE, then applies reversed plugin
-// job order, ROI (higher first), creation time (newer first), and stable IDs.
-// lessVictimJobFn must compare plugin results only, without JobOrderFn's time/UID
-// fallback, so ROI can break plugin ties. Plugin decisions, including DRF, take
-// precedence over ROI. The same comparator is used before and after approval.
-func SortBundlesForPreempt(bundles []*Bundle, need *api.Resource, lessVictimJobFn func(l, r *api.JobInfo) bool) {
+// Whole bundles are atomic. A Safe bundle can shrink to its approved members.
+func approvedBundle(b *Bundle, allowed map[api.TaskID]struct{}) *Bundle {
+	if len(b.Tasks) == 0 {
+		return nil
+	}
+	if allApproved(b.Tasks, allowed) {
+		return b
+	}
+	if b.Type == BundleWhole {
+		return nil
+	}
+	var approved []*api.TaskInfo
+	for _, t := range b.Tasks {
+		if _, ok := allowed[t.UID]; ok {
+			approved = append(approved, t)
+		}
+	}
+	if len(approved) == 0 {
+		return nil
+	}
+	trimmed := *b
+	trimmed.Tasks = approved
+	trimmed.LocalRes = SumResreq(approved)
+	return &trimmed
+}
+
+// SortBundlesForPreempt applies the policy, reverse plugin job order and ROI.
+// Pass only plugin decisions so creation time and IDs break ties after ROI.
+func SortBundlesForPreempt(bundles []*Bundle, need *api.Resource, policy VictimOrderPolicy, jobOrder api.CompareFn) {
 	sort.SliceStable(bundles, func(i, j int) bool {
-		if bundles[i].Type != bundles[j].Type {
-			return bundles[i].Type < bundles[j].Type
+		l, r := bundles[i], bundles[j]
+		if order := compareBundles(l, r, need, policy, jobOrder); order != 0 {
+			return order < 0
 		}
-		lj, rj := bundles[i].Job, bundles[j].Job
-		if lessVictimJobFn != nil && lj != nil && rj != nil && lj.UID != rj.UID {
-			ij := lessVictimJobFn(lj, rj)
-			ji := lessVictimJobFn(rj, lj)
-			if ij != ji {
-				return ij
-			}
+		if l.Job != nil && r.Job != nil && !l.Job.CreationTimestamp.Equal(&r.Job.CreationTimestamp) {
+			return r.Job.CreationTimestamp.Before(&l.Job.CreationTimestamp)
 		}
-		iroi, jroi := bundleROI(bundles[i], need), bundleROI(bundles[j], need)
-		if iroi != jroi {
-			return iroi > jroi
-		}
-		if lj != nil && rj != nil && !lj.CreationTimestamp.Equal(&rj.CreationTimestamp) {
-			return rj.CreationTimestamp.Before(&lj.CreationTimestamp)
-		}
-		return stableBundleLess(bundles[i], bundles[j])
+		return stableBundleLess(l, r)
 	})
 }
 
-func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, lessQueueFn func(l, r *api.QueueInfo) bool, queues map[api.QueueID]*api.QueueInfo) {
+func SortBundlesForReclaim(bundles []*Bundle, need *api.Resource, policy VictimOrderPolicy, lessQueueFn func(l, r *api.QueueInfo) bool, queues map[api.QueueID]*api.QueueInfo, jobOrder api.CompareFn) {
 	sort.SliceStable(bundles, func(i, j int) bool {
-		if bundles[i].Type != bundles[j].Type {
-			return bundles[i].Type < bundles[j].Type
+		l, r := bundles[i], bundles[j]
+		if cmp := compareVictimQueues(l, r, lessQueueFn, queues); cmp != 0 {
+			return cmp < 0
 		}
-		if lessQueueFn != nil {
-			lq := queues[bundles[i].Job.Queue]
-			rq := queues[bundles[j].Job.Queue]
-			if lq != nil && rq != nil && lq.UID != rq.UID {
-				ij := lessQueueFn(lq, rq)
-				ji := lessQueueFn(rq, lq)
-				if ij != ji {
-					return ij
-				}
-			}
+		if order := compareBundles(l, r, need, policy, jobOrder); order != 0 {
+			return order < 0
 		}
-		iroi := bundleROI(bundles[i], need)
-		jroi := bundleROI(bundles[j], need)
-		if iroi != jroi {
-			return iroi > jroi
-		}
-		return stableBundleLess(bundles[i], bundles[j])
+		return stableBundleLess(l, r)
 	})
+}
+
+func compareBundles(l, r *Bundle, need *api.Resource, policy VictimOrderPolicy, jobOrder api.CompareFn) int {
+	differentJobs := l.Job != nil && r.Job != nil && l.Job.UID != r.Job.UID
+	if policy == VictimOrderPriorityFirst && differentJobs {
+		if order := cmp.Compare(l.Job.Priority, r.Job.Priority); order != 0 {
+			return order
+		}
+	}
+	if l.Type != r.Type {
+		return cmp.Compare(l.Type, r.Type)
+	}
+	// Reverse the scheduling order while preserving plugin ties for ROI.
+	if jobOrder != nil && differentJobs {
+		if order := jobOrder(r.Job, l.Job); order != 0 {
+			return order
+		}
+	}
+	return cmp.Compare(bundleROI(r, need), bundleROI(l, need))
+}
+
+func compareVictimQueues(l, r *Bundle, lessQueueFn func(l, r *api.QueueInfo) bool, queues map[api.QueueID]*api.QueueInfo) int {
+	if l == nil || r == nil || l.Job == nil || r.Job == nil {
+		return 0
+	}
+	lq := queues[l.Job.Queue]
+	rq := queues[r.Job.Queue]
+	if lq == nil || rq == nil || lq.UID == rq.UID {
+		return 0
+	}
+	if lessQueueFn != nil {
+		if cmp := compareLess(lessQueueFn(lq, rq), lessQueueFn(rq, lq)); cmp != 0 {
+			return cmp
+		}
+	}
+	return cmp.Compare(lq.UID, rq.UID)
+}
+
+func compareLess(lBeforeR, rBeforeL bool) int {
+	if lBeforeR == rBeforeL {
+		return 0
+	}
+	if lBeforeR {
+		return -1
+	}
+	return 1
 }
 
 func bundleROI(b *Bundle, need *api.Resource) float64 {
@@ -325,14 +414,6 @@ func scoreAgainstNeed(res, need *api.Resource, capAtNeed bool) float64 {
 		score += v / n
 	}
 	return score
-}
-
-func sumTasks(tasks []*api.TaskInfo) *api.Resource {
-	r := api.EmptyResource()
-	for _, t := range tasks {
-		r.Add(t.Resreq)
-	}
-	return r
 }
 
 func sumJobTasks(job *api.JobInfo) *api.Resource {

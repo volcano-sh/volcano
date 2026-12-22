@@ -17,13 +17,20 @@ limitations under the License.
 package utils
 
 import (
+	"cmp"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/conf"
+	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
 func TestCreateJobBundles_SafeAndWhole(t *testing.T) {
@@ -61,47 +68,134 @@ func TestCreateJobBundles_SafeAndWhole(t *testing.T) {
 	assert.Equal(t, 3, len(bundles[1].Tasks))
 }
 
-func TestApplyAllowedTasks_WholeAtomicAndSafeShrink(t *testing.T) {
-	t1 := &api.TaskInfo{UID: "t1", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}
-	t2 := &api.TaskInfo{UID: "t2", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}
-	t3 := &api.TaskInfo{UID: "t3", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}
-	job := &api.JobInfo{}
-
-	bundles := []*Bundle{
-		{Type: BundleSafe, Job: job, Tasks: []*api.TaskInfo{t1, t2}, LocalRes: sumTasks([]*api.TaskInfo{t1, t2}), GlobalRes: api.EmptyResource()},
-		{Type: BundleWhole, Job: job, Tasks: []*api.TaskInfo{t3}, LocalRes: sumTasks([]*api.TaskInfo{t3}), GlobalRes: sumTasks([]*api.TaskInfo{t1, t2, t3})},
+func TestCreateJobBundlesPendingBestEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		running, wantSafe int
+	}{
+		{"at minimum", 1, 0},
+		{"one spare worker", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := api.NewJobInfo("ns/job")
+			job.MinAvailable = 2
+			job.AddTaskInfo(api.NewTaskInfo(util.BuildPod("ns", "pending", "", v1.PodPending, nil, "job", nil, nil)))
+			var local []*api.TaskInfo
+			for i := 0; i < tc.running; i++ {
+				pod := util.BuildPod("ns", fmt.Sprintf("worker-%d", i), "node", v1.PodRunning, api.BuildResourceList("1", "1Gi"), "job", nil, nil)
+				task := api.NewTaskInfo(pod)
+				job.AddTaskInfo(task)
+				local = append(local, task)
+			}
+			require.True(t, job.IsReady())
+			bundles := FilterVictimBundles(CreateJobBundles(job, local), false, func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks })
+			victims := FlattenBundles(bundles)
+			assert.Len(t, victims, tc.wantSafe)
+			for _, task := range victims {
+				job.UpdateTaskStatus(task, api.Releasing)
+			}
+			assert.True(t, job.IsReady())
+		})
 	}
-	allowed := map[api.TaskID]struct{}{"t1": {}, "t3x": {}}
-
-	valid := ApplyAllowedTasks(bundles, allowed)
-	assert.Len(t, valid, 1)
-	assert.Equal(t, BundleSafe, valid[0].Type)
-	assert.Len(t, valid[0].Tasks, 1)
-	assert.Equal(t, api.TaskID("t1"), valid[0].Tasks[0].UID)
 }
 
-func TestSelectBundles_RespectsAllowWhole(t *testing.T) {
-	job := &api.JobInfo{}
-	safe := &Bundle{
-		Type:     BundleSafe,
-		Job:      job,
-		Tasks:    []*api.TaskInfo{{UID: "t1", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes: (&api.Resource{MilliCPU: 1000}).Clone(),
+func TestFilterVictimBundlesEmptyVoteRetriesFirstCandidate(t *testing.T) {
+	ssn := &framework.Session{Tiers: []conf.Tier{{Plugins: []conf.PluginOption{{Name: "budget"}}}}}
+	ssn.AddUnifiedEvictableFn("budget", func(_ *api.EvictionContext, tasks []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		if len(tasks) == 1 && tasks[0].UID == "allowed" {
+			return tasks, 1
+		}
+		return nil, 1
+	})
+	allowed := testBundle(BundleSafe, nil, "allowed", 1000, 0)
+	protected := testBundle(BundleSafe, nil, "protected", 1000, 0)
+	for _, bundles := range [][]*Bundle{{allowed, protected}, {protected, allowed}} {
+		t.Run(string(bundles[0].Tasks[0].UID)+" first", func(t *testing.T) {
+			filter := ssn.VictimBundleFilter(&api.EvictionContext{Kind: api.EvictionKindGangReclaim})
+			assert.Equal(t, []*Bundle{allowed}, FilterVictimBundles(bundles, true, filter))
+		})
 	}
-	whole := &Bundle{
-		Type:     BundleWhole,
-		Job:      job,
-		Tasks:    []*api.TaskInfo{{UID: "t2", Resreq: (&api.Resource{MilliCPU: 2000}).Clone()}},
-		LocalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
+}
+
+func TestFilterVictimBundlesRejectedWholes(t *testing.T) {
+	var bundles []*Bundle
+	for i := 0; i < 100; i++ {
+		bundles = append(bundles, &Bundle{Type: BundleWhole, Tasks: []*api.TaskInfo{{UID: api.TaskID(fmt.Sprint(i))}}})
 	}
-	need := (&api.Resource{MilliCPU: 1500}).Clone()
+	safe := &api.TaskInfo{UID: "safe", Resreq: api.EmptyResource()}
+	bundles = append(bundles, &Bundle{Type: BundleSafe, Tasks: []*api.TaskInfo{safe}})
+	examined := 0
+	filter := func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		examined += len(tasks)
+		if tasks[len(tasks)-1] == safe {
+			return []*api.TaskInfo{safe}
+		}
+		return nil
+	}
+	selected := FilterVictimBundles(bundles, true, filter)
+	assert.Equal(t, []*api.TaskInfo{safe}, FlattenBundles(selected))
+	assert.LessOrEqual(t, examined, 2*len(bundles))
+}
 
-	selectedNoWhole := SelectBundles([]*Bundle{safe, whole}, need, false)
-	assert.Len(t, selectedNoWhole, 1)
-	assert.Equal(t, BundleSafe, selectedNoWhole[0].Type)
+func TestFilterVictimBundlesReusesApprovedSuffix(t *testing.T) {
+	var bundles []*Bundle
+	for i := 0; i < 1000; i++ {
+		bundles = append(bundles, &Bundle{Type: BundleSafe, Tasks: []*api.TaskInfo{{UID: api.TaskID(fmt.Sprint(i))}}})
+	}
+	calls, examined := 0, 0
+	filter := func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		calls++
+		examined += len(tasks)
+		var allowed []*api.TaskInfo
+		for _, task := range tasks {
+			if task.UID != "0" && task.UID != "1" {
+				allowed = append(allowed, task)
+			}
+		}
+		return allowed
+	}
+	selected := FilterVictimBundles(bundles, true, filter)
+	assert.Equal(t, bundles[2:], selected)
+	assert.Equal(t, 2, calls)
+	assert.Equal(t, 1001, examined)
+}
 
-	selectedWhole := SelectBundles([]*Bundle{safe, whole}, need, true)
-	assert.Len(t, selectedWhole, 2)
+func TestFilterVictimBundlesRetryReplacesInitialVote(t *testing.T) {
+	disabled := testBundle(BundleWhole, nil, "disabled", 1000, 1000)
+	first := testBundle(BundleSafe, nil, "first", 1000, 0)
+	second := testBundle(BundleSafe, nil, "second", 1000, 0)
+	selected := FilterVictimBundles([]*Bundle{disabled, first, second}, false, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+		if tasks[0].UID == "disabled" {
+			return second.Tasks
+		}
+		// Once the first Safe can use the freed allowance, the second no longer fits.
+		return first.Tasks
+	})
+	assert.Equal(t, first.Tasks, FlattenBundles(selected))
+}
+
+func TestFilterVictimBundles_WholeAtomicAndSafeShrink(t *testing.T) {
+	safe := testBundle(BundleSafe, nil, "s1", 1000, 0)
+	whole := testBundle(BundleWhole, nil, "w1", 1000, 4000)
+	for _, b := range []*Bundle{safe, whole} {
+		b.Tasks = append(b.Tasks, &api.TaskInfo{UID: b.Tasks[0].UID + "-extra", Resreq: b.LocalRes.Clone()})
+		b.LocalRes = SumResreq(b.Tasks)
+	}
+	valid := FilterVictimBundles([]*Bundle{safe, whole}, true, func([]*api.TaskInfo) []*api.TaskInfo {
+		return []*api.TaskInfo{safe.Tasks[0], whole.Tasks[0]}
+	})
+	assert.Equal(t, safe.Tasks[:1], FlattenBundles(valid))
+	if assert.Len(t, valid, 1) {
+		assert.Equal(t, safe.Tasks[0].Resreq, valid[0].LocalRes)
+	}
+}
+
+func TestFilterVictimBundles_RespectsAllowWhole(t *testing.T) {
+	safe := testBundle(BundleSafe, nil, "s", 1000, 0)
+	whole := testBundle(BundleWhole, nil, "w", 2000, 3000)
+	approveAll := func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks }
+	assert.Equal(t, []*Bundle{safe}, FilterVictimBundles([]*Bundle{safe, whole}, false, approveAll))
+	assert.Equal(t, []*Bundle{safe, whole}, FilterVictimBundles([]*Bundle{safe, whole}, true, approveAll))
 }
 
 func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
@@ -136,8 +230,8 @@ func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
 	}
 	bundles := []*Bundle{wholeLowROI, safe, wholeHighROI, wholeLowestPriority}
 
-	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), func(l, r *api.JobInfo) bool {
-		return l.Priority < r.Priority
+	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, func(l, r any) int {
+		return cmp.Compare(r.(*api.JobInfo).Priority, l.(*api.JobInfo).Priority)
 	})
 
 	assert.Equal(t, api.TaskID("s1"), bundles[0].Tasks[0].UID)
@@ -147,52 +241,47 @@ func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {
 }
 
 func TestSortBundlesForReclaim_UsesQueueOrderThenROI(t *testing.T) {
-	jobA := &api.JobInfo{Queue: "qa"}
-	jobB := &api.JobInfo{Queue: "qb"}
 	queues := map[api.QueueID]*api.QueueInfo{
 		"qa": {UID: "qa", Name: "qa"},
 		"qb": {UID: "qb", Name: "qb"},
 	}
-	bA := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobA,
-		Tasks:     []*api.TaskInfo{{UID: "a", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
-	}
-	bB := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobB,
-		Tasks:     []*api.TaskInfo{{UID: "b", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
-	}
+	a := testBundle(BundleWhole, &api.JobInfo{UID: "a", Queue: "qa"}, "a", 1000, 4000)
+	b := testBundle(BundleWhole, &api.JobInfo{UID: "b", Queue: "qb"}, "b", 1000, 2000)
 	lessQueue := func(l, r *api.QueueInfo) bool { return l.Name < r.Name }
-	bundles := []*Bundle{bB, bA}
+	need := &api.Resource{MilliCPU: 1000}
+	bundles := []*Bundle{b, a}
+	SortBundlesForReclaim(bundles, need, VictimOrderSafeFirst, lessQueue, queues, nil)
+	assert.Equal(t, []*Bundle{a, b}, bundles)
 
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), lessQueue, queues)
-	assert.Equal(t, api.TaskID("a"), bundles[0].Tasks[0].UID)
+	// Equal-priority jobs in the same queue use ROI before the stable UID.
+	b.Job.Queue = a.Job.Queue
+	SortBundlesForReclaim(bundles, need, VictimOrderSafeFirst, lessQueue, queues, nil)
+	assert.Equal(t, []*Bundle{b, a}, bundles)
+}
 
-	// If queue order ties/absent, ROI should be used.
-	jobC := &api.JobInfo{Queue: "qc"}
-	jobD := &api.JobInfo{Queue: "qd"}
-	bC := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobC,
-		Tasks:     []*api.TaskInfo{{UID: "c", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
+func TestSameTypeBundlesUseVictimJobOrder(t *testing.T) {
+	low := testBundle(BundleSafe, &api.JobInfo{UID: "low", Priority: 1}, "low", 1000, 0)
+	high := testBundle(BundleSafe, &api.JobInfo{UID: "high", Priority: 10}, "high", 1000, 0)
+	// This plugin prefers to schedule the lower-priority job first.
+	jobOrder := func(l, r any) int { return cmp.Compare(l.(*api.JobInfo).Priority, r.(*api.JobInfo).Priority) }
+	need := &api.Resource{MilliCPU: 1000}
+	for _, tc := range []struct {
+		policy VictimOrderPolicy
+		want   *Bundle
+	}{
+		{VictimOrderSafeFirst, high},
+		{VictimOrderPriorityFirst, low},
+	} {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			bundles := []*Bundle{low, high}
+			SortBundlesForPreempt(bundles, need, tc.policy, jobOrder)
+			assert.Same(t, tc.want, bundles[0])
+
+			bundles = []*Bundle{low, high}
+			SortBundlesForReclaim(bundles, need, tc.policy, nil, nil, jobOrder)
+			assert.Same(t, tc.want, bundles[0])
+		})
 	}
-	bD := &Bundle{
-		Type:      BundleWhole,
-		Job:       jobD,
-		Tasks:     []*api.TaskInfo{{UID: "d", Resreq: (&api.Resource{MilliCPU: 1000}).Clone()}},
-		LocalRes:  (&api.Resource{MilliCPU: 1000}).Clone(),
-		GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
-	}
-	bundles = []*Bundle{bC, bD}
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), nil, queues)
-	assert.Equal(t, api.TaskID("d"), bundles[0].Tasks[0].UID)
 }
 
 func TestSortBundlesForPreempt_DeterministicTieBreaker(t *testing.T) {
@@ -227,7 +316,7 @@ func TestSortBundlesForPreempt_DeterministicTieBreaker(t *testing.T) {
 				GlobalRes: (&api.Resource{MilliCPU: 2000}).Clone(),
 			}
 			bundles := []*Bundle{b, a}
-			SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), nil)
+			SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil)
 			assert.Equal(t, tc.want, []api.TaskID{bundles[0].Tasks[0].UID, bundles[1].Tasks[0].UID})
 		})
 	}
@@ -257,9 +346,11 @@ func TestSortBundlesForPreempt_PluginOrderBeforeROI(t *testing.T) {
 				GlobalRes: (&api.Resource{MilliCPU: 4000}).Clone(),
 			}
 			bundles := []*Bundle{lowROI, highROI}
-			SortBundlesForPreempt(bundles, &api.Resource{MilliCPU: 1000}, func(l, r *api.JobInfo) bool {
-				// Model a plugin preferring the lower-ROI victim, or returning a tie.
-				return tc.pluginOrders && l.UID < r.UID
+			SortBundlesForPreempt(bundles, &api.Resource{MilliCPU: 1000}, VictimOrderSafeFirst, func(l, r any) int {
+				if !tc.pluginOrders {
+					return 0
+				}
+				return cmp.Compare(r.(*api.JobInfo).UID, l.(*api.JobInfo).UID)
 			})
 			assert.Equal(t, tc.want, []api.JobID{bundles[0].Job.UID, bundles[1].Job.UID})
 		})
@@ -288,9 +379,94 @@ func TestSortBundlesForReclaim_DeterministicTieBreaker(t *testing.T) {
 	}
 	bundles := []*Bundle{b, a}
 
-	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), nil, queues)
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderSafeFirst, nil, queues, nil)
 	assert.Equal(t, api.TaskID("a"), bundles[0].Tasks[0].UID)
 	assert.Equal(t, api.TaskID("b"), bundles[1].Tasks[0].UID)
+}
+
+func TestSortBundlesForPreempt_VictimOrderPolicy(t *testing.T) {
+	lowPriorityJob := &api.JobInfo{UID: "low", Priority: 10}
+	highPriorityJob := &api.JobInfo{UID: "high", Priority: 50}
+	lowWhole := testBundle(BundleWhole, lowPriorityJob, "low-whole", 1000, 2000)
+	highSafe := testBundle(BundleSafe, highPriorityJob, "high-safe", 1000, 0)
+	need := (&api.Resource{MilliCPU: 1000}).Clone()
+
+	safeFirst := []*Bundle{lowWhole, highSafe}
+	SortBundlesForPreempt(safeFirst, need, VictimOrderSafeFirst, nil)
+	assert.Equal(t, api.TaskID("high-safe"), safeFirst[0].Tasks[0].UID)
+
+	priorityFirst := []*Bundle{highSafe, lowWhole}
+	SortBundlesForPreempt(priorityFirst, need, VictimOrderPriorityFirst, nil)
+	assert.Equal(t, api.TaskID("low-whole"), priorityFirst[0].Tasks[0].UID)
+}
+
+func TestSortBundlesForReclaim_VictimOrderPolicy(t *testing.T) {
+	lowPriorityJob := &api.JobInfo{UID: "low", Queue: "q", Priority: 10}
+	highPriorityJob := &api.JobInfo{UID: "high", Queue: "q", Priority: 50}
+	queues := map[api.QueueID]*api.QueueInfo{
+		"q": {UID: "q", Name: "q"},
+	}
+	lowWhole := testBundle(BundleWhole, lowPriorityJob, "low-whole", 1000, 2000)
+	highSafe := testBundle(BundleSafe, highPriorityJob, "high-safe", 1000, 0)
+	need := (&api.Resource{MilliCPU: 1000}).Clone()
+
+	safeFirst := []*Bundle{lowWhole, highSafe}
+	SortBundlesForReclaim(safeFirst, need, VictimOrderSafeFirst, nil, queues, nil)
+	assert.Equal(t, api.TaskID("high-safe"), safeFirst[0].Tasks[0].UID)
+
+	priorityFirst := []*Bundle{highSafe, lowWhole}
+	SortBundlesForReclaim(priorityFirst, need, VictimOrderPriorityFirst, nil, queues, nil)
+	assert.Equal(t, api.TaskID("low-whole"), priorityFirst[0].Tasks[0].UID)
+}
+
+func TestSortBundlesForPreempt_PriorityFirstUsesSafeFirstForEqualPriority(t *testing.T) {
+	jobA := &api.JobInfo{UID: "a", Priority: 10}
+	jobB := &api.JobInfo{UID: "b", Priority: 10}
+	bundles := []*Bundle{
+		testBundle(BundleSafe, jobA, "a-safe", 1000, 0),
+		testBundle(BundleWhole, jobB, "b-whole", 1000, 2000),
+		testBundle(BundleWhole, jobA, "a-whole", 1000, 2000),
+		testBundle(BundleSafe, jobB, "b-safe", 1000, 0),
+	}
+	jobOrder := func(l, r any) int { return cmp.Compare(l.(*api.JobInfo).UID, r.(*api.JobInfo).UID) }
+
+	SortBundlesForPreempt(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderPriorityFirst, jobOrder)
+
+	assert.Equal(t, []api.TaskID{"b-safe", "a-safe", "b-whole", "a-whole"}, bundleTaskIDs(bundles))
+}
+
+func TestSortBundlesForReclaim_PriorityFirstUsesSafeFirstForEqualPriority(t *testing.T) {
+	jobA := &api.JobInfo{UID: "a", Queue: "q", Priority: 10}
+	jobB := &api.JobInfo{UID: "b", Queue: "q", Priority: 10}
+	bundles := []*Bundle{
+		testBundle(BundleSafe, jobB, "b-safe", 1000, 0),
+		testBundle(BundleWhole, jobA, "a-whole", 1000, 2000),
+		testBundle(BundleWhole, jobB, "b-whole", 1000, 2000),
+		testBundle(BundleSafe, jobA, "a-safe", 1000, 0),
+	}
+	queues := map[api.QueueID]*api.QueueInfo{"q": {UID: "q", Name: "q"}}
+
+	SortBundlesForReclaim(bundles, (&api.Resource{MilliCPU: 1000}).Clone(), VictimOrderPriorityFirst, nil, queues, nil)
+
+	assert.Equal(t, []api.TaskID{"a-safe", "b-safe", "a-whole", "b-whole"}, bundleTaskIDs(bundles))
+}
+
+func testBundle(bundleType BundleType, job *api.JobInfo, taskID api.TaskID, localCPU, globalCPU float64) *Bundle {
+	return &Bundle{
+		Type:      bundleType,
+		Job:       job,
+		Tasks:     []*api.TaskInfo{{UID: taskID, Resreq: (&api.Resource{MilliCPU: localCPU}).Clone()}},
+		LocalRes:  (&api.Resource{MilliCPU: localCPU}).Clone(),
+		GlobalRes: (&api.Resource{MilliCPU: globalCPU}).Clone(),
+	}
+}
+
+func bundleTaskIDs(bundles []*Bundle) []api.TaskID {
+	ids := make([]api.TaskID, 0, len(bundles))
+	for _, bundle := range bundles {
+		ids = append(ids, bundle.Tasks[0].UID)
+	}
+	return ids
 }
 
 // addRunningTaskToSubJob wires a Running task into both the job-level indexes

@@ -46,14 +46,17 @@ type Action struct {
 	maxDomains int
 	// allowWholeBundle permits selecting whole-job victim bundles when true.
 	allowWholeBundle bool
+	// victimOrderPolicy controls whether safe bundles or lower-priority workloads are considered first.
+	victimOrderPolicy utils.VictimOrderPolicy
 	// configured flag for predicate error cache
 	enablePredicateErrorCache bool
 }
 
 func New() *Action {
 	return &Action{
-		maxDomains:       defaultMaxDomains,
-		allowWholeBundle: defaultWholeBundleOn,
+		maxDomains:        defaultMaxDomains,
+		allowWholeBundle:  defaultWholeBundleOn,
+		victimOrderPolicy: utils.VictimOrderSafeFirst,
 	}
 }
 
@@ -64,6 +67,9 @@ func (gr *Action) Name() string {
 func (gr *Action) Initialize() {}
 
 func (gr *Action) parseArguments(ssn *framework.Session) {
+	// Actions are reused across sessions. A removed setting must revert to its default.
+	gr.maxDomains = defaultMaxDomains
+	gr.allowWholeBundle = defaultWholeBundleOn
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, gr.Name())
 	arguments.GetInt(&gr.maxDomains, MaxDomainsKey)
 	if gr.maxDomains <= 0 {
@@ -72,6 +78,7 @@ func (gr *Action) parseArguments(ssn *framework.Session) {
 		gr.maxDomains = defaultMaxDomains
 	}
 	arguments.GetBool(&gr.allowWholeBundle, AllowWholeBundleKey)
+	gr.victimOrderPolicy = utils.VictimOrderFromArguments(arguments, gr.Name())
 
 	// Honor allocate's predicateErrorCacheEnable for the per-sub-job simulation, defaulting to
 	// enabled when allocate is not configured.
@@ -164,69 +171,10 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, job, gr.maxDomains)
-	// Reuse existing capacity in any candidate domain before reclaiming more.
-	for _, domain := range domains {
-		nodes := ssn.RealNodesList[domain]
-		if len(nodes) == 0 {
-			continue
-		}
-		domainIdle := utils.SumIdleAndReleasing(nodes)
-		if !jobNeed.LessEqual(domainIdle, api.Zero) {
-			continue
-		}
-		jobHN := ssn.HyperNodes[domain]
-		if jobHN == nil {
-			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
-		}
-		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, nil, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
-		if !ok {
-			continue
-		}
-		placement := framework.NewStatement(ssn)
-		if err := placement.RecoverOperations(plan); err != nil {
-			placement.Discard()
-			return nil
-		}
-		stmt.Merge(placement)
-		return subJobHyperNodes
-	}
-
-	for _, domain := range domains {
-		nodes := ssn.RealNodesList[domain]
-		if len(nodes) == 0 {
-			continue
-		}
-		domainBundles := gr.selectDomainBundles(ssn, queueLessFn(ssn, job.Queue), job, pending, jobNeed, domain)
-		if len(domainBundles) == 0 {
-			continue
-		}
-		domainIdle := utils.SumIdleAndReleasing(nodes)
-		selectedVictims := make([]*api.TaskInfo, 0)
-		for _, bundle := range domainBundles {
-			selectedVictims = append(selectedVictims, bundle.Tasks...)
-			available := domainIdle.Clone()
-			available.Add(utils.SumResreq(selectedVictims))
-			if !jobNeed.LessEqual(available, api.Zero) {
-				continue
-			}
-
-			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
-
-			jobHN := ssn.HyperNodes[domain]
-			if jobHN == nil {
-				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
-			}
-			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, job, jobHN, attemptVictims, utils.ReasonGangReclaim, gr.enablePredicateErrorCache)
-			if !ok {
-				continue
-			}
-			if err := stmt.RecoverOperations(plan); err != nil {
-				continue
-			}
-			return subJobHyperNodes
-		}
-	}
-	return nil
+	return utils.PlaceGangInDomains(ssn, stmt, queue, job, domains, jobNeed,
+		utils.ReasonGangReclaim, gr.enablePredicateErrorCache, func(domain string) []*utils.Bundle {
+			return gr.selectDomainBundles(ssn, queueLessFn(ssn, job.Queue), job, pending, jobNeed, domain)
+		})
 }
 
 func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l, r *api.QueueInfo) bool, reclaimerJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) []*utils.Bundle {
@@ -270,35 +218,14 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	if len(bundles) == 0 {
 		return nil
 	}
-	utils.SortBundlesForReclaim(bundles, jobNeed, lessQueueFn, ssn.Queues)
+	utils.SortBundlesForReclaim(bundles, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues, ssn.JobOrderCompareFn)
 
 	evictCtx := &api.EvictionContext{
 		Kind:      api.EvictionKindGangReclaim,
 		Job:       reclaimerJob,
 		HyperNode: domain,
 	}
-	orderedCandidates := utils.FlattenBundles(bundles)
-	allowed := ssn.UnifiedEvictable(evictCtx, orderedCandidates)
-	if len(allowed) == 0 {
-		return nil
-	}
-	allowedSet := make(map[api.TaskID]struct{}, len(allowed))
-	for _, t := range allowed {
-		allowedSet[t.UID] = struct{}{}
-	}
-	valid := utils.ApplyAllowedTasks(bundles, allowedSet)
-	if len(valid) == 0 {
-		return nil
-	}
-	utils.SortBundlesForReclaim(valid, jobNeed, lessQueueFn, ssn.Queues)
-	selected := make([]*utils.Bundle, 0, len(valid))
-	for _, bundle := range valid {
-		if bundle.Type == utils.BundleWhole && !gr.allowWholeBundle {
-			continue
-		}
-		selected = append(selected, bundle)
-	}
-	return selected
+	return utils.FilterVictimBundles(bundles, gr.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 }
 
 func queueLessFn(ssn *framework.Session, preemptorQueue api.QueueID) func(l, r *api.QueueInfo) bool {
