@@ -92,7 +92,8 @@ spec:
   deserved:
     "deviceclass/gpu.nvidia.com": "4"
   guarantee:
-    "deviceclass/gpu.nvidia.com": "1"
+    resource:
+      "deviceclass/gpu.nvidia.com": "1"
 ```
 
 ### vGPU Queue by Consumable Capacity
@@ -110,7 +111,8 @@ spec:
   deserved:
     "cores.deviceclass/hami-core-gpu.project-hami.io": "400"
   guarantee:
-    "cores.deviceclass/hami-core-gpu.project-hami.io": "100"
+    resource:
+      "cores.deviceclass/hami-core-gpu.project-hami.io": "100"
 ```
 
 ### Mixed Queue
@@ -259,7 +261,8 @@ spec:
   deserved:
     "deviceclass/gpu.nvidia.com": "3"
   guarantee:
-    "deviceclass/gpu.nvidia.com": "1"
+    resource:
+      "deviceclass/gpu.nvidia.com": "1"
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -272,7 +275,8 @@ spec:
   deserved:
     "deviceclass/gpu.nvidia.com": "5"
   guarantee:
-    "deviceclass/gpu.nvidia.com": "2"
+    resource:
+      "deviceclass/gpu.nvidia.com": "2"
 ```
 
 This configuration allows the two queues to share the same DRA resource pool using normal capacity-plugin semantics.
