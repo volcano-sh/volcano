@@ -38,6 +38,60 @@ requirement to decide how to combine these functions. That's why `tier` is requi
 | 6   | elect    | N        | Select a workload satisfying some conditions. It is designed to work with resource reservation for target workload. Will deprecated at future releases.                                                                                                               |
 | 7   | reserve  | N        | Select a series of nodes and reserve resource. It is designed to work with resource reservation for target workload. Will deprecated at future releases.                                                                                                              |
 
+### Gang-aware preemption and reclamation
+
+In `volcano-scheduler-configmap` in the `volcano-system` namespace, use
+`gangpreempt` for preemption within a queue and `gangreclaim` for reclaiming
+resources from other queues. Choose the gang-aware actions in place of
+`preempt` and `reclaim` in the action list.
+
+Both actions accept `victimOrderPolicy` under their own `configurations` entry.
+A Safe bundle contains Pods the workload can lose without breaking its gang.
+A Whole bundle contains the remaining candidate Pods whose eviction can break
+the gang.
+
+| Policy | Order within a victim queue |
+|--------|-----------------------------|
+| `safe-first` (default) | Safe before Whole, then reverse configured job order. |
+| `priority-first` | Lower workload priority first. At equal priority, Safe before Whole, then reverse configured job order. |
+
+With `priority-first`, a lower-priority workload's Whole bundle can be
+considered before a higher-priority workload's Safe bundle. With either policy,
+`gangreclaim` ranks victim queues before applying the policy within each queue.
+If victim queue plugins tie, the scheduler reverses the configured queue order,
+including the creation time and UID tie-breakers.
+
+If job order plugins tie, both actions prefer the bundle that frees more
+of the requested resources relative to its disruption cost. For equal
+scores, `gangpreempt` prefers newer jobs. Both actions break remaining ties
+by UID. Set `allowWholeBundle: false` on an action to exclude Whole bundles.
+
+Keep victim filters that must apply together in the same tier. For example,
+put `pdb` and [`capacity`](how_to_use_capacity_plugin.md) together so victims
+must satisfy both disruption budgets and queue limits. A plugin that returns
+an empty list can cause the scheduler to try the next tier, which may omit
+that plugin's constraints.
+
+```yaml
+actions: "enqueue, allocate, backfill, gangreclaim, gangpreempt"
+tiers:
+  - plugins:
+      - name: priority
+      - name: gang
+      - name: conformance
+      - name: pdb
+      - name: capacity
+      - name: predicates
+      - name: nodeorder
+configurations:
+  - name: gangpreempt
+    arguments:
+      victimOrderPolicy: priority-first
+  - name: gangreclaim
+    arguments:
+      victimOrderPolicy: priority-first
+```
+
 ## Tiers and Plugins
 * `Plugin` provides implementation details about scheduling algorithms by registering a series of functions. These functions
 will be called during actions are executed.
