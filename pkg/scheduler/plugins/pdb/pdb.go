@@ -72,7 +72,8 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 			return victims
 		}
 
-		// (b. init the pdbsAllowed array
+		// Compile each selector once per vote, only for namespaces we visit.
+		selectors := make([]labels.Selector, len(pdbs))
 		pdbsAllowed := make([]int32, len(pdbs))
 		for i, pdb := range pdbs {
 			pdbsAllowed[i] = pdb.Status.DisruptionsAllowed
@@ -84,7 +85,7 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 			pod := task.Pod
 			pdbForPodIsViolated := false
 
-			// A pod with no labels will not match any PDB. So, no need to check.
+			// Preserve the existing exclusion of unlabeled pods from the victim list.
 			if len(pod.Labels) == 0 {
 				continue
 			}
@@ -93,12 +94,15 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if pdb.Namespace != pod.Namespace {
 					continue
 				}
-				selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
-				if err != nil {
-					continue
+				if selectors[i] == nil {
+					selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+					// Keep the existing filter behavior for empty selectors.
+					if err != nil || selector.Empty() {
+						selector = labels.Nothing()
+					}
+					selectors[i] = selector
 				}
-				// A PDB with a nil or empty selector matches nothing.
-				if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+				if !selectors[i].Matches(labels.Set(pod.Labels)) {
 					continue
 				}
 
