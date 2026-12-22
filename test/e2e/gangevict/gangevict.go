@@ -86,6 +86,15 @@ tiers:
   - name: network-topology-aware
 `
 
+const gangEvictPriorityFirstConfig = gangEvictConfig + `configurations:
+- name: gangpreempt
+  arguments:
+    victimOrderPolicy: priority-first
+- name: gangreclaim
+  arguments:
+    victimOrderPolicy: priority-first
+`
+
 // applySchedulerConfig returns a ChangeBy-compatible function that
 // replaces the scheduler ConfigMap with the given YAML config.
 func applySchedulerConfig(config string) func(map[string]string) (bool, map[string]string) {
@@ -1280,13 +1289,13 @@ func createRolePDB(ctx *e2eutil.TestContext, name string, job *batchv1alpha1.Job
 	}, 2*time.Minute, time.Second).Should(BeZero())
 }
 
-// runningPodUIDsByRole returns the UIDs of the job's running pods in one role.
-func runningPodUIDsByRole(ctx *e2eutil.TestContext, job *batchv1alpha1.Job, role string) sets.Set[string] {
+// runningPodUIDs returns the job's running Pod UIDs, optionally limited to a role.
+func runningPodUIDs(ctx *e2eutil.TestContext, job *batchv1alpha1.Job, role string) sets.Set[string] {
 	pods, err := ctx.Kubeclient.CoreV1().Pods(job.Namespace).List(context.TODO(), metav1.ListOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	uids := sets.New[string]()
 	for _, pod := range pods.Items {
-		if !metav1.IsControlledBy(&pod, job) || pod.Labels[batchv1alpha1.TaskSpecKey] != role {
+		if !metav1.IsControlledBy(&pod, job) || (role != "" && pod.Labels[batchv1alpha1.TaskSpecKey] != role) {
 			continue
 		}
 		if pod.Status.Phase == v1.PodRunning && pod.DeletionTimestamp == nil {
@@ -1353,8 +1362,8 @@ var _ = Describe("GangPreempt PDB E2E Test", func() {
 
 		By("Protecting the protected task with a PDB")
 		createRolePDB(ctx, "victim-gp-pdb-protected", victim, "protected", 1)
-		protected := runningPodUIDsByRole(ctx, victim, "protected")
-		free := runningPodUIDsByRole(ctx, victim, "free")
+		protected := runningPodUIDs(ctx, victim, "protected")
+		free := runningPodUIDs(ctx, victim, "free")
 		Expect(protected.Len()).To(Equal(1))
 		Expect(free.Len()).To(Equal(3))
 
@@ -1365,12 +1374,12 @@ var _ = Describe("GangPreempt PDB E2E Test", func() {
 
 		By("Expecting the protected task to keep running without being evicted")
 		Consistently(func() sets.Set[string] {
-			return runningPodUIDsByRole(ctx, victim, "protected")
+			return runningPodUIDs(ctx, victim, "protected")
 		}, 30*time.Second, 2*time.Second).Should(Equal(protected),
 			"the protected task must keep the same pod (an evicted pod is recreated with a new UID)")
 
 		By("Expecting the preemptor's room to come from free tasks")
-		Expect(runningPodUIDsByRole(ctx, victim, "free").Intersection(free).Len()).To(BeNumerically("<=", 1),
+		Expect(runningPodUIDs(ctx, victim, "free").Intersection(free).Len()).To(BeNumerically("<=", 1),
 			"at least two free tasks must be evicted to make room for the preemptor")
 	})
 })
@@ -2009,6 +2018,143 @@ var _ = Describe("GangReclaim E2E Test", func() {
 			By("Expecting the racer in the higher-priority queue to NOT run (its capacity went to the pinned reclaimer)")
 			waitTasksNotReady(ctx, racer, 2, "high-priority-queue racer must not steal nodes pinned to the gangreclaim-pipelined reclaimer in the lower-priority queue")
 		})
+	})
+})
+
+var _ = Describe("Gang-aware priority-first victim ordering E2E Test", func() {
+	const (
+		priorityFirstHigh    = "victim-order-high"
+		priorityFirstMedium  = "victim-order-medium"
+		priorityFirstLow     = "victim-order-low"
+		priorityFirstHighVal = int32(100)
+		priorityFirstMedVal  = int32(50)
+		priorityFirstLowVal  = int32(10)
+	)
+
+	var ctx *e2eutil.TestContext
+	var cmc *e2eutil.ConfigMapCase
+
+	BeforeEach(func() {
+		cmc = e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		Expect(cmc.ChangeBy(applySchedulerConfig(gangEvictPriorityFirstConfig))).To(Succeed())
+	})
+
+	AfterEach(func() {
+		if ctx != nil {
+			e2eutil.CleanupTestContext(ctx)
+		}
+		Expect(cmc.UndoChanged()).To(Succeed())
+	})
+
+	It("GP-P1: preemption exhausts the lower-priority workload before touching the next workload", func() {
+		queue := "gp-priority-first-q"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues:             []string{queue},
+			NodesNumLimit:      4,
+			NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{
+				queue: deservedCPU(4),
+			},
+			PriorityClasses: map[string]int32{
+				priorityFirstHigh:   priorityFirstHighVal,
+				priorityFirstMedium: priorityFirstMedVal,
+				priorityFirstLow:    priorityFirstLowVal,
+			},
+		})
+
+		By("Filling the cluster with low- and medium-priority workloads that each have one safe task")
+		lowVictim := createGangJob(ctx, "low-victim-gpp1", queue, priorityFirstLow, e2eutil.CPU1Mem1, 2, 1, true)
+		Expect(e2eutil.WaitTasksReady(ctx, lowVictim, 2)).To(Succeed())
+		mediumVictim := createGangJob(ctx, "medium-victim-gpp1", queue, priorityFirstMedium, e2eutil.CPU1Mem1, 2, 1, true)
+		Expect(e2eutil.WaitTasksReady(ctx, mediumVictim, 2)).To(Succeed())
+		original := runningPodUIDs(ctx, mediumVictim, "")
+		Expect(original).To(HaveLen(2))
+
+		By("Submitting a high-priority gang that needs two slots")
+		preemptor := createGangJob(ctx, "preemptor-gpp1", queue, priorityFirstHigh, e2eutil.CPU1Mem1, 2, 2, false)
+		Expect(e2eutil.WaitTasksReady(ctx, preemptor, 2)).To(Succeed())
+
+		By("Expecting the low-priority workload's safe and whole bundles to be used before the medium-priority workload")
+		Eventually(func() int { return countReadyTasks(ctx, lowVictim) }, time.Minute, time.Second).Should(BeZero())
+		Expect(runningPodUIDs(ctx, mediumVictim, "")).To(Equal(original))
+	})
+
+	It("GR-P1: reclamation exhausts the lower-priority workload within the victim queue first", func() {
+		reclaimerQueue := "gr-priority-first-reclaimer-q"
+		victimQueue := "gr-priority-first-victim-q"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues:             []string{reclaimerQueue, victimQueue},
+			NodesNumLimit:      4,
+			NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{
+				reclaimerQueue: deservedCPU(2),
+				victimQueue:    deservedCPU(2),
+			},
+			PriorityClasses: map[string]int32{
+				priorityFirstHigh:   priorityFirstHighVal,
+				priorityFirstMedium: priorityFirstMedVal,
+				priorityFirstLow:    priorityFirstLowVal,
+			},
+		})
+
+		By("Overusing the victim queue with low- and medium-priority workloads that each have one safe task")
+		lowVictim := createGangJob(ctx, "low-victim-grp1", victimQueue, priorityFirstLow, e2eutil.CPU1Mem1, 2, 1, true)
+		Expect(e2eutil.WaitTasksReady(ctx, lowVictim, 2)).To(Succeed())
+		mediumVictim := createGangJob(ctx, "medium-victim-grp1", victimQueue, priorityFirstMedium, e2eutil.CPU1Mem1, 2, 1, true)
+		Expect(e2eutil.WaitTasksReady(ctx, mediumVictim, 2)).To(Succeed())
+		original := runningPodUIDs(ctx, mediumVictim, "")
+		Expect(original).To(HaveLen(2))
+
+		By("Submitting a gang to the underused queue that needs two slots")
+		reclaimer := createGangJob(ctx, "reclaimer-grp1", reclaimerQueue, priorityFirstHigh, e2eutil.CPU1Mem1, 2, 2, false)
+		Expect(e2eutil.WaitTasksReady(ctx, reclaimer, 2)).To(Succeed())
+
+		By("Expecting reclamation to use the low-priority workload's safe and whole bundles first")
+		Eventually(func() int { return countReadyTasks(ctx, lowVictim) }, time.Minute, time.Second).Should(BeZero())
+		Expect(runningPodUIDs(ctx, mediumVictim, "")).To(Equal(original))
+	})
+
+	It("GR-P2: victim queue priority remains outside the queue-local bundle policy", func() {
+		reclaimerQueue := "gr-queue-order-reclaimer-q"
+		lowPriorityVictimQueue := "gr-queue-order-low-q"
+		highPriorityVictimQueue := "gr-queue-order-high-q"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues:             []string{reclaimerQueue, lowPriorityVictimQueue, highPriorityVictimQueue},
+			NodesNumLimit:      4,
+			NodesResourceLimit: e2eutil.CPU2Mem2,
+			DeservedResource: map[string]v1.ResourceList{
+				reclaimerQueue:          deservedCPU(2),
+				highPriorityVictimQueue: deservedCPU(4),
+			},
+			PriorityClasses: map[string]int32{
+				priorityFirstHigh:   priorityFirstHighVal,
+				priorityFirstMedium: priorityFirstMedVal,
+				priorityFirstLow:    priorityFirstLowVal,
+			},
+		})
+
+		By("Making the reclaimer queue highest priority and protecting one victim queue over the other")
+		setQueuePriority(ctx, reclaimerQueue, 200)
+		setQueuePriority(ctx, highPriorityVictimQueue, 100)
+		setQueuePriority(ctx, lowPriorityVictimQueue, 10)
+
+		By("Creating a medium-priority Whole bundle in the lower-priority queue")
+		lowQueueVictim := createGangJob(ctx, "low-queue-victim-grp2", lowPriorityVictimQueue, priorityFirstMedium, e2eutil.CPU1Mem1, 2, 2, true)
+		Expect(e2eutil.WaitTasksReady(ctx, lowQueueVictim, 2)).To(Succeed())
+
+		By("Creating a low-priority Safe bundle in the higher-priority queue")
+		highQueueVictim := createGangJob(ctx, "high-queue-victim-grp2", highPriorityVictimQueue, priorityFirstLow, e2eutil.CPU1Mem1, 6, 4, true)
+		Expect(e2eutil.WaitTasksReady(ctx, highQueueVictim, 6)).To(Succeed())
+		original := runningPodUIDs(ctx, highQueueVictim, "")
+		Expect(original).To(HaveLen(6))
+
+		By("Submitting a two-task gang to the underused reclaimer queue")
+		reclaimer := createGangJob(ctx, "reclaimer-grp2", reclaimerQueue, priorityFirstHigh, e2eutil.CPU1Mem1, 2, 2, false)
+		Expect(e2eutil.WaitTasksReady(ctx, reclaimer, 2)).To(Succeed())
+
+		By("Expecting the lower-priority victim queue's Whole bundle to precede the higher-priority queue's Safe bundle")
+		Eventually(func() int { return countReadyTasks(ctx, lowQueueVictim) }, time.Minute, time.Second).Should(BeZero())
+		Expect(runningPodUIDs(ctx, highQueueVictim, "")).To(Equal(original))
 	})
 })
 
