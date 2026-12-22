@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -2074,14 +2075,27 @@ func podMetaFrom(pod *v1.Pod) schedulingapi.PodMeta {
 	return schedulingapi.PodMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
 }
 
+// seedUnassignedNumaPods installs entries the way reserveBindNumaResources does,
+// including the node index that cleanup paths iterate.
+func seedUnassignedNumaPods(sc *SchedulerCache, nodeName string, entries map[schedulingapi.PodMeta]schedulingapi.ResNumaSets) {
+	sc.Nodes[nodeName].UnassignedNumaPods = entries
+	if len(entries) == 0 {
+		return
+	}
+	if sc.nodesWithUnassignedNumaPods == nil {
+		sc.nodesWithUnassignedNumaPods = sets.New[string]()
+	}
+	sc.nodesWithUnassignedNumaPods.Insert(nodeName)
+}
+
 func TestClearUnassignedNumaTask_RemovesEntry(t *testing.T) {
 	sc := newCacheWithNodes("n1")
 	node := sc.Nodes["n1"]
 
 	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
-	node.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
 		podMetaFrom(pod): resSets("0-1"),
-	}
+	})
 	task := schedulingapi.NewTaskInfo(pod)
 
 	sc.clearUnassignedNumaTask(task)
@@ -2091,20 +2105,21 @@ func TestClearUnassignedNumaTask_RemovesEntry(t *testing.T) {
 	}
 }
 
-func TestClearUnassignedNumaTask_NoOpWhenTaskHasNoNode(t *testing.T) {
+// Cleanup must work when TaskInfo.NodeName is empty (pipelined tasks, bind-failure resyncs).
+func TestClearUnassignedNumaTask_RemovesEntryWithoutNodeName(t *testing.T) {
 	sc := newCacheWithNodes("n1")
 	node := sc.Nodes["n1"]
 
 	pod := buildPod("ns1", "p1", "", v1.PodRunning, nil, nil, nil)
-	node.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
 		podMetaFrom(pod): resSets("0-1"),
-	}
+	})
 	task := schedulingapi.NewTaskInfo(pod)
 
 	sc.clearUnassignedNumaTask(task)
 
-	if len(node.UnassignedNumaPods) != 1 {
-		t.Errorf("expected entry to remain when task has no node, got %v", node.UnassignedNumaPods)
+	if len(node.UnassignedNumaPods) != 0 {
+		t.Errorf("expected entry to be cleared even without a node name, got %v", node.UnassignedNumaPods)
 	}
 }
 
@@ -2112,9 +2127,9 @@ func TestClearUnassignedNumaTask_NoOpWhenEntryMissing(t *testing.T) {
 	sc := newCacheWithNodes("n1")
 	node := sc.Nodes["n1"]
 	otherPod := buildPod("ns1", "pother", "n1", v1.PodRunning, nil, nil, nil)
-	node.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
 		podMetaFrom(otherPod): resSets("0-1"),
-	}
+	})
 
 	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
 	task := schedulingapi.NewTaskInfo(pod)
@@ -2135,52 +2150,412 @@ func TestClearUnassignedNumaTask_NoOpWhenNodeMissing(t *testing.T) {
 	sc.clearUnassignedNumaTask(task)
 }
 
-func TestClearUnassignedNumaPod_FallsBackToPodInfoWhenTaskNotInJob(t *testing.T) {
+func TestClearUnassignedNumaPod_RemovesEntryWithoutJob(t *testing.T) {
 	sc := newCacheWithNodes("n1")
 	node := sc.Nodes["n1"]
 
 	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
-	node.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
 		podMetaFrom(pod): resSets("0-1"),
-	}
-	// No job registered in sc.Jobs, so clearUnassignedNumaPod falls back to the
-	// TaskInfo built directly from the pod.
+	})
+	// No job registered in sc.Jobs: cleanup must work purely from the pod UID.
 	sc.clearUnassignedNumaPod(pod)
 
 	if len(node.UnassignedNumaPods) != 0 {
-		t.Errorf("expected entry cleared via fallback path, got %v", node.UnassignedNumaPods)
+		t.Errorf("expected entry cleared without a cached job, got %v", node.UnassignedNumaPods)
 	}
 }
 
-func TestClearUnassignedNumaPod_UsesTaskFromJobWhenPresent(t *testing.T) {
-	sc := newCacheWithNodes("n1")
-	nodeN1 := sc.Nodes["n1"]
-
-	sc.Nodes["n2"] = schedulingapi.NewNodeInfo(buildNode("n2", nil))
-	nodeN2 := sc.Nodes["n2"]
+func TestClearUnassignedNumaPod_RemovesEntryFromEveryNode(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
 
 	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
 	podMeta := podMetaFrom(pod)
-	nodeN1.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{podMeta: resSets("0-1")}
-	nodeN2.UnassignedNumaPods = map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{podMeta: resSets("2-3")}
-
-	fallbackTask := schedulingapi.NewTaskInfo(pod)
-	// Register a job whose task points at n2 (different from the pod's nn=n1 so
-	// the fallback TaskInfo would clear the wrong node). clearUnassignedNumaPod
-	// must prefer the job's task.
-	standalone := schedulingapi.NewTaskInfo(pod)
-	jobTask := *standalone
-	jobTask.NodeName = "n2"
-	job := &schedulingapi.JobInfo{Tasks: map[schedulingapi.TaskID]*schedulingapi.TaskInfo{fallbackTask.UID: &jobTask}}
-	sc.Jobs[fallbackTask.Job] = job
+	for _, name := range []string{"n1", "n2"} {
+		seedUnassignedNumaPods(sc, name, map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+			podMeta: resSets("0-1"),
+		})
+	}
 
 	sc.clearUnassignedNumaPod(pod)
 
-	if len(nodeN1.UnassignedNumaPods) != 1 {
-		t.Errorf("n1 entry should remain since job task points to n2, got %v", nodeN1.UnassignedNumaPods)
+	for _, name := range []string{"n1", "n2"} {
+		if len(sc.Nodes[name].UnassignedNumaPods) != 0 {
+			t.Errorf("entry on %s should be cleared, got %v", name, sc.Nodes[name].UnassignedNumaPods)
+		}
 	}
-	if len(nodeN2.UnassignedNumaPods) != 0 {
-		t.Errorf("n2 entry should have been cleared, got %v", nodeN2.UnassignedNumaPods)
+	assert.Empty(t, sc.nodesWithUnassignedNumaPods, "nodes without entries must leave the index")
+}
+
+func TestClearUnassignedNumaPod_DropsStaleIndexEntries(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMetaFrom(pod): resSets("0-1"),
+	})
+	// Simulate entries cleared outside the cache (RefreshNumaSchedulerInfoByCrd) and a removed node.
+	sc.nodesWithUnassignedNumaPods.Insert("n2", "ghost")
+
+	sc.clearUnassignedNumaPod(pod)
+
+	assert.Empty(t, sc.Nodes["n1"].UnassignedNumaPods)
+	assert.Empty(t, sc.nodesWithUnassignedNumaPods, "stale and emptied nodes must be dropped from the index")
+}
+
+func TestClearUnassignedNumaPod_KeepsIndexForNodesWithOtherEntries(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
+	otherPod := buildPod("ns1", "p2", "n1", v1.PodRunning, nil, nil, nil)
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMetaFrom(pod):      resSets("0-1"),
+		podMetaFrom(otherPod): resSets("2-3"),
+	})
+
+	sc.clearUnassignedNumaPod(pod)
+
+	assert.Len(t, sc.Nodes["n1"].UnassignedNumaPods, 1)
+	assert.True(t, sc.nodesWithUnassignedNumaPods.Has("n1"))
+}
+
+func TestReconcileUnassignedNumaPod_DropsStaleIndexOnPodNode(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	sc.nodesWithUnassignedNumaPods = sets.New("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
+
+	sc.reconcileUnassignedNumaPod(pod)
+
+	assert.Empty(t, sc.nodesWithUnassignedNumaPods, "empty nodes must leave the index even on the pod's node")
+}
+
+func TestReconcileUnassignedNumaPod(t *testing.T) {
+	tests := []struct {
+		name        string
+		podNode     string
+		wantKeptN1  bool
+		wantKeptN2  bool
+		wantOtherOn bool
+	}{
+		{
+			name:        "unbound pod keeps entries until the snapshot prune",
+			podNode:     "",
+			wantKeptN1:  true,
+			wantKeptN2:  true,
+			wantOtherOn: true,
+		},
+		{
+			name:        "pod bound to the entry node keeps only that node",
+			podNode:     "n1",
+			wantKeptN1:  true,
+			wantOtherOn: true,
+		},
+		{
+			name:        "pod bound to another node releases all entries",
+			podNode:     "n3",
+			wantOtherOn: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := newCacheWithNodes("n1", "n2")
+			pod := buildPod("ns1", "p1", tt.podNode, v1.PodRunning, nil, nil, nil)
+			podMeta := podMetaFrom(pod)
+			otherPod := buildPod("ns1", "other", "n1", v1.PodRunning, nil, nil, nil)
+			otherMeta := podMetaFrom(otherPod)
+
+			seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+				podMeta:   resSets("0-1"),
+				otherMeta: resSets("2-3"),
+			})
+			seedUnassignedNumaPods(sc, "n2", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+				podMeta: resSets("4-5"),
+			})
+
+			sc.reconcileUnassignedNumaPod(pod)
+
+			_, keptN1 := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+			_, keptN2 := sc.Nodes["n2"].UnassignedNumaPods[podMeta]
+			_, keptOther := sc.Nodes["n1"].UnassignedNumaPods[otherMeta]
+			assert.Equal(t, tt.wantKeptN1, keptN1, "n1 entry for reconciled pod")
+			assert.Equal(t, tt.wantKeptN2, keptN2, "n2 entry for reconciled pod")
+			assert.Equal(t, tt.wantOtherOn, keptOther, "unrelated entry must be preserved")
+			assert.Equal(t, tt.wantKeptN1 || tt.wantOtherOn, sc.nodesWithUnassignedNumaPods.Has("n1"))
+			assert.Equal(t, tt.wantKeptN2, sc.nodesWithUnassignedNumaPods.Has("n2"))
+		})
+	}
+}
+
+func TestPruneUnassignedNumaPods(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   schedulingapi.TaskStatus
+		taskNode string
+		inCache  bool
+		wantKept bool
+	}{
+		{
+			name:     "in-flight binding task keeps its entry",
+			status:   schedulingapi.Binding,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: true,
+		},
+		{
+			name:     "releasing task keeps its entry",
+			status:   schedulingapi.Releasing,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: true,
+		},
+		{
+			name:     "unknown task on the entry node keeps its entry",
+			status:   schedulingapi.Unknown,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: true,
+		},
+		{
+			name:     "task bound to another node is pruned",
+			status:   schedulingapi.Binding,
+			taskNode: "n2",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "unbound unknown task is pruned",
+			status:   schedulingapi.Unknown,
+			taskNode: "",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "pending task is pruned",
+			status:   schedulingapi.Pending,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "pipelined task is pruned",
+			status:   schedulingapi.Pipelined,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "succeeded task is pruned",
+			status:   schedulingapi.Succeeded,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "failed task is pruned",
+			status:   schedulingapi.Failed,
+			taskNode: "n1",
+			inCache:  true,
+			wantKept: false,
+		},
+		{
+			name:     "task missing from cache is pruned",
+			inCache:  false,
+			wantKept: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := newCacheWithNodes("n1")
+			pod := buildPod("ns1", "p1", tt.taskNode, v1.PodPending, nil, nil, nil)
+			podMeta := podMetaFrom(pod)
+			seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+				podMeta: resSets("0-1"),
+			})
+
+			if tt.inCache {
+				task := schedulingapi.NewTaskInfo(pod)
+				task.Status = tt.status
+				job := &schedulingapi.JobInfo{
+					UID:   "ns1/job1",
+					Tasks: map[schedulingapi.TaskID]*schedulingapi.TaskInfo{task.UID: task},
+				}
+				sc.Jobs[job.UID] = job
+				if tt.taskNode == "n1" {
+					sc.Nodes["n1"].Tasks[schedulingapi.PodKey(pod)] = task
+				}
+			}
+
+			sc.pruneUnassignedNumaPods()
+
+			_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+			assert.Equal(t, tt.wantKept, kept)
+			assert.Equal(t, tt.wantKept, sc.nodesWithUnassignedNumaPods.Has("n1"))
+		})
+	}
+}
+
+func TestPruneUnassignedNumaPods_LeavesNodesWithoutEntriesUntouched(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	podMeta := podMetaFrom(pod)
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMeta: resSets("0-1"),
+	})
+
+	sc.pruneUnassignedNumaPods()
+
+	_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+	assert.False(t, kept, "entry without a cached task must be pruned")
+	assert.Nil(t, sc.Nodes["n2"].UnassignedNumaPods)
+}
+
+func TestPruneUnassignedNumaPods_PrunesEntryForRecreatedPod(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	podMeta := podMetaFrom(pod)
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMeta: resSets("0-1"),
+	})
+
+	// A recreated pod with the same namespace/name but a new UID must not keep the old entry.
+	recreated := schedulingapi.NewTaskInfo(pod)
+	recreated.UID = "new-uid"
+	recreated.Status = schedulingapi.Binding
+	sc.Nodes["n1"].Tasks[schedulingapi.PodKey(pod)] = recreated
+
+	sc.pruneUnassignedNumaPods()
+
+	_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+	assert.False(t, kept, "entry for the old UID must be pruned")
+}
+
+func TestPruneUnassignedNumaPods_DropsStaleIndexEntries(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	sc.nodesWithUnassignedNumaPods = sets.New("n1", "n2", "ghost")
+
+	sc.pruneUnassignedNumaPods()
+
+	assert.Empty(t, sc.nodesWithUnassignedNumaPods)
+}
+
+func TestPruneUnassignedNumaPods_KeepsIndexWhenSomeEntriesRemain(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	keptPod := buildPod("ns1", "kept", "n1", v1.PodPending, nil, nil, nil)
+	prunedPod := buildPod("ns1", "pruned", "n1", v1.PodPending, nil, nil, nil)
+	seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+		podMetaFrom(keptPod):   resSets("0-1"),
+		podMetaFrom(prunedPod): resSets("2-3"),
+	})
+	keptTask := schedulingapi.NewTaskInfo(keptPod)
+	keptTask.Status = schedulingapi.Binding
+	sc.Nodes["n1"].Tasks[schedulingapi.PodKey(keptPod)] = keptTask
+
+	sc.pruneUnassignedNumaPods()
+
+	_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMetaFrom(keptPod)]
+	_, pruned := sc.Nodes["n1"].UnassignedNumaPods[podMetaFrom(prunedPod)]
+	assert.True(t, kept, "entry with a binding task on the node must remain")
+	assert.False(t, pruned, "entry without a cached task must be pruned")
+	assert.True(t, sc.nodesWithUnassignedNumaPods.Has("n1"), "node with remaining entries must stay in the index")
+}
+
+func TestPruneUnassignedNumaPods_NoOpWithoutReservations(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	task := schedulingapi.NewTaskInfo(pod)
+	task.Status = schedulingapi.Binding
+	sc.Nodes["n1"].Tasks[schedulingapi.PodKey(pod)] = task
+
+	sc.pruneUnassignedNumaPods()
+
+	assert.Empty(t, sc.nodesWithUnassignedNumaPods)
+	assert.Nil(t, sc.Nodes["n1"].UnassignedNumaPods)
+	assert.Nil(t, sc.Nodes["n2"].UnassignedNumaPods)
+}
+
+func TestClearUnassignedNumaPod_NoOpWithoutReservations(t *testing.T) {
+	sc := newCacheWithNodes("n1", "n2")
+	pod := buildPod("ns1", "p1", "n1", v1.PodRunning, nil, nil, nil)
+
+	sc.clearUnassignedNumaPod(pod)
+
+	assert.Nil(t, sc.nodesWithUnassignedNumaPods)
+	assert.Nil(t, sc.Nodes["n1"].UnassignedNumaPods)
+	assert.Nil(t, sc.Nodes["n2"].UnassignedNumaPods)
+}
+
+// A bind-failure resync releases the entry unless the pod is actually on that node; stale
+// resyncs may observe the pod bound elsewhere.
+func TestSyncTask_ReconcilesUnassignedNumaPods(t *testing.T) {
+	tests := []struct {
+		name                  string
+		podExists             bool
+		podNode               string
+		wantKept              bool
+		wantKeptAfterSnapshot bool
+	}{
+		{
+			name:      "pod absent from apiserver releases the reservation",
+			podExists: false,
+		},
+		{
+			name:                  "unbound pod keeps the reservation until the snapshot prune",
+			podExists:             true,
+			wantKept:              true,
+			wantKeptAfterSnapshot: false,
+		},
+		{
+			name:                  "pod bound to the reserved node keeps it",
+			podExists:             true,
+			podNode:               "n1",
+			wantKept:              true,
+			wantKeptAfterSnapshot: true,
+		},
+		{
+			name:      "pod bound to another node releases the reservation",
+			podExists: true,
+			podNode:   "n2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := newMockSchedulerCache("volcano")
+			t.Cleanup(func() { ShutdownMockSchedulerCache(sc) })
+
+			node := buildNode("n1", api.BuildResourceList("2000m", "10G",
+				[]api.ScalarResource{{Name: "pods", Value: "10"}}...))
+			sc.AddOrUpdateNode(node)
+
+			pod := buildPod("c1", "p1", tt.podNode, v1.PodPending,
+				api.BuildResourceList("1000m", "1G"), nil, map[string]string{})
+			pod.Annotations = map[string]string{schedulingv1.KubeGroupNameAnnotationKey: "j1"}
+			task := api.NewTaskInfo(pod)
+			require.NoError(t, sc.addTask(task))
+
+			podMeta := podMetaFrom(pod)
+			seedUnassignedNumaPods(sc, "n1", map[schedulingapi.PodMeta]schedulingapi.ResNumaSets{
+				podMeta: resSets("0-1"),
+			})
+
+			if tt.podExists {
+				_, err := sc.kubeClient.CoreV1().Pods(pod.Namespace).Create(
+					context.TODO(), pod, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, sc.syncTask(task))
+
+			_, kept := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+			assert.Equal(t, tt.wantKept, kept)
+
+			if tt.wantKept {
+				sc.HyperNodesInfo = api.NewHyperNodesInfo(nil)
+				sc.Snapshot()
+				_, kept = sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+				assert.Equal(t, tt.wantKeptAfterSnapshot, kept)
+			}
+		})
 	}
 }
 
