@@ -3961,3 +3961,15 @@ func TestHyperNodeGradientForJobFn_UnconstrainedAndEvictionCapacity(t *testing.T
 		})
 	}
 }
+
+func TestHyperNodeGradientFnSkipsMissingChild(t *testing.T) {
+	root := api.NewHyperNodeInfo(&topologyv1alpha1.HyperNode{Spec: topologyv1alpha1.HyperNodeSpec{Tier: 2}})
+	root.Name = "root"
+	root.Children.Insert("deleted")
+	ssn := &framework.Session{HyperNodes: api.HyperNodeInfoMap{"root": root}}
+
+	gradients, err := (&networkTopologyAwarePlugin{}).hyperNodeGradientFn(ssn, root, 2, "", nil, api.PurposeAllocate)
+
+	assert.NoError(t, err)
+	assert.Equal(t, [][]*api.HyperNodeInfo{{root}}, gradients)
+}
