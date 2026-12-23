@@ -676,7 +676,9 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 		// FailedPVCCreates is the number of PVC creations that fail before
 		// creations start to succeed.
 		FailedPVCCreates int
-		FailJobUpdate    bool
+		// FailedJobUpdates is the number of job updates that fail with a
+		// conflict before updates start to succeed.
+		FailedJobUpdates int
 		// Syncs is the number of times the controller handles the job. Each
 		// sync reads the job from the job cache, as the controller does when it
 		// retries a failed sync.
@@ -717,11 +719,24 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 			ExpectGeneratedPVCs: 1,
 		},
 		{
-			Name:          "job update conflict creates no PVC",
-			Volumes:       []v1alpha1.VolumeSpec{generatedVolume},
-			FailJobUpdate: true,
-			Syncs:         1,
-			ExpectErr:     "Operation cannot be fulfilled",
+			Name:             "job update conflict creates no PVC",
+			Volumes:          []v1alpha1.VolumeSpec{generatedVolume},
+			FailedJobUpdates: 1,
+			Syncs:            1,
+			ExpectErr:        "Operation cannot be fulfilled",
+		},
+		{
+			Name:                "retry after a job update conflict creates one PVC",
+			Volumes:             []v1alpha1.VolumeSpec{generatedVolume},
+			FailedJobUpdates:    1,
+			Syncs:               2,
+			ExpectGeneratedPVCs: 1,
+		},
+		{
+			Name:      "neither name nor claim set creates no PVC",
+			Volumes:   []v1alpha1.VolumeSpec{generatedVolume, {MountPath: "/data"}},
+			Syncs:     1,
+			ExpectErr: "either volumeClaim or volumeClaimName must be specified for the volume mounted at /data",
 		},
 		{
 			Name:                "each generated volume gets its own PVC",
@@ -763,6 +778,9 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 					ResourceVersion: "1",
 				},
 				Spec: v1alpha1.JobSpec{Volumes: testcase.Volumes},
+				Status: v1alpha1.JobStatus{
+					ControlledResources: map[string]string{"plugin-test": "test"},
+				},
 			}
 			job, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(ctx, job, metav1.CreateOptions{})
 			if err != nil {
@@ -801,12 +819,20 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 					}
 					return false, nil, nil
 				})
-			if testcase.FailJobUpdate {
-				fakeController.vcClient.(*volcanoclient.Clientset).PrependReactor("update", "jobs",
-					func(action k8stesting.Action) (bool, runtime.Object, error) {
+			failedJobUpdates := 0
+			vcClient := fakeController.vcClient.(*volcanoclient.Clientset)
+			vcClient.PrependReactor("update", "jobs",
+				func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if failedJobUpdates < testcase.FailedJobUpdates {
+						failedJobUpdates++
 						return true, nil, apierrors.NewConflict(v1alpha1.Resource("jobs"), job.Name, errors.New("injected conflict"))
-					})
-			}
+					}
+					// Status is a subresource, so the API server ignores status
+					// changes in a job update. The fake client does not.
+					updated := action.(k8stesting.UpdateAction).GetObject().(*v1alpha1.Job).DeepCopy()
+					updated.Status = v1alpha1.JobStatus{}
+					return true, updated, vcClient.Tracker().Update(action.GetResource(), updated, action.GetNamespace())
+				})
 
 			var lastJob *v1alpha1.Job
 			for sync := 0; sync < testcase.Syncs; sync++ {
@@ -822,6 +848,17 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), testcase.ExpectErr) {
 				t.Errorf("Expected error containing %q, but got: %v", testcase.ExpectErr, err)
+			}
+
+			// A successful sync keeps the existing status and records every PVC.
+			if err == nil {
+				expected := map[string]string{"plugin-test": "test"}
+				for _, volume := range lastJob.Spec.Volumes {
+					expected["volume-pvc-"+volume.VolumeClaimName] = volume.VolumeClaimName
+				}
+				if !reflect.DeepEqual(lastJob.Status.ControlledResources, expected) {
+					t.Errorf("Expected controlled resources %v, but got %v", expected, lastJob.Status.ControlledResources)
+				}
 			}
 
 			// Every PVC the controller created must be referenced by the job

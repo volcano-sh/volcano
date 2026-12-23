@@ -777,6 +777,9 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 		if len(volume.VolumeClaimName) != 0 {
 			continue
 		}
+		if volume.VolumeClaim == nil {
+			return job, fmt.Errorf("either volumeClaim or volumeClaimName must be specified for the volume mounted at %s", volume.MountPath)
+		}
 		// NOTE(k82cn): Ensure never have duplicated generated names.
 		for {
 			vcName := jobhelpers.GenPVCName(job.Name)
