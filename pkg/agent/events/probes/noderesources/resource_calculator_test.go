@@ -272,6 +272,13 @@ func Test_historicalUsageCalculator_RefreshCfg(t *testing.T) {
 			expectedResourceType: sets.New[string]("cpu", "memory"),
 			wantErr:              assert.NoError,
 		},
+		{
+			name:                 "spaces and whitespace-only entries",
+			cfg:                  &api.ColocationConfig{OverSubscriptionConfig: &api.OverSubscription{OverSubscriptionTypes: utilpointer.String(" cpu, , memory ")}},
+			resourceTypes:        sets.New[string](),
+			expectedResourceType: sets.New[string]("cpu", "memory"),
+			wantErr:              assert.NoError,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

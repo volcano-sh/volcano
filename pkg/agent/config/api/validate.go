@@ -98,6 +98,12 @@ func (o *OverSubscription) Validate() []error {
 	var errs []error
 	types := strings.Split(*o.OverSubscriptionTypes, ",")
 	for _, t := range types {
+		// Match how the node resource calculator reads this list: entries are
+		// trimmed and empty ones are skipped.
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
 		if t != "cpu" && t != "memory" {
 			errs = append(errs, fmt.Errorf(IllegalOverSubscriptionTypes, t))
 		}
