@@ -17,6 +17,8 @@ limitations under the License.
 package framework
 
 import (
+	"fmt"
+	"reflect"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -564,4 +566,37 @@ func TestTaskSchedulingReasonNominationLifecycle(t *testing.T) {
 			t.Errorf("post-commit nomination = %q, want empty", nominated)
 		}
 	})
+}
+
+func TestEvictionDiscardRestoresOriginalStatus(t *testing.T) {
+	for _, status := range []api.TaskStatus{api.Allocated, api.Bound, api.Running} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			ssn, job, task, node := newTestSession(t)
+			if err := NewStatement(ssn).Allocate(task, node); err != nil {
+				t.Fatal(err)
+			}
+			job.UpdateTaskStatus(task, status)
+			idle := node.FutureIdle().Clone()
+			stmt := NewStatement(ssn)
+			stmt.Evict(task, "preempt")
+			plan := SaveOperations(stmt)
+			stmt.Discard()
+			if task.Status != status {
+				t.Fatalf("status = %v, want %v", task.Status, status)
+			}
+			if !reflect.DeepEqual(idle, node.FutureIdle()) {
+				t.Fatal("rollback changed node resources")
+			}
+			if err := stmt.RecoverOperations(plan); err != nil {
+				t.Fatal(err)
+			}
+			stmt.Discard()
+			if task.Status != status {
+				t.Fatalf("replayed status = %v, want %v", task.Status, status)
+			}
+			if job.Tasks[task.UID].Status != status {
+				t.Fatal("replay rollback did not restore the live job index")
+			}
+		})
+	}
 }

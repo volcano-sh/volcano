@@ -69,7 +69,7 @@ func GetTaskStatus(pod *v1.Pod) TaskStatus {
 // PreemptableStatus checks whether the task can be preempted
 func PreemptableStatus(status TaskStatus) bool {
 	switch status {
-	case Bound, Running:
+	case Bound, Running, Allocated:
 		return true
 	default:
 		return false
