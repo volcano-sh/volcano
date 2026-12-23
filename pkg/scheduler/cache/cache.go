@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -304,7 +305,6 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	if !podutil.UpdatePodCondition(&pod.Status, condition) {
 		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
 		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
 	}
 
 	condition = &v1.PodCondition{
@@ -316,14 +316,22 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	if !podutil.UpdatePodCondition(&pod.Status, condition) {
 		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
 		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
 	}
 
-	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
+	updatedPod, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{})
+	if err != nil {
 		klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
 		return err
 	}
-	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{}); err != nil {
+	pod = updatedPod
+	// A successful marker suppresses workload failure policies for scheduler
+	// evictions. Failure is best-effort: preserve eviction progress and let the
+	// existing controller policy handle an unmarked deletion.
+	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).Patch(context.TODO(), p.Name,
+		types.JSONPatchType, util.OutOfSyncPodPatch(pod), metav1.PatchOptions{}); err != nil {
+		klog.ErrorS(err, "Failed to mark scheduler eviction as out of sync", "pod", klog.KObj(p))
+	}
+	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil {
 		klog.Errorf("Failed to evict pod <%v/%v>: %#v", p.Namespace, p.Name, err)
 		return err
 	}
