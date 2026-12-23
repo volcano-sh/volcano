@@ -1037,6 +1037,14 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 			predicateNodes, fitErrors = ph.PredicateNodes(task, nodes, alloc.predicate, alloc.enablePredicateErrorCache, ssn.NodesInShard)
 		}
 
+		// Let the enabled batch predicate plugins filter the surviving candidates in one
+		// chained pass; their rejection statuses are merged into the fit errors.
+		if len(predicateNodes) != 0 {
+			batchFitErrors := api.NewFitErrors()
+			predicateNodes, batchFitErrors = ph.BatchPredicateNodes(task, predicateNodes, ssn.BatchPredicateFn)
+			fitErrors = batchFitErrors.Merge(fitErrors)
+		}
+
 		if len(predicateNodes) == 0 {
 			// TODO: Need to add PostFilter extension point implementation here. For example, the DRA plugin includes the PostFilter extension point,
 			// but the DRA's PostFilter only occurs in extreme error conditions: Suppose a pod uses two claims. In the first scheduling attempt,

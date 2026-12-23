@@ -42,6 +42,24 @@ type PredicateResponse struct {
 	Code         int    `json:"code"`
 }
 
+// BatchPredicateRequest carries the task together with ALL candidate nodes in a
+// single call, so an extender can filter them in one round trip instead of one
+// call per node.
+type BatchPredicateRequest struct {
+	Task  *api.TaskInfo   `json:"task"`
+	Nodes []*api.NodeInfo `json:"nodes"`
+}
+
+// BatchPredicateResponse carries the extender's filtering verdict: `nodeNames`
+// lists the surviving nodes and `nodeStatus` carries the per-node rejection
+// StatusSets. Nodes missing from `nodeNames` are rejected; the extender plugin
+// stamps returned statuses with its own plugin name before they are recorded
+// in the job's fit errors.
+type BatchPredicateResponse struct {
+	NodeNames  []string                 `json:"nodeNames"`
+	NodeStatus map[string][]*api.Status `json:"nodeStatus"`
+}
+
 type PrioritizeRequest struct {
 	Task  *api.TaskInfo   `json:"task"`
 	Nodes []*api.NodeInfo `json:"nodes"`

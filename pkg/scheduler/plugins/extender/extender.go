@@ -48,6 +48,8 @@ const (
 	ExtenderOnSessionCloseVerb = "extender.onSessionCloseVerb"
 	// ExtenderPredicateVerb is the verb of Predicate method
 	ExtenderPredicateVerb = "extender.predicateVerb"
+	// ExtenderBatchPredicateVerb is the verb of BatchPredicate method
+	ExtenderBatchPredicateVerb = "extender.batchPredicateVerb"
 	// ExtenderPrioritizeVerb is the verb of Prioritize method
 	ExtenderPrioritizeVerb = "extender.prioritizeVerb"
 	// ExtenderPreemptableVerb is the verb of Preemptable method
@@ -81,6 +83,7 @@ type extenderConfig struct {
 	onSessionOpenVerb  string
 	onSessionCloseVerb string
 	predicateVerb      string
+	batchPredicateVerb string
 	prioritizeVerb     string
 	preemptableVerb    string
 	reclaimableVerb    string
@@ -117,7 +120,8 @@ func parseExtenderConfig(arguments framework.Arguments) *extenderConfig {
 				   extender.onSessionOpenVerb: onSessionOpen
 				   extender.onSessionCloseVerb: onSessionClose
 				   extender.predicateVerb: predicate
-				   extender.prioritizeVerb: prioritize
+		               extender.batchPredicateVerb: batchPredicate
+					   extender.prioritizeVerb: prioritize
 				   extender.preemptableVerb: preemptable
 				   extender.reclaimableVerb: reclaimable
 				   extender.queueOverusedVerb: queueOverused
@@ -134,6 +138,7 @@ func parseExtenderConfig(arguments framework.Arguments) *extenderConfig {
 	ec.onSessionOpenVerb, _ = arguments[ExtenderOnSessionOpenVerb].(string)
 	ec.onSessionCloseVerb, _ = arguments[ExtenderOnSessionCloseVerb].(string)
 	ec.predicateVerb, _ = arguments[ExtenderPredicateVerb].(string)
+	ec.batchPredicateVerb, _ = arguments[ExtenderBatchPredicateVerb].(string)
 	ec.prioritizeVerb, _ = arguments[ExtenderPrioritizeVerb].(string)
 	ec.preemptableVerb, _ = arguments[ExtenderPreemptableVerb].(string)
 	ec.reclaimableVerb, _ = arguments[ExtenderReclaimableVerb].(string)
@@ -214,6 +219,10 @@ func (ep *extenderPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 			return api.NewFitErrWithStatus(task, node, &api.Status{Code: resp.Code, Reason: resp.ErrorMessage, Plugin: PluginName})
 		})
+	}
+
+	if ep.config.batchPredicateVerb != "" {
+		ssn.AddBatchPredicateFn(ep.Name(), ep.batchPredicate)
 	}
 
 	if ep.config.prioritizeVerb != "" {
@@ -381,6 +390,84 @@ func (ep *extenderPlugin) send(action string, args interface{}, result interface
 		return json.NewDecoder(resp.Body).Decode(result)
 	}
 	return nil
+}
+
+// batchPredicate filters ALL candidate nodes for a task in one extender call.
+// It returns the surviving nodes and the per-node rejection statuses; a non-nil
+// error means the whole batch evaluation failed and survivors must be ignored.
+func (ep *extenderPlugin) batchPredicate(task *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+	if !ep.IsInterested(task) {
+		return nodes, nil, nil
+	}
+
+	klog.V(4).InfoS("Extender batch predicate for task", "task", klog.KRef(task.Namespace, task.Name), "candidateNodes", len(nodes))
+
+	resp := &BatchPredicateResponse{}
+	err := ep.send(ep.config.batchPredicateVerb, &BatchPredicateRequest{Task: task, Nodes: nodes}, resp)
+	if err != nil {
+		klog.Warningf("BatchPredicate failed with error %v", err)
+		if ep.config.ignorable {
+			return nodes, nil, nil
+		}
+		return nil, nil, err
+	}
+
+	nodeByName := make(map[string]*api.NodeInfo, len(nodes))
+	for _, node := range nodes {
+		nodeByName[node.Name] = node
+	}
+
+	survivors := make([]*api.NodeInfo, 0, len(resp.NodeNames))
+	for _, name := range resp.NodeNames {
+		node, found := nodeByName[name]
+		if !found {
+			klog.V(4).InfoS("BatchPredicate returned unknown node", "node", name)
+			continue
+		}
+		survivors = append(survivors, node)
+	}
+
+	statusByNode := make(map[string][]*api.Status, len(resp.NodeStatus))
+	for nodeName, statuses := range resp.NodeStatus {
+		if _, found := nodeByName[nodeName]; !found {
+			klog.V(4).InfoS("BatchPredicate returned unknown node", "node", nodeName)
+			continue
+		}
+		for _, status := range statuses {
+			if status.Plugin == "" {
+				status.Plugin = PluginName
+			}
+		}
+		statusByNode[nodeName] = append(statusByNode[nodeName], statuses...)
+	}
+
+	// Nodes dropped by the extender without any status still need a rejection
+	// record so the fit errors stay complete for rejection tracking.
+	survivorNames := sets.New[string]()
+	for _, node := range survivors {
+		survivorNames.Insert(node.Name)
+	}
+	for _, node := range nodes {
+		if !survivorNames.Has(node.Name) {
+			if _, recorded := statusByNode[node.Name]; !recorded {
+				statusByNode[node.Name] = append(statusByNode[node.Name],
+					&api.Status{Code: api.Error, Reason: "rejected by extender batch predicate", Plugin: PluginName})
+			}
+		}
+	}
+
+	reasonsByNode := make(map[string][]string, len(statusByNode))
+	for nodeName, statuses := range statusByNode {
+		for _, status := range statuses {
+			reasonsByNode[status.Reason] = append(reasonsByNode[status.Reason], nodeName)
+		}
+	}
+	for reason, rejectedNodes := range reasonsByNode {
+		klog.V(4).InfoS("Extender batch predicate rejected nodes for task",
+			"task", klog.KRef(task.Namespace, task.Name), "reason", reason, "nodes", rejectedNodes)
+	}
+
+	return survivors, statusByNode, nil
 }
 
 // IsInterested returns true if at least one extended resource requested by
