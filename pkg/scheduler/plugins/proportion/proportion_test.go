@@ -19,6 +19,7 @@ package proportion
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -74,10 +75,9 @@ func getWorkerAffinity() *apiv1.Affinity {
 	}
 }
 
-func getLocalMetrics() int {
+func getLocalMetrics(url string) int {
 	var data int
 
-	url := "http://127.0.0.1:8081/metrics"
 	method := "GET"
 
 	client := &http.Client{}
@@ -111,6 +111,12 @@ func getLocalMetrics() int {
 
 func TestProportion(t *testing.T) {
 	c := make(chan bool, 1)
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	metricsURL := server.URL + "/metrics"
 
 	uthelper.RegisterPlugins(map[string]framework.PluginBuilder{PluginName: New, gang.PluginName: gang.New, priority.PluginName: priority.New})
 	defer framework.CleanupPluginBuilders()
@@ -242,19 +248,19 @@ func TestProportion(t *testing.T) {
 				framework.CloseSession(ssn)
 				time.Sleep(time.Second * 3)
 				if num == 1 {
-					metrics := getLocalMetrics()
+					metrics := getLocalMetrics(metricsURL)
 					if metrics == 12000 {
 						t.Logf("init queue_allocated metrics is ok,%v", metrics)
 					}
 					schedulerCache.DeletePodGroupV1beta1(pg1)
 				} else if num == 2 {
-					metrics := getLocalMetrics()
+					metrics := getLocalMetrics(metricsURL)
 					if metrics == 4000 {
 						t.Logf("after delete vcjob pg1, queue_allocated metrics is ok,%v", metrics)
 					}
 					schedulerCache.DeletePodGroupV1beta1(pg2)
 				} else {
-					metrics := getLocalMetrics()
+					metrics := getLocalMetrics(metricsURL)
 					if metrics != 2000 && metrics != 0 {
 						t.Errorf("after delete vcjob pg2, queue_allocated metrics is fail,%v", metrics)
 						c <- false
@@ -262,16 +268,9 @@ func TestProportion(t *testing.T) {
 					}
 					// t.Logf("after delete vcjob pg2, queue_allocated metrics is ok,%v", metrics)
 					c <- true
+					return
 				}
 				num++
-			}
-		}()
-
-		go func() {
-			http.Handle("/metrics", promhttp.Handler())
-			err := http.ListenAndServe(":8081", nil)
-			if err != nil {
-				t.Errorf("ListenAndServe() err = %v", err.Error())
 			}
 		}()
 
