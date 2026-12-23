@@ -543,29 +543,109 @@ func TestAdmitNamespaceQueuesValidatesDeleteWhenFeatureDisabled(t *testing.T) {
 
 func TestAdmitNamespaceQueuesParentChangeRequiresDrain(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NamespaceQueue, true)
+	completedNamespaceQueue := openNamespaceQueue("team-a", "training")
+	completedNamespaceQueue.Status.Completed = 1
+	allocatedNamespaceQueue := openNamespaceQueue("team-a", "training")
+	allocatedNamespaceQueue.Status.Allocated = v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}
+
 	tests := []struct {
-		name    string
-		old     *schedulingv1beta1.NamespaceQueue
-		current *schedulingv1beta1.NamespaceQueue
-		wantErr bool
+		name      string
+		old       *schedulingv1beta1.NamespaceQueue
+		newParent string
+		wantErr   string
 	}{
 		{
-			name:    "active parent change is rejected",
-			old:     newNamespaceQueue("team-a", "training", "cluster/research"),
-			current: newNamespaceQueue("team-a", "training", "cluster/production"),
-			wantErr: true,
+			name:      "open queue with a running PodGroup is rejected",
+			old:       runningNamespaceQueue("team-a", "training"),
+			newParent: "cluster/production",
+			wantErr:   commonutil.NamespaceQueueReasonParentChangeRequiresDrain,
 		},
 		{
-			name:    "closed and drained parent change is allowed",
-			old:     closedNamespaceQueue("team-a", "training"),
-			current: newNamespaceQueue("team-a", "training", "cluster/production"),
+			name:      "open queue with allocated resources is rejected",
+			old:       allocatedNamespaceQueue,
+			newParent: "cluster/production",
+			wantErr:   commonutil.NamespaceQueueReasonParentChangeRequiresDrain,
+		},
+		{
+			name:      "open and drained queue moves to another cluster Queue",
+			old:       openNamespaceQueue("team-a", "training"),
+			newParent: "cluster/production",
+		},
+		{
+			name:      "open queue with only completed PodGroups moves to another cluster Queue",
+			old:       completedNamespaceQueue,
+			newParent: "cluster/production",
+		},
+		{
+			name:      "open and drained queue moves below a local NamespaceQueue",
+			old:       openNamespaceQueue("team-a", "training"),
+			newParent: "platform",
+		},
+		{
+			name:      "closed and drained queue moves to another cluster Queue",
+			old:       closedNamespaceQueue("team-a", "training"),
+			newParent: "cluster/production",
 		},
 	}
 
+	oldQueueLister, oldNamespaceQueueLister, oldMaxDepth := config.QueueLister, config.NamespaceQueueLister, config.MaxNamespaceQueueDepth
+	t.Cleanup(func() {
+		config.QueueLister, config.NamespaceQueueLister, config.MaxNamespaceQueueDepth = oldQueueLister, oldNamespaceQueueLister, oldMaxDepth
+	})
+	config.MaxNamespaceQueueDepth = commonutil.DefaultMaxNamespaceQueueDepth
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := commonutil.ValidateNamespaceQueueParentChange(tt.old, tt.current); (err != nil) != tt.wantErr {
-				t.Fatalf("ValidateNamespaceQueueParentChange() error = %v, wantErr %t", err, tt.wantErr)
+			queueIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			for _, queue := range []*schedulingv1beta1.Queue{newQueue("research", "team-a"), newQueue("production", "team-a")} {
+				if err := queueIndexer.Add(queue); err != nil {
+					t.Fatal(err)
+				}
+			}
+			platform := openNamespaceQueue("team-a", "platform")
+			namespaceQueueIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			for _, namespaceQueue := range []*schedulingv1beta1.NamespaceQueue{tt.old, platform} {
+				if err := namespaceQueueIndexer.Add(namespaceQueue); err != nil {
+					t.Fatal(err)
+				}
+			}
+			config.QueueLister = schedulinglister.NewQueueLister(queueIndexer)
+			config.NamespaceQueueLister = schedulinglister.NewNamespaceQueueLister(namespaceQueueIndexer)
+
+			current := tt.old.DeepCopy()
+			current.Spec.Parent = tt.newParent
+			oldRaw, err := json.Marshal(tt.old)
+			if err != nil {
+				t.Fatalf("failed to marshal old NamespaceQueue: %v", err)
+			}
+			currentRaw, err := json.Marshal(current)
+			if err != nil {
+				t.Fatalf("failed to marshal current NamespaceQueue: %v", err)
+			}
+
+			response := AdmitNamespaceQueues(admissionv1.AdmissionReview{
+				Request: &admissionv1.AdmissionRequest{
+					Resource: metav1.GroupVersionResource{
+						Group:    schedulingv1beta1.SchemeGroupVersion.Group,
+						Version:  schedulingv1beta1.SchemeGroupVersion.Version,
+						Resource: "namespacequeues",
+					},
+					Namespace: tt.old.Namespace,
+					Name:      tt.old.Name,
+					Operation: admissionv1.Update,
+					Object:    runtime.RawExtension{Raw: currentRaw},
+					OldObject: runtime.RawExtension{Raw: oldRaw},
+				},
+			})
+
+			if tt.wantErr == "" {
+				if !response.Allowed {
+					t.Fatalf("expected parent change to be allowed, got %#v", response.Result)
+				}
+				return
+			}
+			if response.Allowed || response.Result == nil || !strings.Contains(response.Result.Message, tt.wantErr) {
+				t.Fatalf("expected parent change to be rejected with %q, got %#v", tt.wantErr, response)
 			}
 		})
 	}
@@ -744,6 +824,18 @@ func TestAdmitNamespaceQueuesRejectsInvalidResources(t *testing.T) {
 func closedNamespaceQueue(namespace, name string) *schedulingv1beta1.NamespaceQueue {
 	namespaceQueue := newNamespaceQueue(namespace, name, "cluster/research")
 	namespaceQueue.Status.State = schedulingv1beta1.QueueStateClosed
+	return namespaceQueue
+}
+
+func openNamespaceQueue(namespace, name string) *schedulingv1beta1.NamespaceQueue {
+	namespaceQueue := newNamespaceQueue(namespace, name, "cluster/research")
+	namespaceQueue.Status.State = schedulingv1beta1.QueueStateOpen
+	return namespaceQueue
+}
+
+func runningNamespaceQueue(namespace, name string) *schedulingv1beta1.NamespaceQueue {
+	namespaceQueue := openNamespaceQueue(namespace, name)
+	namespaceQueue.Status.Running = 1
 	return namespaceQueue
 }
 
