@@ -736,6 +736,18 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 			Syncs:               1,
 			ExpectGeneratedPVCs: 2,
 		},
+		{
+			Name:                "name and claim both set, missing PVC is created under that name",
+			Volumes:             []v1alpha1.VolumeSpec{{MountPath: "/data", VolumeClaimName: missingPVCName, VolumeClaim: generatedVolume.VolumeClaim}},
+			Syncs:               1,
+			ExpectGeneratedPVCs: 1,
+		},
+		{
+			Name:          "name and claim both set, existing PVC is used as is",
+			Volumes:       []v1alpha1.VolumeSpec{{MountPath: "/data", VolumeClaimName: userPVCName, VolumeClaim: generatedVolume.VolumeClaim}},
+			UserPVCExists: true,
+			Syncs:         1,
+		},
 	}
 
 	for _, testcase := range testcases {

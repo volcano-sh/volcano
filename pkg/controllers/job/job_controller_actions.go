@@ -816,8 +816,13 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 		job = newJob
 	}
 
-	// Ensure every PVC exists. Volumes with a VolumeClaim are owned by the job
-	// and are created here; other PVCs must be created by the user.
+	// Ensure every PVC exists. If a PVC is missing, it is created here when the
+	// volume has a VolumeClaim; otherwise the user must create it.
+	//
+	// Every volume with a VolumeClaim also has a VolumeClaimName by now, so a
+	// name set by the user cannot be told apart from a generated one. If the
+	// user set both (the webhook only rejects that on create), an existing PVC
+	// with that name is used as is, and a missing one is created from VolumeClaim.
 	for _, volume := range job.Spec.Volumes {
 		vcName := volume.VolumeClaimName
 		exist, err := cc.checkPVCExist(job, vcName)
