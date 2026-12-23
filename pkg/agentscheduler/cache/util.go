@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"fmt"
 	"strconv"
 	"time"
 
@@ -52,18 +53,51 @@ type RequeueOptions struct {
 }
 
 type schedulerOptions struct {
-	clock                             clock.WithTicker
-	podInitialBackoffSeconds          int64
-	podMaxBackoffSeconds              int64
-	podMaxInUnschedulablePodsDuration time.Duration
+	clock clock.WithTicker
 }
 
-// TODO: these default values can be overwritten by config file or command line args
 var defaultSchedulerOptions = schedulerOptions{
-	clock:                             clock.RealClock{},
-	podInitialBackoffSeconds:          int64(k8sschedulingqueue.DefaultPodInitialBackoffDuration.Seconds()),
-	podMaxBackoffSeconds:              int64(k8sschedulingqueue.DefaultPodMaxBackoffDuration.Seconds()),
-	podMaxInUnschedulablePodsDuration: k8sschedulingqueue.DefaultPodMaxInUnschedulablePodsDuration,
+	clock: clock.RealClock{},
+}
+
+type SchedulingQueueConfig struct {
+	PodInitialBackoffSeconds          int64         `yaml:"podInitialBackoffSeconds"`
+	PodMaxBackoffSeconds              int64         `yaml:"podMaxBackoffSeconds"`
+	PodMaxInUnschedulablePodsDuration time.Duration `yaml:"podMaxInUnschedulablePodsDuration"`
+}
+
+func DefaultSchedulingQueueConfig() SchedulingQueueConfig {
+	return SchedulingQueueConfig{
+		PodInitialBackoffSeconds:          int64(k8sschedulingqueue.DefaultPodInitialBackoffDuration.Seconds()),
+		PodMaxBackoffSeconds:              int64(k8sschedulingqueue.DefaultPodMaxBackoffDuration.Seconds()),
+		PodMaxInUnschedulablePodsDuration: k8sschedulingqueue.DefaultPodMaxInUnschedulablePodsDuration,
+	}
+}
+
+func (c *SchedulingQueueConfig) SetDefaults() {
+	d := DefaultSchedulingQueueConfig()
+	if c.PodInitialBackoffSeconds == 0 {
+		c.PodInitialBackoffSeconds = d.PodInitialBackoffSeconds
+	}
+	if c.PodMaxBackoffSeconds == 0 {
+		c.PodMaxBackoffSeconds = d.PodMaxBackoffSeconds
+	}
+	if c.PodMaxInUnschedulablePodsDuration == 0 {
+		c.PodMaxInUnschedulablePodsDuration = d.PodMaxInUnschedulablePodsDuration
+	}
+}
+
+func (c SchedulingQueueConfig) Validate() error {
+	if c.PodInitialBackoffSeconds <= 0 {
+		return fmt.Errorf("podInitialBackoffSeconds must be greater than 0")
+	}
+	if c.PodMaxBackoffSeconds < c.PodInitialBackoffSeconds {
+		return fmt.Errorf("podMaxBackoffSeconds must be greater than or equal to podInitialBackoffSeconds")
+	}
+	if c.PodMaxInUnschedulablePodsDuration <= 0 {
+		return fmt.Errorf("podMaxInUnschedulablePodsDuration must be greater than 0")
+	}
+	return nil
 }
 
 // SetPodSchedulingPriority sets the scheduling priority for a pod (in-memory only, not persisted)
