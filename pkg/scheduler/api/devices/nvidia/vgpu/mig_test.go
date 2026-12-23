@@ -111,9 +111,42 @@ func TestFindMatch(t *testing.T) {
 			wantMem:  0,
 		},
 		{
-			name:       "No matching MIG template in geometry",
+			// The usage list holds only the profiles in use: 2g.20gb has no
+			// entry, so its one instance is free.
+			name:       "Profile absent from usage is free",
 			uuid:       "gpu-0002",
 			requestMem: 20,
+			usage: config.MigInUse{
+				Index: 0,
+				UsageList: config.MIGS{
+					{
+						Name:      "1g.10gb",
+						Memory:    10,
+						InUse:     false,
+						UsedIndex: []int{},
+					},
+				},
+			},
+			allowedGeometries: []config.Geometry{
+				{
+					Group: "default",
+					Instances: []config.MigTemplate{
+						{
+							Name:   "2g.20gb",
+							Memory: 20,
+							Count:  1,
+						},
+					},
+				},
+			},
+			wantFit:  true,
+			wantUUID: "gpu-0002[default-0]",
+			wantMem:  20,
+		},
+		{
+			name:       "No MIG template in the group is large enough",
+			uuid:       "gpu-0002",
+			requestMem: 30,
 			usage: config.MigInUse{
 				Index: 0,
 				UsageList: config.MIGS{
