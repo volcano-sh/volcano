@@ -17,6 +17,7 @@ limitations under the License.
 package gangreclaim
 
 import (
+	"iter"
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
@@ -172,15 +173,15 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, job, gr.maxDomains)
 	return utils.PlaceGangInDomains(ssn, stmt, queue, job, domains, jobNeed,
-		utils.ReasonGangReclaim, gr.enablePredicateErrorCache, func(domain string) []*utils.Bundle {
+		utils.ReasonGangReclaim, gr.enablePredicateErrorCache, func(domain string) iter.Seq[*utils.Bundle] {
 			return gr.selectDomainBundles(ssn, queueLessFn(ssn, job.Queue), job, pending, jobNeed, domain)
 		})
 }
 
-func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l, r *api.QueueInfo) bool, reclaimerJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) []*utils.Bundle {
+func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l, r *api.QueueInfo) bool, reclaimerJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) iter.Seq[*utils.Bundle] {
 	domainNodes := ssn.RealNodesList[domain]
 	if len(domainNodes) == 0 || len(pendingTasks) == 0 {
-		return nil
+		return slices.Values([]*utils.Bundle{})
 	}
 
 	candidatesByJob := map[api.JobID][]*api.TaskInfo{}
@@ -214,9 +215,6 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	for jobID, tasks := range candidatesByJob {
 		victimJob := ssn.Jobs[jobID]
 		bundles = append(bundles, utils.CreateJobBundles(victimJob, tasks)...)
-	}
-	if len(bundles) == 0 {
-		return nil
 	}
 	utils.SortBundlesForReclaim(bundles, jobNeed, gr.victimOrderPolicy, lessQueueFn, ssn.Queues, ssn.JobOrderCompareFn)
 

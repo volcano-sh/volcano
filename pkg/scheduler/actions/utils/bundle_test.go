@@ -19,6 +19,7 @@ package utils
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -88,7 +89,7 @@ func TestCreateJobBundlesPendingBestEffort(t *testing.T) {
 				local = append(local, task)
 			}
 			require.True(t, job.IsReady())
-			bundles := FilterVictimBundles(CreateJobBundles(job, local), false, func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks })
+			bundles := slices.Collect(FilterVictimBundles(CreateJobBundles(job, local), false, func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks }))
 			victims := FlattenBundles(bundles)
 			assert.Len(t, victims, tc.wantSafe)
 			for _, task := range victims {
@@ -112,7 +113,7 @@ func TestFilterVictimBundlesEmptyVoteRetriesFirstCandidate(t *testing.T) {
 	for _, bundles := range [][]*Bundle{{allowed, protected}, {protected, allowed}} {
 		t.Run(string(bundles[0].Tasks[0].UID)+" first", func(t *testing.T) {
 			filter := ssn.VictimBundleFilter(&api.EvictionContext{Kind: api.EvictionKindGangReclaim})
-			assert.Equal(t, []*Bundle{allowed}, FilterVictimBundles(bundles, true, filter))
+			assert.Equal(t, []*Bundle{allowed}, slices.Collect(FilterVictimBundles(bundles, true, filter)))
 		})
 	}
 }
@@ -132,7 +133,7 @@ func TestFilterVictimBundlesRejectedWholes(t *testing.T) {
 		}
 		return nil
 	}
-	selected := FilterVictimBundles(bundles, true, filter)
+	selected := slices.Collect(FilterVictimBundles(bundles, true, filter))
 	assert.Equal(t, []*api.TaskInfo{safe}, FlattenBundles(selected))
 	assert.LessOrEqual(t, examined, 2*len(bundles))
 }
@@ -154,7 +155,7 @@ func TestFilterVictimBundlesReusesApprovedSuffix(t *testing.T) {
 		}
 		return allowed
 	}
-	selected := FilterVictimBundles(bundles, true, filter)
+	selected := slices.Collect(FilterVictimBundles(bundles, true, filter))
 	assert.Equal(t, bundles[2:], selected)
 	assert.Equal(t, 2, calls)
 	assert.Equal(t, 1001, examined)
@@ -164,13 +165,13 @@ func TestFilterVictimBundlesRetryReplacesInitialVote(t *testing.T) {
 	disabled := testBundle(BundleWhole, nil, "disabled", 1000, 1000)
 	first := testBundle(BundleSafe, nil, "first", 1000, 0)
 	second := testBundle(BundleSafe, nil, "second", 1000, 0)
-	selected := FilterVictimBundles([]*Bundle{disabled, first, second}, false, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+	selected := slices.Collect(FilterVictimBundles([]*Bundle{disabled, first, second}, false, func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		if tasks[0].UID == "disabled" {
 			return second.Tasks
 		}
 		// Once the first Safe can use the freed allowance, the second no longer fits.
 		return first.Tasks
-	})
+	}))
 	assert.Equal(t, first.Tasks, FlattenBundles(selected))
 }
 
@@ -181,9 +182,9 @@ func TestFilterVictimBundles_WholeAtomicAndSafeShrink(t *testing.T) {
 		b.Tasks = append(b.Tasks, &api.TaskInfo{UID: b.Tasks[0].UID + "-extra", Resreq: b.LocalRes.Clone()})
 		b.LocalRes = SumResreq(b.Tasks)
 	}
-	valid := FilterVictimBundles([]*Bundle{safe, whole}, true, func([]*api.TaskInfo) []*api.TaskInfo {
+	valid := slices.Collect(FilterVictimBundles([]*Bundle{safe, whole}, true, func([]*api.TaskInfo) []*api.TaskInfo {
 		return []*api.TaskInfo{safe.Tasks[0], whole.Tasks[0]}
-	})
+	}))
 	assert.Equal(t, safe.Tasks[:1], FlattenBundles(valid))
 	if assert.Len(t, valid, 1) {
 		assert.Equal(t, safe.Tasks[0].Resreq, valid[0].LocalRes)
@@ -194,8 +195,8 @@ func TestFilterVictimBundles_RespectsAllowWhole(t *testing.T) {
 	safe := testBundle(BundleSafe, nil, "s", 1000, 0)
 	whole := testBundle(BundleWhole, nil, "w", 2000, 3000)
 	approveAll := func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks }
-	assert.Equal(t, []*Bundle{safe}, FilterVictimBundles([]*Bundle{safe, whole}, false, approveAll))
-	assert.Equal(t, []*Bundle{safe, whole}, FilterVictimBundles([]*Bundle{safe, whole}, true, approveAll))
+	assert.Equal(t, []*Bundle{safe}, slices.Collect(FilterVictimBundles([]*Bundle{safe, whole}, false, approveAll)))
+	assert.Equal(t, []*Bundle{safe, whole}, slices.Collect(FilterVictimBundles([]*Bundle{safe, whole}, true, approveAll)))
 }
 
 func TestSortBundlesForPreempt_TypePriorityAndROI(t *testing.T) {

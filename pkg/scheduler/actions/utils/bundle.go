@@ -18,6 +18,7 @@ package utils
 
 import (
 	"cmp"
+	"iter"
 	"math"
 	"slices"
 	"sort"
@@ -241,51 +242,60 @@ func allApproved(tasks []*api.TaskInfo, vote map[api.TaskID]struct{}) bool {
 	return true
 }
 
-// FilterVictimBundles keeps plugin budgets cumulative at bundle granularity.
-func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.TaskInfo) []*api.TaskInfo) []*Bundle {
+// FilterVictimBundles votes on all candidates to choose a tier, then retries
+// as placement requests more bundles.
+func FilterVictimBundles(bundles []*Bundle, allowWhole bool, filter func([]*api.TaskInfo) []*api.TaskInfo) iter.Seq[*Bundle] {
 	if len(bundles) == 0 {
-		return nil
+		return slices.Values(bundles)
 	}
 	candidates := FlattenBundles(bundles)
-	allowed := taskIDs(filter(candidates))
-	if len(allowed) == len(candidates) && allApproved(candidates, allowed) {
+	initial := taskIDs(filter(candidates))
+	if len(initial) == len(candidates) && allApproved(candidates, initial) {
 		if !allowWhole {
-			return slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
+			bundles = slices.DeleteFunc(bundles, func(b *Bundle) bool { return b.Type == BundleWhole })
 		}
-		return bundles
+		return slices.Values(bundles)
 	}
-	var prefix []*api.TaskInfo
-	var selected []*Bundle
-	// An empty vote on the full list can still admit a smaller request.
-	// Give the first bundle the same retry as subsequent bundles.
-	retry := len(allowed) == 0 && len(bundles) > 1
-	for _, b := range bundles {
-		if !allowWhole && b.Type == BundleWhole {
-			retry = true
-			continue
-		}
-		if !allApproved(b.Tasks, allowed) {
-			vote := allowed
-			if retry {
-				vote = taskIDs(filter(append(prefix, b.Tasks...)))
-				if !allApproved(prefix, vote) {
-					continue
-				}
-			}
-			b = approvedBundle(b, vote)
-			retry = true
-			if b == nil {
+	approved := func(yield func(*Bundle) bool) {
+		allowed := initial
+		var prefix []*api.TaskInfo
+		// An empty vote on the full list can still admit a smaller request.
+		// Give the first bundle the same retry as subsequent bundles.
+		retry := len(allowed) == 0 && len(bundles) > 1
+		for _, b := range bundles {
+			if !allowWhole && b.Type == BundleWhole {
+				retry = true
 				continue
 			}
-			// Keep the broader approval unless we actually spend new allowance.
 			if !allApproved(b.Tasks, allowed) {
-				allowed = vote
+				vote := allowed
+				if retry {
+					vote = taskIDs(filter(append(prefix, b.Tasks...)))
+					if !allApproved(prefix, vote) {
+						continue
+					}
+				}
+				b = approvedBundle(b, vote)
+				retry = true
+				if b == nil {
+					continue
+				}
+				// Keep the broader approval unless we actually spend new allowance.
+				if !allApproved(b.Tasks, allowed) {
+					allowed = vote
+				}
 			}
+			if !yield(b) {
+				return
+			}
+			prefix = append(prefix, b.Tasks...)
 		}
-		selected = append(selected, b)
-		prefix = append(prefix, b.Tasks...)
 	}
-	return selected
+	// shortcut: finish voting first until Statement.Discard restores Bound victims to their original status.
+	if slices.ContainsFunc(candidates, func(t *api.TaskInfo) bool { return t.Status == api.Bound }) {
+		return slices.Values(slices.Collect(approved))
+	}
+	return approved
 }
 
 // Whole bundles are atomic. A Safe bundle can shrink to its approved members.

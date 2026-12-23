@@ -119,7 +119,9 @@ The scheduler ranks bundles once per HyperNode. The first plugin call evaluates 
 
 After a drop or reduction, the planner can reclaim unused allowance by testing the retained prefix together with the next bundle that lacks full approval. It reuses a single vote while that vote covers both the prefix and the next bundle. Placement consumes each selected Safe bundle as a unit, even if the target needs only one of its tasks.
 
-The action adds bundles one by one and tracks cumulative resources to be released. When `(HyperNode currently available resources + cumulative released resources)` is enough to cover the preemptor job's total resource request, the action runs placement simulation with the current victim set.
+After the initial vote, the action requests approved bundles one at a time. Successful placement stops further filter retries. If the domain contains a `Bound` candidate, the planner finishes filtering before simulation because rolling back an eviction restores the task as `Running`.
+
+The action tracks cumulative resources to be released. When `(HyperNode currently available resources + cumulative released resources)` is enough to cover the preemptor job's total resource request, the action runs placement simulation with the current victim set.
 
 If simulation succeeds, the action determines placement nodes for the preemptor tasks in that HyperNode, then executes eviction and nomination in one transaction and returns success. If simulation fails, the action keeps selecting the next bundle and retries. If all bundles are exhausted without a successful simulation, the current HyperNode is considered invalid for eviction and the action moves to the next HyperNode.
 

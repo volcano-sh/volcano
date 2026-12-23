@@ -18,6 +18,7 @@ package gangpreempt
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -188,11 +189,11 @@ func TestSelectDomainVictims_RespectAllowWholeBundle(t *testing.T) {
 	jobNeed := utils.SumInitResreq(pending)
 
 	action.allowWholeBundle = false
-	victimsNoWhole := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victimsNoWhole := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victimsNoWhole, 0)
 
 	action.allowWholeBundle = true
-	victimsWhole := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victimsWhole := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victimsWhole, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victimsWhole[0].UID)
 }
@@ -251,7 +252,7 @@ func TestSelectDomainVictims_RespectVictimJobPreemptable(t *testing.T) {
 
 	pending := []*api.TaskInfo{preemptor}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 0)
 }
 
@@ -304,7 +305,7 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 
 	pending := []*api.TaskInfo{preemptor}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
 }
@@ -541,7 +542,7 @@ func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
 			action := New()
 			action.allowWholeBundle = tc.allowWholeBundle
 			pending := []*api.TaskInfo{preemptor}
-			bundles := action.selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+			bundles := slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1"))
 
 			got := []string{}
 			for _, task := range utils.FlattenBundles(bundles) {
@@ -639,7 +640,7 @@ func TestSelectDomainBundles_VictimOrder(t *testing.T) {
 				return candidates, 1
 			})
 			pending := []*api.TaskInfo{preemptor}
-			bundles := New().selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+			bundles := slices.Collect(New().selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1"))
 			var got []api.JobID
 			for _, bundle := range bundles {
 				got = append(got, bundle.Job.UID)

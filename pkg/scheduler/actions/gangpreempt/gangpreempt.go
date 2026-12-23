@@ -17,6 +17,7 @@ limitations under the License.
 package gangpreempt
 
 import (
+	"iter"
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
@@ -166,15 +167,15 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, preemptorJob, gp.maxDomains)
 	return utils.PlaceGangInDomains(ssn, stmt, queue, preemptorJob, domains, jobNeed,
-		utils.ReasonGangPreempt, gp.enablePredicateErrorCache, func(domain string) []*utils.Bundle {
+		utils.ReasonGangPreempt, gp.enablePredicateErrorCache, func(domain string) iter.Seq[*utils.Bundle] {
 			return gp.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, domain)
 		})
 }
 
-func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) []*utils.Bundle {
+func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) iter.Seq[*utils.Bundle] {
 	domainNodes := ssn.RealNodesList[domain]
 	if len(domainNodes) == 0 || len(pendingTasks) == 0 {
-		return nil
+		return slices.Values([]*utils.Bundle{})
 	}
 
 	candidatesByJob := map[api.JobID][]*api.TaskInfo{}
@@ -204,9 +205,6 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 	for jobID, tasks := range candidatesByJob {
 		victimJob := ssn.Jobs[jobID]
 		bundles = append(bundles, utils.CreateJobBundles(victimJob, tasks)...)
-	}
-	if len(bundles) == 0 {
-		return nil
 	}
 	utils.SortBundlesForPreempt(bundles, jobNeed, gp.victimOrderPolicy, ssn.JobOrderCompareFn)
 

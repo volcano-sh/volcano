@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"iter"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -37,7 +38,7 @@ const (
 // PlaceGangInDomains tries all domains without new evictions before asking
 // the action for ordered victim bundles. Stop at the first feasible prefix.
 func PlaceGangInDomains(ssn *framework.Session, stmt *framework.Statement, queue *api.QueueInfo, job *api.JobInfo,
-	domains []string, need *api.Resource, reason string, enablePredCache bool, selectBundles func(string) []*Bundle,
+	domains []string, need *api.Resource, reason string, enablePredCache bool, selectBundles func(string) iter.Seq[*Bundle],
 ) map[api.SubJobID]string {
 	tryPlacement := func(domain string, victims []*api.TaskInfo) (map[api.SubJobID]string, bool) {
 		hn := ssn.HyperNodes[domain]
@@ -74,13 +75,12 @@ func PlaceGangInDomains(ssn *framework.Session, stmt *framework.Statement, queue
 		if len(nodes) == 0 {
 			continue
 		}
-		bundles := selectBundles(domain)
-		if len(bundles) == 0 {
-			continue
-		}
-		available := SumIdleAndReleasing(nodes)
+		var available *api.Resource
 		var victims []*api.TaskInfo
-		for _, bundle := range bundles {
+		for bundle := range selectBundles(domain) {
+			if available == nil {
+				available = SumIdleAndReleasing(nodes)
+			}
 			victims = append(victims, bundle.Tasks...)
 			available.Add(bundle.LocalRes)
 			if !need.LessEqual(available, api.Zero) {

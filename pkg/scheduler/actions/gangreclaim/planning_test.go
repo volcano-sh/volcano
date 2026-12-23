@@ -173,7 +173,7 @@ func TestGangReclaimRetryKeepsPDBTier(t *testing.T) {
 			action.allowWholeBundle = false
 			bundles := action.selectDomainBundles(ssn, nil, target, []*api.TaskInfo{pending}, pending.Resreq, framework.ClusterTopHyperNode)
 			var got []api.JobID
-			for _, b := range bundles {
+			for b := range bundles {
 				got = append(got, b.Job.UID)
 			}
 			assert.Equal(t, tc.want, got)
@@ -227,27 +227,40 @@ func BenchmarkFilterVictimBundlesPDB(b *testing.B) {
 		pod := util.BuildPod("ns", name, "node", v1.PodRunning, api.BuildResourceList("1", "0"), name, labels, nil)
 		bundles = append(bundles, &actionutils.Bundle{Type: actionutils.BundleSafe, Tasks: []*api.TaskInfo{api.NewTaskInfo(pod)}})
 	}
-	for _, budget := range []int{len(bundles), len(bundles) / 2} {
-		b.Run(fmt.Sprintf("allowed=%d", budget), func(b *testing.B) {
+	for _, tc := range []struct {
+		budget, need int
+	}{
+		{len(bundles), len(bundles)},
+		{len(bundles) / 2, 1},
+		{len(bundles) / 2, len(bundles)},
+	} {
+		b.Run(fmt.Sprintf("allowed=%d/need=%d", tc.budget, tc.need), func(b *testing.B) {
 			fixture := &uthelper.TestCommonStruct{Plugins: map[string]framework.PluginBuilder{pdb.PluginName: pdb.New}}
 			ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{{Name: pdb.PluginName}}}}, nil)
 			defer fixture.Close()
 			require.NoError(b, ssn.InformerFactory().Policy().V1().PodDisruptionBudgets().Informer().GetStore().Add(&policyv1.PodDisruptionBudget{
 				ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: "ns"},
 				Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
-				Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: int32(budget)},
+				Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: int32(tc.budget)},
 			}))
 			ctx := &api.EvictionContext{Kind: api.EvictionKindGangReclaim}
 			scanned := 0
 			b.ReportAllocs()
 			for b.Loop() {
 				filter := ssn.VictimBundleFilter(ctx)
-				selected := actionutils.FilterVictimBundles(bundles, true, func(tasks []*api.TaskInfo) []*api.TaskInfo {
+				approved := actionutils.FilterVictimBundles(bundles, true, func(tasks []*api.TaskInfo) []*api.TaskInfo {
 					scanned += len(tasks)
 					return filter(tasks)
 				})
-				if len(selected) != budget {
-					b.Fatalf("selected %d tasks, want %d", len(selected), budget)
+				selected := 0
+				for range approved {
+					selected++
+					if selected == tc.need {
+						break
+					}
+				}
+				if want := min(tc.need, tc.budget); selected != want {
+					b.Fatalf("selected %d tasks, want %d", selected, want)
 				}
 			}
 			b.ReportMetric(float64(scanned)/float64(b.N), "tasks/op")

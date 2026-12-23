@@ -17,6 +17,7 @@ limitations under the License.
 package gangreclaim
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -194,7 +195,7 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	action.allowWholeBundle = true
 	pending := []*api.TaskInfo{reclaimer}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
 }
@@ -271,7 +272,7 @@ func TestSelectDomainVictims_ReclaimableParentBoundary(t *testing.T) {
 			action.allowWholeBundle = true
 			pending := []*api.TaskInfo{reclaimer}
 			jobNeed := utils.SumInitResreq(pending)
-			victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
+			victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1")))
 			if tc.wantVictim {
 				assert.Len(t, victims, 1)
 				assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
@@ -341,7 +342,7 @@ func TestSelectDomainVictims_RespectVictimJobPreemptable(t *testing.T) {
 	action.allowWholeBundle = true
 	pending := []*api.TaskInfo{reclaimer}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 0)
 }
 
@@ -399,7 +400,7 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 	action.allowWholeBundle = true
 	pending := []*api.TaskInfo{reclaimer}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
 }
