@@ -38,6 +38,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
+	bus "volcano.sh/apis/pkg/apis/bus/v1alpha1"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 
@@ -2290,5 +2291,108 @@ var _ = Describe("GangEvict Minimal Victims E2E Test", func() {
 
 		Consistently(func() []string { return evictedRoles(ctx, victim, before) }, 20*time.Second, 2*time.Second).
 			Should(Equal([]string{"r1", "r2"}))
+	})
+})
+
+var _ = Describe("Scheduler preemption retry budget E2E Test", func() {
+	var ctx *e2eutil.TestContext
+	var cmc *e2eutil.ConfigMapCase
+	BeforeEach(func() {
+		cmc = e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		Expect(cmc.ChangeBy(applySchedulerConfig(gangEvictConfig))).To(Succeed())
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{"retry-q"}, NodesNumLimit: 1, NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{"retry-q": deservedCPU(1)},
+			PriorityClasses:  map[string]int32{"retry-low": 10, "retry-high": 100},
+		})
+	})
+	AfterEach(func() {
+		if ctx != nil {
+			e2eutil.CleanupTestContext(ctx)
+		}
+		if cmc != nil {
+			Expect(cmc.UndoChanged()).To(Succeed())
+		}
+	})
+	It("scheduler preemptions preserve retries while an external deletion still restarts the Job", func() {
+		victim := e2eutil.CreateJob(ctx, &e2eutil.JobSpec{
+			Name:     "retry-victim",
+			Queue:    "retry-q",
+			Pri:      "retry-low",
+			Min:      1,
+			MaxRetry: 3,
+			Policies: []batchv1alpha1.LifecyclePolicy{{Event: bus.PodEvictedEvent, Action: bus.RestartJobAction}},
+			Tasks: []e2eutil.TaskSpec{{
+				Img:    e2eutil.DefaultNginxImage,
+				Req:    e2eutil.CPU1Mem1,
+				Min:    1,
+				Rep:    1,
+				Labels: map[string]string{schedulingv1beta1.PodPreemptable: "true"},
+			}},
+		})
+		for wave := 0; wave < 4; wave++ {
+			By(fmt.Sprintf("Preemption and recovery round %d of four", wave+1))
+			Expect(e2eutil.WaitTasksReady(ctx, victim, 1)).To(Succeed())
+			pods, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			var original *v1.Pod
+			for _, pod := range pods.Items {
+				if metav1.IsControlledBy(&pod, victim) && pod.DeletionTimestamp == nil && pod.Status.Phase == v1.PodRunning {
+					original = pod.DeepCopy()
+				}
+			}
+			Expect(original).NotTo(BeNil())
+			requester := createGangJob(ctx, fmt.Sprintf("retry-high-%d", wave), "retry-q", "retry-high", e2eutil.CPU1Mem1, 1, 1, false)
+			Expect(e2eutil.WaitTasksReady(ctx, requester, 1)).To(Succeed())
+			Eventually(func() (bool, error) {
+				events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+				if err != nil {
+					return false, err
+				}
+				for _, event := range events.Items {
+					if event.Reason == "Evict" && event.InvolvedObject.UID == original.UID {
+						return true, nil
+					}
+				}
+				return false, nil
+			}, 30*time.Second, time.Second).Should(BeTrue())
+			e2eutil.DeleteJob(ctx, requester)
+			Expect(e2eutil.WaitTasksReady(ctx, victim, 1)).To(Succeed())
+			Eventually(func() (bool, error) {
+				replacements, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+				if err != nil {
+					return false, err
+				}
+				for _, pod := range replacements.Items {
+					if metav1.IsControlledBy(&pod, victim) && pod.UID != original.UID && pod.DeletionTimestamp == nil && pod.Status.Phase == v1.PodRunning {
+						return true, nil
+					}
+				}
+				return false, nil
+			}, 60*time.Second, time.Second).Should(BeTrue())
+			Consistently(func(g Gomega) {
+				current, err := ctx.Vcclient.BatchV1alpha1().Jobs(ctx.Namespace).Get(context.TODO(), victim.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(current.Status.RetryCount).To(Equal(int32(0)))
+				g.Expect(current.Status.State.Phase).NotTo(Equal(batchv1alpha1.Failed))
+			}, 3*time.Second, time.Second).Should(Succeed())
+		}
+		By("Deleting an unmarked replacement externally must still honor RestartJob")
+		pods, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods.Items {
+			if metav1.IsControlledBy(&pod, victim) && pod.DeletionTimestamp == nil && pod.Status.Phase == v1.PodRunning {
+				Expect(pod.Annotations["volcano.sh/controller-out-of-sync"]).To(BeEmpty())
+				Expect(ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}})).To(Succeed())
+				break
+			}
+		}
+		Eventually(func() (int32, error) {
+			current, err := ctx.Vcclient.BatchV1alpha1().Jobs(ctx.Namespace).Get(context.TODO(), victim.Name, metav1.GetOptions{})
+			if err != nil {
+				return -1, err
+			}
+			return current.Status.RetryCount, nil
+		}, 60*time.Second, time.Second).Should(Equal(int32(1)))
 	})
 })
