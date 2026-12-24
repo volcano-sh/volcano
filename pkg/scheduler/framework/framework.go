@@ -28,6 +28,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 )
 
 // OpenSession start the session
@@ -37,6 +38,7 @@ func OpenSession(cache cache.Cache, tiers []conf.Tier, configurations []conf.Con
 	ssn.Tiers = tiers
 	ssn.Configurations = configurations
 	ssn.NodeMap = GenerateNodeMapAndSlice(ssn.Nodes)
+	ssn.KubeSnapshot = k8s.NewSnapshot(ssn.NodeMap)
 	ssn.PodLister = NewPodLister(ssn)
 
 	for _, tier := range tiers {
