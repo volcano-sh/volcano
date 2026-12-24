@@ -47,6 +47,13 @@ var buildPlanFn = BuildNominationPlanInDomain
 // re-simulation is needed because a victim on another node can still matter, for example by
 // freeing quota of the job's own queue.
 //
+// After a feasible plan is found, earlier selected bundles are reprieved in reverse
+// selection order when placement stays feasible without them. This covers redundant
+// bundles on the placed node itself, which the off-node pruning below cannot drop.
+// Reprieve is bounded to maxReprieveAttempts extra simulations, never retries the last
+// selected bundle (already proven necessary), and never reprieves a job's SAFE bundle
+// while its WHOLE bundle remains evicted.
+//
 // The result is minimal within the bundle order, not a global minimum over all victim
 // combinations.
 //
@@ -68,6 +75,7 @@ func SelectMinimalVictimsAndPlan(
 	available := domainIdle.Clone()
 	victims := make([]*api.TaskInfo, 0)
 	wholeBundleOf := map[api.TaskID]*Bundle{}
+	selected := make([]selectedBundle, 0, len(bundles))
 
 	addVictim := func(bundle *Bundle, task *api.TaskInfo) {
 		available.Add(task.Resreq)
@@ -86,6 +94,7 @@ func SelectMinimalVictimsAndPlan(
 			for _, task := range bundle.Tasks {
 				addVictim(bundle, task)
 			}
+			selected = append(selected, selectedBundle{bundle: bundle, tasks: bundle.Tasks})
 			continue
 		}
 
@@ -116,13 +125,13 @@ func SelectMinimalVictimsAndPlan(
 			plan, subJobHyperNodes, ok := buildPlanFn(ssn, queue, job, jobDomainHyperNode, attempt, reason, enablePredCache)
 			return attempt, plan, subJobHyperNodes, ok
 		}
-		attempt, plan, subJobHyperNodes, ok := simulatePrefix(len(bundle.Tasks))
+		_, plan, subJobHyperNodes, ok := simulatePrefix(len(bundle.Tasks))
 		if ok {
 			lo, hi := shortest, len(bundle.Tasks)
 			for lo < hi {
 				mid := lo + (hi-lo)/2
-				if a, p, h, placed := simulatePrefix(mid); placed {
-					hi, attempt, plan, subJobHyperNodes = mid, a, p, h
+				if _, p, h, placed := simulatePrefix(mid); placed {
+					hi, plan, subJobHyperNodes = mid, p, h
 				} else {
 					lo = mid + 1
 				}
@@ -132,6 +141,8 @@ func SelectMinimalVictimsAndPlan(
 					wholeBundleOf[task.UID] = bundle
 				}
 			}
+			groups := append(append([]selectedBundle(nil), selected...), selectedBundle{bundle: bundle, tasks: bundle.Tasks[:hi]})
+			attempt, plan, subJobHyperNodes := reprieveRedundantBundles(ssn, queue, job, jobDomainHyperNode, domainIdle, jobNeed, groups, plan, subJobHyperNodes, reason, enablePredCache)
 			plan, subJobHyperNodes = pruneVictimsOffPlacedNodes(ssn, queue, job, jobDomainHyperNode, attempt, wholeBundleOf, plan, subJobHyperNodes, reason, enablePredCache)
 			if err := stmt.RecoverOperations(plan); err == nil {
 				return subJobHyperNodes, true
@@ -142,6 +153,7 @@ func SelectMinimalVictimsAndPlan(
 		for _, task := range bundle.Tasks {
 			addVictim(bundle, task)
 		}
+		selected = append(selected, selectedBundle{bundle: bundle, tasks: bundle.Tasks})
 	}
 	return nil, false
 }
@@ -196,4 +208,85 @@ func pruneVictimsOffPlacedNodes(
 	klog.V(4).Infof("Job <%s/%s>: dropped %d victims on nodes the job is not placed on, evicting %d",
 		job.Namespace, job.Name, len(victims)-len(pruned), len(pruned))
 	return prunedPlan, prunedHyperNodes
+}
+
+// selectedBundle is a victim bundle (or the selected prefix of the boundary bundle)
+// together with the tasks of it included in the current attempt.
+type selectedBundle struct {
+	bundle *Bundle
+	tasks  []*api.TaskInfo
+}
+
+// maxReprieveAttempts bounds the extra simulations reprieve may run, so a long
+// victim list cannot turn selection into one simulation per bundle without limit.
+const maxReprieveAttempts = 8
+
+// reprieveRedundantBundles drops earlier selected bundles that turned out to be
+// unnecessary once later bundles made placement feasible, for example small bundles
+// on the same node as a later bundle that is sufficient on its own. Bundles are
+// tried in reverse selection order starting from the second last, since the last
+// selected bundle was already proven necessary, and a removal is kept only when
+// re-simulating placement without the bundle stays feasible.
+func reprieveRedundantBundles(
+	ssn *framework.Session,
+	queue *api.QueueInfo,
+	job *api.JobInfo,
+	jobDomainHyperNode *api.HyperNodeInfo,
+	domainIdle *api.Resource,
+	jobNeed *api.Resource,
+	selected []selectedBundle,
+	plan *framework.Statement,
+	subJobHyperNodes map[api.SubJobID]string,
+	reason string,
+	enablePredCache bool,
+) ([]*api.TaskInfo, *framework.Statement, map[api.SubJobID]string) {
+	current := append([]selectedBundle(nil), selected...)
+	attempts := 0
+	for i := len(current) - 2; i >= 0 && len(current) > 1 && attempts < maxReprieveAttempts; i-- {
+		// Reprieving a job's SAFE bundle while its WHOLE bundle stays evicted could
+		// leave the job below minAvailable, so keep such bundles together.
+		if current[i].bundle.Type == BundleSafe && hasWholeBundleOfSameJob(current, i) {
+			continue
+		}
+		candidate := make([]selectedBundle, 0, len(current)-1)
+		candidate = append(candidate, current[:i]...)
+		candidate = append(candidate, current[i+1:]...)
+		victims := flattenSelectedBundles(candidate)
+		available := domainIdle.Clone()
+		available.Add(SumResreq(victims))
+		if !jobNeed.LessEqual(available, api.Zero) {
+			continue
+		}
+		attempts++
+		candidatePlan, candidateHyperNodes, ok := buildPlanFn(ssn, queue, job, jobDomainHyperNode, victims, reason, enablePredCache)
+		if !ok {
+			continue
+		}
+		klog.V(4).Infof("Job <%s/%s>: reprieving redundant victim bundle of job <%s/%s>, evicting %d victims",
+			job.Namespace, job.Name, current[i].bundle.Job.Namespace, current[i].bundle.Job.Name, len(victims))
+		current = candidate
+		plan = candidatePlan
+		subJobHyperNodes = candidateHyperNodes
+	}
+	return flattenSelectedBundles(current), plan, subJobHyperNodes
+}
+
+func hasWholeBundleOfSameJob(selected []selectedBundle, i int) bool {
+	for j, group := range selected {
+		if j == i || group.bundle.Type != BundleWhole {
+			continue
+		}
+		if group.bundle.Job.UID == selected[i].bundle.Job.UID {
+			return true
+		}
+	}
+	return false
+}
+
+func flattenSelectedBundles(selected []selectedBundle) []*api.TaskInfo {
+	victims := make([]*api.TaskInfo, 0)
+	for _, group := range selected {
+		victims = append(victims, group.tasks...)
+	}
+	return victims
 }
