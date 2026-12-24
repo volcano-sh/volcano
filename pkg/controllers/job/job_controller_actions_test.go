@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,16 +29,21 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/batch/v1alpha1"
+	bus "volcano.sh/apis/pkg/apis/bus/v1alpha1"
 	schedulingapi "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	"volcano.sh/volcano/pkg/controllers/apis"
+	jobhelpers "volcano.sh/volcano/pkg/controllers/job/helpers"
 	"volcano.sh/volcano/pkg/controllers/job/state"
 	"volcano.sh/volcano/pkg/features"
 )
@@ -1994,5 +2000,119 @@ func TestIsDependsOnPodsReady(t *testing.T) {
 				t.Errorf("Case %d (%s): expected ready: %v, got: %v", i, tc.Name, tc.ExpectedReady, ready)
 			}
 		})
+	}
+}
+
+func TestSyncJobScaleDownMarksPodsOutOfSync(t *testing.T) {
+	namespace := "test"
+	job := &v1alpha1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "job1",
+			Namespace:       namespace,
+			ResourceVersion: "100",
+			UID:             "e7f18111-1cec-11ea-b688-fa163ec79500",
+		},
+		Spec: v1alpha1.JobSpec{
+			MinAvailable: 1,
+			Policies: []v1alpha1.LifecyclePolicy{
+				{Event: bus.PodEvictedEvent, Action: bus.RestartJobAction},
+			},
+			Tasks: []v1alpha1.TaskSpec{
+				{
+					Name:     "task1",
+					Replicas: 1,
+					Template: v1.PodTemplateSpec{
+						Spec: v1.PodSpec{
+							Containers: []v1.Container{{Name: "Containers"}},
+						},
+					},
+				},
+			},
+		},
+		Status: v1alpha1.JobStatus{
+			State: v1alpha1.JobState{Phase: v1alpha1.Running},
+		},
+	}
+	pg := &schedulingapi.PodGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "job1-e7f18111-1cec-11ea-b688-fa163ec79500",
+			Namespace: namespace,
+		},
+		Spec: schedulingapi.PodGroupSpec{
+			MinResources:  &v1.ResourceList{},
+			MinTaskMember: map[string]int32{},
+		},
+		Status: schedulingapi.PodGroupStatus{Phase: schedulingapi.PodGroupRunning},
+	}
+	// The Job was scaled down from 3 replicas to 1.
+	pods := map[string]*v1.Pod{
+		"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodRunning, nil),
+		"job1-task1-1": buildPod(namespace, "job1-task1-1", v1.PodRunning, nil),
+		"job1-task1-2": buildPod(namespace, "job1-task1-2", v1.PodRunning, nil),
+	}
+	jobInfo := &apis.JobInfo{
+		Namespace: namespace,
+		Name:      job.Name,
+		Job:       job,
+		Pods:      map[string]map[string]*v1.Pod{"task1": pods},
+	}
+
+	fakeController := newFakeController()
+	patches := gomonkey.ApplyMethod(reflect.TypeOf(fakeController), "GetQueueInfo", func(_ *jobcontroller, _ string) (*schedulingapi.Queue, error) {
+		return &schedulingapi.Queue{}, nil
+	})
+	defer patches.Reset()
+
+	kubeClient := fakeController.kubeClient.(*kubefake.Clientset)
+	// Record whether each Pod carried the out-of-sync annotation when it was
+	// deleted. The Pod informer's delete handler sees that last state.
+	var mu sync.Mutex
+	outOfSyncOnDelete := map[string]bool{}
+	kubeClient.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		name := action.(ktesting.DeleteAction).GetName()
+		obj, err := kubeClient.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), namespace, name)
+		if err != nil {
+			t.Errorf("failed to get pod %s from tracker: %v", name, err)
+			return false, nil, nil
+		}
+		mu.Lock()
+		outOfSyncOnDelete[name] = jobhelpers.IsOutOfSyncPod(obj.(*v1.Pod))
+		mu.Unlock()
+		return false, nil, nil
+	})
+
+	pg.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(testJobUID(job), v1alpha1.SchemeGroupVersion.WithKind("Job"))}
+	if err := fakeController.pgInformer.Informer().GetIndexer().Add(pg); err != nil {
+		t.Fatalf("failed to add PodGroup to informer: %v", err)
+	}
+	if _, err := fakeController.vcClient.SchedulingV1beta1().PodGroups(namespace).Create(context.TODO(), pg, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("failed to create PodGroup: %v", err)
+	}
+	for _, pod := range pods {
+		if _, err := kubeClient.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("failed to create pod %s: %v", pod.Name, err)
+		}
+	}
+	if _, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(context.TODO(), testJobUID(job), metav1.CreateOptions{}); err != nil {
+		t.Fatalf("failed to create job: %v", err)
+	}
+	if err := fakeController.cache.Add(job); err != nil {
+		t.Fatalf("failed to add job to cache: %v", err)
+	}
+
+	if err := fakeController.syncJob(jobInfo, nil); err != nil {
+		t.Fatalf("syncJob returned unexpected error: %v", err)
+	}
+
+	want := map[string]bool{"job1-task1-1": true, "job1-task1-2": true}
+	if !reflect.DeepEqual(outOfSyncOnDelete, want) {
+		t.Errorf("out-of-sync state of deleted pods: got %v, want %v", outOfSyncOnDelete, want)
+	}
+	kept, err := kubeClient.CoreV1().Pods(namespace).Get(context.TODO(), "job1-task1-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get retained pod: %v", err)
+	}
+	if jobhelpers.IsOutOfSyncPod(kept) {
+		t.Errorf("retained pod %s should not be marked out-of-sync", kept.Name)
 	}
 }
