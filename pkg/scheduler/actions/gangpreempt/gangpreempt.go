@@ -17,6 +17,7 @@ limitations under the License.
 package gangpreempt
 
 import (
+	"iter"
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
@@ -46,14 +47,17 @@ type Action struct {
 	maxDomains int
 	// allowWholeBundle permits selecting whole-job victim bundles when true.
 	allowWholeBundle bool
+	// victimOrderPolicy controls whether safe bundles or lower-priority workloads are considered first.
+	victimOrderPolicy utils.VictimOrderPolicy
 	// configured flag for predicate error cache
 	enablePredicateErrorCache bool
 }
 
 func New() *Action {
 	return &Action{
-		maxDomains:       defaultMaxDomains,
-		allowWholeBundle: defaultWholeBundleOn,
+		maxDomains:        defaultMaxDomains,
+		allowWholeBundle:  defaultWholeBundleOn,
+		victimOrderPolicy: utils.VictimOrderSafeFirst,
 	}
 }
 
@@ -64,6 +68,9 @@ func (gp *Action) Name() string {
 func (gp *Action) Initialize() {}
 
 func (gp *Action) parseArguments(ssn *framework.Session) {
+	// Actions are reused across sessions. A removed setting must revert to its default.
+	gp.maxDomains = defaultMaxDomains
+	gp.allowWholeBundle = defaultWholeBundleOn
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, gp.Name())
 	arguments.GetInt(&gp.maxDomains, MaxDomainsKey)
 	if gp.maxDomains <= 0 {
@@ -72,6 +79,7 @@ func (gp *Action) parseArguments(ssn *framework.Session) {
 		gp.maxDomains = defaultMaxDomains
 	}
 	arguments.GetBool(&gp.allowWholeBundle, AllowWholeBundleKey)
+	gp.victimOrderPolicy = utils.VictimOrderFromArguments(arguments, gp.Name())
 
 	// Honor allocate's predicateErrorCacheEnable for the per-sub-job simulation, defaulting to
 	// enabled when allocate is not configured.
@@ -158,76 +166,16 @@ func (gp *Action) preemptJobInDomains(ssn *framework.Session, stmt *framework.St
 	}
 	jobNeed := utils.SumInitResreq(pending)
 	domains := utils.GetCandidateDomains(ssn, preemptorJob, gp.maxDomains)
-	for _, domain := range domains {
-		domainNodes := ssn.RealNodesList[domain]
-		if len(domainNodes) == 0 {
-			continue
-		}
-		domainIdle := utils.SumIdleAndReleasing(domainNodes)
-		if !jobNeed.LessEqual(domainIdle, api.Zero) {
-			continue
-		}
-		jobHN := ssn.HyperNodes[domain]
-		if jobHN == nil {
-			jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
-		}
-
-		plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, nil, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
-		if ok {
-			placement := framework.NewStatement(ssn)
-			if err := placement.RecoverOperations(plan); err != nil {
-				placement.Discard()
-				return nil
-			}
-			stmt.Merge(placement)
-			return subJobHyperNodes
-		}
-	}
-
-	// Only select new victims after every candidate domain has failed to place
-	// the job using resources already idle or releasing in this session.
-	for _, domain := range domains {
-		domainNodes := ssn.RealNodesList[domain]
-		if len(domainNodes) == 0 {
-			continue
-		}
-		domainBundles := gp.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, domain)
-		if len(domainBundles) == 0 {
-			continue
-		}
-		domainIdle := utils.SumIdleAndReleasing(domainNodes)
-		selectedVictims := make([]*api.TaskInfo, 0)
-		for _, bundle := range domainBundles {
-			selectedVictims = append(selectedVictims, bundle.Tasks...)
-			available := domainIdle.Clone()
-			available.Add(utils.SumResreq(selectedVictims))
-			if !jobNeed.LessEqual(available, api.Zero) {
-				continue
-			}
-
-			attemptVictims := append([]*api.TaskInfo(nil), selectedVictims...)
-
-			jobHN := ssn.HyperNodes[domain]
-			if jobHN == nil {
-				jobHN = ssn.HyperNodes[framework.ClusterTopHyperNode]
-			}
-			plan, subJobHyperNodes, ok := utils.BuildNominationPlanInDomain(ssn, queue, preemptorJob, jobHN, attemptVictims, utils.ReasonGangPreempt, gp.enablePredicateErrorCache)
-			if !ok {
-				continue
-			}
-			if err := stmt.RecoverOperations(plan); err != nil {
-				continue
-			}
-			return subJobHyperNodes
-		}
-	}
-	return nil
+	return utils.PlaceGangInDomains(ssn, stmt, queue, preemptorJob, domains, jobNeed,
+		utils.ReasonGangPreempt, gp.enablePredicateErrorCache, func(domain string) iter.Seq[*utils.Bundle] {
+			return gp.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, domain)
+		})
 }
 
-func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) []*utils.Bundle {
+func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.JobInfo, pendingTasks []*api.TaskInfo, jobNeed *api.Resource, domain string) iter.Seq[*utils.Bundle] {
 	domainNodes := ssn.RealNodesList[domain]
 	if len(domainNodes) == 0 || len(pendingTasks) == 0 {
-		return nil
+		return slices.Values([]*utils.Bundle{})
 	}
 
 	candidatesByJob := map[api.JobID][]*api.TaskInfo{}
@@ -258,42 +206,12 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		victimJob := ssn.Jobs[jobID]
 		bundles = append(bundles, utils.CreateJobBundles(victimJob, tasks)...)
 	}
-	if len(bundles) == 0 {
-		return nil
-	}
-	utils.SortBundlesForPreempt(bundles, jobNeed, func(l, r *api.JobInfo) bool {
-		// Reverse plugin order without the creation-time/UID fallback.
-		return ssn.JobOrderCompareFn(l, r) > 0
-	})
+	utils.SortBundlesForPreempt(bundles, jobNeed, gp.victimOrderPolicy, ssn.JobOrderCompareFn)
 
 	evictCtx := &api.EvictionContext{
 		Kind:      api.EvictionKindGangPreempt,
 		Job:       preemptorJob,
 		HyperNode: domain,
 	}
-	orderedCandidates := utils.FlattenBundles(bundles)
-	allowed := ssn.UnifiedEvictable(evictCtx, orderedCandidates)
-	if len(allowed) == 0 {
-		return nil
-	}
-	allowedSet := make(map[api.TaskID]struct{}, len(allowed))
-	for _, t := range allowed {
-		allowedSet[t.UID] = struct{}{}
-	}
-	valid := utils.ApplyAllowedTasks(bundles, allowedSet)
-	if len(valid) == 0 {
-		return nil
-	}
-	utils.SortBundlesForPreempt(valid, jobNeed, func(l, r *api.JobInfo) bool {
-		// Reverse plugin order without the creation-time/UID fallback.
-		return ssn.JobOrderCompareFn(l, r) > 0
-	})
-	selected := make([]*utils.Bundle, 0, len(valid))
-	for _, bundle := range valid {
-		if bundle.Type == utils.BundleWhole && !gp.allowWholeBundle {
-			continue
-		}
-		selected = append(selected, bundle)
-	}
-	return selected
+	return utils.FilterVictimBundles(bundles, gp.allowWholeBundle, ssn.VictimBundleFilter(evictCtx))
 }

@@ -18,6 +18,7 @@ package gangpreempt
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -79,8 +80,9 @@ func TestParseArguments(t *testing.T) {
 			{
 				Name: "gangpreempt",
 				Arguments: map[string]interface{}{
-					MaxDomainsKey:       3,
-					AllowWholeBundleKey: false,
+					MaxDomainsKey:              3,
+					AllowWholeBundleKey:        false,
+					utils.VictimOrderPolicyKey: string(utils.VictimOrderPriorityFirst),
 				},
 			},
 		},
@@ -89,6 +91,12 @@ func TestParseArguments(t *testing.T) {
 	action.parseArguments(ssn)
 	assert.Equal(t, 3, action.maxDomains)
 	assert.False(t, action.allowWholeBundle)
+	assert.Equal(t, utils.VictimOrderPriorityFirst, action.victimOrderPolicy)
+
+	action.parseArguments(&framework.Session{})
+	assert.Equal(t, defaultMaxDomains, action.maxDomains)
+	assert.Equal(t, defaultWholeBundleOn, action.allowWholeBundle)
+	assert.Equal(t, utils.VictimOrderSafeFirst, action.victimOrderPolicy)
 }
 
 func TestParseArguments_InvalidMaxDomainsFallsBackToDefault(t *testing.T) {
@@ -116,6 +124,22 @@ func TestParseArguments_InvalidMaxDomainsFallsBackToDefault(t *testing.T) {
 			assert.Equal(t, defaultMaxDomains, action.maxDomains)
 		})
 	}
+}
+
+func TestParseArguments_InvalidVictimOrderPolicyFallsBackToDefault(t *testing.T) {
+	ssn := &framework.Session{
+		Configurations: []conf.Configuration{
+			{
+				Name: "gangpreempt",
+				Arguments: map[string]interface{}{
+					utils.VictimOrderPolicyKey: "invalid",
+				},
+			},
+		},
+	}
+	action := New()
+	action.parseArguments(ssn)
+	assert.Equal(t, utils.VictimOrderSafeFirst, action.victimOrderPolicy)
 }
 
 func TestSelectDomainVictims_RespectAllowWholeBundle(t *testing.T) {
@@ -165,11 +189,11 @@ func TestSelectDomainVictims_RespectAllowWholeBundle(t *testing.T) {
 	jobNeed := utils.SumInitResreq(pending)
 
 	action.allowWholeBundle = false
-	victimsNoWhole := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victimsNoWhole := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victimsNoWhole, 0)
 
 	action.allowWholeBundle = true
-	victimsWhole := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victimsWhole := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victimsWhole, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victimsWhole[0].UID)
 }
@@ -228,7 +252,7 @@ func TestSelectDomainVictims_RespectVictimJobPreemptable(t *testing.T) {
 
 	pending := []*api.TaskInfo{preemptor}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 0)
 }
 
@@ -281,7 +305,7 @@ func TestSelectDomainVictims_AllowVictimJobWhenPreemptableUnset(t *testing.T) {
 
 	pending := []*api.TaskInfo{preemptor}
 	jobNeed := utils.SumInitResreq(pending)
-	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	victims := utils.FlattenBundles(slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1")))
 	assert.Len(t, victims, 1)
 	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
 }
@@ -518,7 +542,7 @@ func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
 			action := New()
 			action.allowWholeBundle = tc.allowWholeBundle
 			pending := []*api.TaskInfo{preemptor}
-			bundles := action.selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+			bundles := slices.Collect(action.selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1"))
 
 			got := []string{}
 			for _, task := range utils.FlattenBundles(bundles) {
@@ -616,7 +640,7 @@ func TestSelectDomainBundles_VictimOrder(t *testing.T) {
 				return candidates, 1
 			})
 			pending := []*api.TaskInfo{preemptor}
-			bundles := New().selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+			bundles := slices.Collect(New().selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1"))
 			var got []api.JobID
 			for _, bundle := range bundles {
 				got = append(got, bundle.Job.UID)
@@ -658,7 +682,7 @@ func testTask(jobID api.JobID, name, node string, status api.TaskStatus, priorit
 func boolPtr(v bool) *bool { return &v }
 
 func TestExecute_SequentialJobsReuseReleasing(t *testing.T) {
-	previousOpts := options.ServerOpts
+	previousOpts := options.Default()
 	options.ServerOpts = options.NewServerOption()
 	options.ServerOpts.MinNodesToFind = 1
 	t.Cleanup(func() { options.ServerOpts = previousOpts })
@@ -770,7 +794,7 @@ func TestExecute_SequentialJobsReuseReleasing(t *testing.T) {
 }
 
 func TestExecute_ZeroVictimCapacityFilter(t *testing.T) {
-	previousOpts := options.ServerOpts
+	previousOpts := options.Default()
 	options.ServerOpts = options.NewServerOption()
 	options.ServerOpts.MinNodesToFind = 1
 	t.Cleanup(func() { options.ServerOpts = previousOpts })

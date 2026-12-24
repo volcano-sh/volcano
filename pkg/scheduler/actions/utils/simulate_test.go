@@ -18,6 +18,8 @@ package utils
 
 import (
 	"errors"
+	"iter"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -331,6 +333,119 @@ func TestBuildNominationPlanInDomain_NoFeasibleNode(t *testing.T) {
 	plan, _, ok := BuildNominationPlanInDomain(ssn, nil, job, hn, nil, "test", true)
 	assert.False(t, ok)
 	assert.Nil(t, plan)
+}
+
+func TestPlaceGangInDomains_FilterRetries(t *testing.T) {
+	ensureServerOptsForTest()
+	for _, tc := range []struct {
+		name       string
+		firstPhase v1.PodPhase
+		needThird  bool
+		wantVotes  int
+	}{
+		{"first bundle suffices", v1.PodRunning, false, 1},
+		{"failed placement resumes filtering", v1.PodRunning, true, 2},
+		{"bound victim keeps its status during retries", v1.PodPending, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := api.BuildResourceList("1", "1Gi")
+			fixture := &uthelper.TestCommonStruct{
+				Plugins:   map[string]framework.PluginBuilder{gang.PluginName: gang.New},
+				Nodes:     []*v1.Node{util.BuildNode("node", api.BuildResourceList("3", "3Gi", api.ScalarResource{Name: "pods", Value: "3"}), nil)},
+				Queues:    []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+				PodGroups: []*schedulingv1beta1.PodGroup{util.BuildPodGroup("target", "ns", "q", 1, nil, schedulingv1beta1.PodGroupInqueue)},
+				Pods:      []*v1.Pod{util.BuildPod("ns", "target", "", v1.PodPending, one, "target", nil, nil)},
+			}
+			for _, name := range []string{"first", "blocked", "third"} {
+				fixture.PodGroups = append(fixture.PodGroups, util.BuildPodGroup(name, "ns", "q", 1, nil, schedulingv1beta1.PodGroupRunning))
+				phase := v1.PodRunning
+				if name == "first" {
+					phase = tc.firstPhase
+				}
+				fixture.Pods = append(fixture.Pods, util.BuildPod("ns", name, "node", phase, one, name, nil, nil))
+			}
+			ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: gang.PluginName, EnabledJobReady: ptr.To(true), EnabledJobPipelined: ptr.To(true), EnabledPredicate: ptr.To(true)},
+			}}}, nil)
+			defer fixture.Close()
+			target, third := ssn.Jobs["ns/target"], ssn.Jobs["ns/third"]
+			var bundles []*Bundle
+			for _, pod := range fixture.Pods[1:] {
+				job := ssn.Jobs[api.JobID("ns/"+pod.Name)]
+				bundles = append(bundles, CreateJobBundles(job, []*api.TaskInfo{job.Tasks[api.TaskID(pod.UID)].Clone()})...)
+			}
+			ssn.AddPredicateFn(gang.PluginName, func(_ *api.TaskInfo, _ *api.NodeInfo) error {
+				if tc.needThird && len(third.TaskStatusIndex[api.Releasing]) == 0 {
+					return errors.New("third pod conflicts with target")
+				}
+				return nil
+			})
+			votes := 0
+			filter := func(tasks []*api.TaskInfo) []*api.TaskInfo {
+				votes++
+				if votes == 1 {
+					require.Len(t, tasks, 3)
+					return tasks[:1]
+				}
+				require.Len(t, tasks, 2)
+				assert.Equal(t, api.GetTaskStatus(tasks[0].Pod), tasks[0].Status)
+				assert.Equal(t, third.UID, tasks[1].Job)
+				return tasks
+			}
+			stmt := framework.NewStatement(ssn)
+			defer stmt.Discard()
+			nominations := PlaceGangInDomains(ssn, stmt, ssn.Queues[target.Queue], target,
+				[]string{framework.ClusterTopHyperNode}, api.NewResource(one), ReasonGangPreempt, false,
+				func(string) iter.Seq[*Bundle] { return FilterVictimBundles(bundles, true, filter) })
+			require.NotEmpty(t, nominations)
+			assert.Equal(t, tc.wantVotes, votes)
+			assert.Equal(t, tc.needThird, len(third.TaskStatusIndex[api.Releasing]) > 0)
+		})
+	}
+}
+
+func TestPlaceGangInDomains_RollsBackFailedReplay(t *testing.T) {
+	ensureServerOptsForTest()
+	one := api.BuildResourceList("1", "1Gi")
+	fixture := &uthelper.TestCommonStruct{
+		Plugins: map[string]framework.PluginBuilder{gang.PluginName: gang.New},
+		Nodes:   []*v1.Node{util.BuildNode("node1", api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "2"}), nil)},
+		Queues:  []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+		PodGroups: []*schedulingv1beta1.PodGroup{
+			util.BuildPodGroup("victim", "ns", "q", 1, nil, schedulingv1beta1.PodGroupRunning),
+			util.BuildPodGroup("target", "ns", "q", 1, nil, schedulingv1beta1.PodGroupInqueue),
+		},
+		Pods: []*v1.Pod{
+			util.BuildPod("ns", "first", "node1", v1.PodRunning, one, "victim", nil, nil),
+			util.BuildPod("ns", "second", "node1", v1.PodRunning, one, "victim", nil, nil),
+			util.BuildPod("ns", "target", "", v1.PodPending, one, "target", nil, nil),
+		},
+	}
+	ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
+		{Name: gang.PluginName, EnabledJobReady: ptr.To(true), EnabledJobPipelined: ptr.To(true)},
+	}}}, nil)
+	t.Cleanup(fixture.Close)
+	target, victim := ssn.Jobs["ns/target"], ssn.Jobs["ns/victim"]
+	attempts := 0
+	ssn.AddEventHandler(&framework.EventHandler{AllocateFunc: func(event *framework.Event) {
+		if event.Task.Job != target.UID {
+			return
+		}
+		attempts++
+		if attempts == 2 { // Simulation succeeds, replay fails after the first eviction.
+			event.Err = errors.New("reservation unavailable")
+		}
+	}})
+	stmt := framework.NewStatement(ssn)
+	nominations := PlaceGangInDomains(ssn, stmt, ssn.Queues[target.Queue], target,
+		[]string{framework.ClusterTopHyperNode}, api.NewResource(one), ReasonGangPreempt, false, func(string) iter.Seq[*Bundle] {
+			return slices.Values(CreateJobBundles(victim, []*api.TaskInfo{victim.Tasks["ns-first"], victim.Tasks["ns-second"]}))
+		})
+	assert.Equal(t, 2, attempts)
+	assert.Empty(t, nominations)
+	assert.Empty(t, stmt.Operations())
+	assert.Len(t, victim.TaskStatusIndex[api.Running], 2)
+	assert.Len(t, target.TaskStatusIndex[api.Pending], 1)
 }
 
 func TestBuildNominationPlanInDomain_PlanOrRollback(t *testing.T) {
