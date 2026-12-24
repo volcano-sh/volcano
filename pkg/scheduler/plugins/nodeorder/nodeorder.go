@@ -237,7 +237,7 @@ func (pp *NodeOrderPlugin) OnSessionOpen(ssn *framework.Session) {
 	nodeMap := ssn.NodeMap
 	// Initialize k8s scheduling plugins
 	handle := k8s.NewFramework(nil,
-		k8s.WithSnapshotSharedLister(ssn.KubeSnapshot()),
+		k8s.WithSnapshotSharedLister(ssn.KubeSnapshot),
 		k8s.WithClientSet(ssn.KubeClient()),
 		k8s.WithInformerFactory(ssn.InformerFactory()),
 	)
