@@ -28,8 +28,11 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
@@ -698,6 +701,105 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateJobIOIfNotExistDoesNotLeakPVC(t *testing.T) {
+	namespace := "test"
+
+	t.Run("missing later PVC does not create earlier volumeClaim PVC", func(t *testing.T) {
+		fakeController := newFakeController()
+		job := &v1alpha1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "job-missing-pvc",
+				Namespace: namespace,
+			},
+			Spec: v1alpha1.JobSpec{
+				Volumes: []v1alpha1.VolumeSpec{
+					{
+						MountPath: "/data1",
+						VolumeClaim: &v1.PersistentVolumeClaimSpec{
+							AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+						},
+					},
+					{
+						MountPath:       "/data2",
+						VolumeClaimName: "missing-pvc",
+					},
+				},
+			},
+		}
+
+		updatedJob, err := fakeController.createJobIOIfNotExist(job)
+		expectedErr := "pvc missing-pvc is not found, the job will be in the Pending state until the PVC is created"
+		if err == nil || err.Error() != expectedErr {
+			t.Fatalf("expected error %q, got %v", expectedErr, err)
+		}
+
+		pvcList, listErr := fakeController.kubeClient.CoreV1().PersistentVolumeClaims(namespace).List(context.TODO(), metav1.ListOptions{})
+		if listErr != nil {
+			t.Fatalf("failed to list PVCs: %v", listErr)
+		}
+		if len(pvcList.Items) != 0 {
+			t.Fatalf("expected 0 PVCs created when a later volume PVC is missing, got %d", len(pvcList.Items))
+		}
+		if updatedJob.Spec.Volumes[0].VolumeClaimName != "" {
+			t.Fatalf("expected first volume VolumeClaimName to remain empty, got %q", updatedJob.Spec.Volumes[0].VolumeClaimName)
+		}
+	})
+
+	t.Run("partial createPVC failure persists earlier generated VolumeClaimName", func(t *testing.T) {
+		fakeController := newFakeController()
+		job := &v1alpha1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "job-partial-pvc",
+				Namespace: namespace,
+			},
+			Spec: v1alpha1.JobSpec{
+				Volumes: []v1alpha1.VolumeSpec{
+					{
+						MountPath: "/data1",
+						VolumeClaim: &v1.PersistentVolumeClaimSpec{
+							AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+						},
+					},
+					{
+						MountPath: "/data2",
+						VolumeClaim: &v1.PersistentVolumeClaimSpec{
+							AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+						},
+					},
+				},
+			},
+		}
+		if _, err := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(context.TODO(), job, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("failed to create fake job: %v", err)
+		}
+
+		createCalls := 0
+		fakeController.kubeClient.(*kubefake.Clientset).Fake.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			createCalls++
+			if createCalls == 2 {
+				return true, nil, errors.New("injected createPVC error")
+			}
+			return false, nil, nil
+		})
+
+		updatedJob, err := fakeController.createJobIOIfNotExist(job)
+		if err == nil || err.Error() != "injected createPVC error" {
+			t.Fatalf("expected injected createPVC error, got %v", err)
+		}
+
+		persistedJob, getErr := fakeController.vcClient.BatchV1alpha1().Jobs(namespace).Get(context.TODO(), job.Name, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatalf("failed to get persisted job: %v", getErr)
+		}
+		if persistedJob.Spec.Volumes[0].VolumeClaimName == "" {
+			t.Fatalf("expected first volume VolumeClaimName to be persisted on partial failure")
+		}
+		if updatedJob.Spec.Volumes[1].VolumeClaimName != "" {
+			t.Fatalf("expected failed second volume VolumeClaimName to remain empty, got %q", updatedJob.Spec.Volumes[1].VolumeClaimName)
+		}
+	})
 }
 
 func TestCreatePVCFunc(t *testing.T) {
