@@ -159,7 +159,7 @@ func (gs *GPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	res := map[string]float64{}
 	ids, ok := pod.Annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAnnotation(pod)
 		return res
 	}
 	podDev := DecodePodDevices(ids)
@@ -189,7 +189,7 @@ func (gs *GPUDevices) AddResource(pod *v1.Pod) {
 func (gs *GPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAnnotation(pod)
 		return
 	}
 	podDev := DecodePodDevices(ids)
@@ -216,7 +216,7 @@ func (gs *GPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 func (gs *GPUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAnnotation(pod)
 		return
 	}
 	podDev := DecodePodDevices(ids)
@@ -241,6 +241,15 @@ func (gs *GPUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
 			}
 		}
 	}
+}
+
+// logMissingAnnotation logs a missing vGPU annotation only for vGPU-requesting pods.
+func logMissingAnnotation(pod *v1.Pod) {
+	if pod == nil || !checkVGPUResourcesInPod(pod) {
+		return
+	}
+	klog.V(4).InfoS("Pod requests vGPU resources but has no assigned device annotation",
+		"pod", klog.KObj(pod), "annotation", AssignedIDsAnnotations)
 }
 
 // SubResource frees the gpu hold by the pod

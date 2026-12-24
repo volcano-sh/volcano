@@ -17,7 +17,9 @@ limitations under the License.
 package vgpu
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -25,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/klog/v2"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
@@ -268,5 +271,38 @@ func TestReleaseKeepsCommittedAnnotations(t *testing.T) {
 	got, _ := client.CoreV1().Pods("default").Get(context.Background(), "worker-0", metav1.GetOptions{})
 	if got.Annotations[AssignedIDsAnnotations] == "" {
 		t.Errorf("committed pod's vgpu-ids-new must be preserved on apiserver")
+	}
+}
+
+func TestLogMissingAnnotation(t *testing.T) {
+	var buf bytes.Buffer
+	klog.SetOutput(&buf)
+	klog.LogToStderr(false)
+	t.Cleanup(func() {
+		klog.SetOutput(os.Stderr)
+		klog.LogToStderr(true)
+	})
+
+	gs := &GPUDevices{
+		Device: map[int]*GPUDevice{
+			0: {
+				UUID:   "GPU-1234",
+				PodMap: map[string]*GPUUsage{},
+			},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:  types.UID("regular-pod"),
+			Name: "regular-pod",
+		},
+	}
+
+	gs.AddResource(pod)
+	gs.AddQueueResource(pod)
+	gs.addToPodMap(map[string]string{}, pod)
+
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log output for a non-vGPU pod, got %q", buf.String())
 	}
 }
