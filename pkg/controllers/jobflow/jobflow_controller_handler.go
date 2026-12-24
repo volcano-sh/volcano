@@ -17,6 +17,9 @@ limitations under the License.
 package jobflow
 
 import (
+	"slices"
+
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
@@ -116,4 +119,62 @@ func (jf *jobflowcontroller) updateJob(oldObj, newObj interface{}) {
 	}
 
 	jf.enqueueJobFlow(req)
+}
+
+// addJobTemplate queues the JobFlows that use the JobTemplate. They may have used up their
+// retries while it was missing or invalid, and nothing else would sync them again.
+func (jf *jobflowcontroller) addJobTemplate(obj interface{}) {
+	jobTemplate, ok := obj.(*jobflowv1alpha1.JobTemplate)
+	if !ok {
+		klog.Errorf("Failed to convert %v to jobTemplate", obj)
+		return
+	}
+
+	jobFlows, err := jf.jobFlowLister.JobFlows(jobTemplate.Namespace).List(labels.Everything())
+	if err != nil {
+		klog.Errorf("Failed to list JobFlows for JobTemplate %s/%s: %v", jobTemplate.Namespace, jobTemplate.Name, err)
+		return
+	}
+
+	for _, jobFlow := range jobFlows {
+		// Syncing a succeeded JobFlow would create its deleted jobs again.
+		if jobFlow.Status.State.Phase == jobflowv1alpha1.Succeed {
+			continue
+		}
+		if !slices.ContainsFunc(jobFlow.Spec.Flows, func(flow jobflowv1alpha1.Flow) bool {
+			return flow.Name == jobTemplate.Name
+		}) {
+			continue
+		}
+
+		req := apis.FlowRequest{
+			Namespace:   jobFlow.Namespace,
+			JobFlowName: jobFlow.Name,
+
+			Action: jobflowv1alpha1.SyncJobFlowAction,
+			Event:  jobflowv1alpha1.OutOfSyncEvent,
+		}
+		// Start the retries over. Otherwise a JobFlow whose JobTemplates are created one by
+		// one can run out of them, and report a failure, while it is making progress.
+		jf.queue.Forget(req)
+		jf.enqueueJobFlow(req)
+	}
+}
+
+func (jf *jobflowcontroller) updateJobTemplate(oldObj, newObj interface{}) {
+	oldJobTemplate, ok := oldObj.(*jobflowv1alpha1.JobTemplate)
+	if !ok {
+		klog.Errorf("Failed to convert %v to jobTemplate", oldObj)
+		return
+	}
+	newJobTemplate, ok := newObj.(*jobflowv1alpha1.JobTemplate)
+	if !ok {
+		klog.Errorf("Failed to convert %v to jobTemplate", newObj)
+		return
+	}
+
+	// The generation only changes with the spec, so this ignores status updates.
+	if newJobTemplate.Generation != oldJobTemplate.Generation {
+		jf.addJobTemplate(newJobTemplate)
+	}
 }
