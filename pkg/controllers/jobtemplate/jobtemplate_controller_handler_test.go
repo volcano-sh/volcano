@@ -99,7 +99,7 @@ func TestAddJob(t *testing.T) {
 			if testcase.ExpectValue != queueLen {
 				t.Errorf("case %d (%s): expected: %v, got %v ", i, testcase.Name, testcase.ExpectValue, queueLen)
 			}
-			if testcase.ExpectReq != nil {
+			if testcase.ExpectReq != nil && queueLen == testcase.ExpectValue {
 				if req, _ := fakeController.queue.Get(); req != *testcase.ExpectReq {
 					t.Errorf("case %d (%s): expected request: %v, got %v", i, testcase.Name, *testcase.ExpectReq, req)
 				}
