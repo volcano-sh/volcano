@@ -53,3 +53,25 @@ NamespaceQueue value while preserving all unrelated gates.
 {{- $configured -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+A reusable template to generate a Kubernetes liveness or readiness probe configuration.
+Defaults are defined in values.yaml under custom.*_liveness_probe and
+custom.*_readiness_probe. The given fields are rendered verbatim, so explicit
+zero values (e.g. initialDelaySeconds: 0) are preserved.
+Context MUST be a dict with:
+  "values" - the custom probe fields for that component/probe
+  "scheme" - HTTP or HTTPS
+  "port"   - the healthz port to probe
+Example call:
+{{ include "volcano.probe" (dict "values" .Values.custom.admission_liveness_probe "scheme" "HTTPS" "port" .Values.basic.healthz_port) }}
+*/}}
+{{- define "volcano.probe" -}}
+httpGet:
+  path: /healthz
+  port: {{ .port }}
+  scheme: {{ .scheme }}
+{{- with .values }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
