@@ -14,7 +14,6 @@ import (
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
-	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -24,24 +23,11 @@ func TestSessionKubeSnapshot(t *testing.T) {
 	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n1", resources, nil)))
 
 	ssn := OpenSession(schedulerCache, nil, nil)
-	assert.Nil(t, ssn.kubeSnapshot, "opening a session with no snapshot consumers should not build a snapshot")
+	first := ssn.KubeSnapshot
 	nodeInfo := ssn.NodeMap["n1"]
-
-	// Start two first callers together to exercise concurrent initialization.
-	start := make(chan struct{})
-	snapshots := make(chan *k8s.Snapshot, 2)
-	for range cap(snapshots) {
-		go func() {
-			<-start
-			snapshots <- ssn.KubeSnapshot()
-		}()
-	}
-	close(start)
-	first, second := <-snapshots, <-snapshots
 	CloseSession(ssn)
 
-	require.NotNil(t, first)
-	assert.Same(t, first, second)
+	require.NotNil(t, first, "OpenSession should initialize the snapshot even without plugins")
 	got, err := first.Get("n1")
 	require.NoError(t, err)
 	assert.Same(t, nodeInfo, got)
@@ -49,8 +35,7 @@ func TestSessionKubeSnapshot(t *testing.T) {
 	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n2", resources, nil)))
 	nextSession := OpenSession(schedulerCache, nil, nil)
 	defer CloseSession(nextSession)
-	assert.Nil(t, nextSession.kubeSnapshot)
-	nextSnapshot := nextSession.KubeSnapshot()
+	nextSnapshot := nextSession.KubeSnapshot
 	require.NotNil(t, nextSnapshot)
 	assert.NotSame(t, first, nextSnapshot)
 	_, err = nextSnapshot.Get("n2")
