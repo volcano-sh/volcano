@@ -831,3 +831,87 @@ func TestExecute_ZeroVictimCapacityFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestExecute_MinimizesVictimBundles(t *testing.T) {
+	previousOpts := options.ServerOpts
+	options.ServerOpts = options.NewServerOption()
+	options.ServerOpts.MinNodesToFind = 1
+	t.Cleanup(func() { options.ServerOpts = previousOpts })
+
+	// Four 1-GPU victim jobs sort ahead of one 8-GPU victim job, so greedy
+	// accumulation first selects all five bundles (12 GPUs) for an 8-GPU
+	// preemptor. Only the 8-GPU victim actually has to go: evicting the
+	// 1-GPU victims frees no node the preemptor can use, because each of
+	// their nodes stays occupied by a non-preemptable 7-GPU filler.
+	tests := []struct {
+		name            string
+		smallMinMembers int32 // 1 => WHOLE bundles, 0 => SAFE bundles
+	}{
+		{name: "whole bundles", smallMinMembers: 1},
+		{name: "safe bundles", smallMinMembers: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lowPriority, highPriority := int32(10), int32(100)
+			preemptable := map[string]string{v1beta1.PodPreemptable: "true"}
+			gpu := func(n string) v1.ResourceList {
+				return api.BuildResourceListWithGPU("1", "1Gi", n)
+			}
+			nodeResources := api.BuildResourceListWithGPU("16", "16Gi", "8", api.ScalarResource{Name: "pods", Value: "10"})
+
+			nodes := []*v1.Node{util.BuildNode("n-big", nodeResources, nil)}
+			pods := []*v1.Pod{
+				util.BuildPodWithPriority("ns", "z-big-0", "n-big", v1.PodRunning, gpu("8"), "z-big", preemptable, nil, &lowPriority),
+				util.BuildPodWithPriority("ns", "preemptor-0", "", v1.PodPending, gpu("8"), "preemptor", nil, nil, &highPriority),
+			}
+			bigPG := util.BuildPodGroupWithPrio("z-big", "ns", "q1", 1, nil, v1beta1.PodGroupRunning, "low")
+			bigPG.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+			podGroups := []*v1beta1.PodGroup{
+				bigPG,
+				util.BuildPodGroupWithPrio("preemptor", "ns", "q1", 1, nil, v1beta1.PodGroupInqueue, "high"),
+			}
+			for i := 0; i < 4; i++ {
+				node := fmt.Sprintf("n-small-%d", i)
+				small := fmt.Sprintf("a-small-%d", i)
+				filler := fmt.Sprintf("filler-%d", i)
+				nodes = append(nodes, util.BuildNode(node, nodeResources, nil))
+				pods = append(pods,
+					util.BuildPodWithPriority("ns", small+"-0", node, v1.PodRunning, gpu("1"), small, preemptable, nil, &lowPriority),
+					util.BuildPodWithPriority("ns", filler+"-0", node, v1.PodRunning, gpu("7"), filler, nil, nil, &highPriority),
+				)
+				smallPG := util.BuildPodGroupWithPrio(small, "ns", "q1", tc.smallMinMembers, nil, v1beta1.PodGroupRunning, "low")
+				smallPG.CreationTimestamp = metav1.NewTime(time.Unix(int64(2+i), 0))
+				podGroups = append(podGroups, smallPG,
+					util.BuildPodGroupWithPrio(filler, "ns", "q1", 1, nil, v1beta1.PodGroupRunning, "high"))
+			}
+
+			test := uthelper.TestCommonStruct{
+				Name: tc.name,
+				Plugins: map[string]framework.PluginBuilder{
+					gang.PluginName: gang.New, priority.PluginName: priority.New, predicates.PluginName: predicates.New,
+				},
+				Nodes:          nodes,
+				Pods:           pods,
+				Queues:         []*v1beta1.Queue{util.BuildQueue("q1", 1, nil)},
+				PriClass:       []*schedulingv1.PriorityClass{util.BuildPriorityClass("low", lowPriority), util.BuildPriorityClass("high", highPriority)},
+				PodGroups:      podGroups,
+				ExpectEvicted:  []string{"ns/z-big-0"},
+				ExpectEvictNum: 1,
+				ExpectPipeLined: map[string][]string{
+					"ns/preemptor": {"n-big"},
+				},
+			}
+			tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: priority.PluginName, EnabledJobOrder: boolPtr(true)},
+				{Name: gang.PluginName, EnabledJobOrder: boolPtr(true), EnabledJobReady: boolPtr(true), EnabledJobPipelined: boolPtr(true), EnabledJobStarving: boolPtr(true)},
+				{Name: predicates.PluginName, EnabledPredicate: boolPtr(true)},
+			}}}
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(0); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
