@@ -372,6 +372,27 @@ func countReadyTasksByRole(ctx *e2eutil.TestContext, job *batchv1alpha1.Job) map
 	return counts
 }
 
+// nodesOfRunningPods returns the set of nodes hosting the job's
+// Running/Succeeded pods.
+func nodesOfRunningPods(ctx *e2eutil.TestContext, job *batchv1alpha1.Job) sets.Set[string] {
+	pods, err := ctx.Kubeclient.CoreV1().Pods(job.Namespace).List(context.TODO(), metav1.ListOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	out := sets.New[string]()
+	for _, pod := range pods.Items {
+		if !metav1.IsControlledBy(&pod, job) {
+			continue
+		}
+		if pod.Status.Phase != v1.PodRunning && pod.Status.Phase != v1.PodSucceeded {
+			continue
+		}
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		out.Insert(pod.Spec.NodeName)
+	}
+	return out
+}
+
 // deservedCPU builds a ResourceList with just CPU (in cores) plus matching memory.
 func deservedCPU(cpuCores int64) v1.ResourceList {
 	return v1.ResourceList{
