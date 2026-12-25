@@ -77,6 +77,10 @@ data:
           deviceshare.SchedulePolicy: binpack  # scheduling policy. binpack / spread
 ```
 
+> **Required:** The `predicates` plugin must be enabled alongside `deviceshare`. `deviceshare` filters and scores nodes for vGPU requests, while the device allocation event handler in `predicates` reserves the selected device and writes the allocation annotations that the device plugin consumes (for example `volcano.sh/devices-to-allocate` and `volcano.sh/vgpu-ids-new`). With `deviceshare` alone, a Pod can be bound without a device assignment; the device plugin then fails to allocate it with errors such as `device request not found` or `cannot get valid pod`.
+
+If a vGPU Pod is bound but never starts because device allocation fails, check that `predicates` is present in the active `volcano-scheduler-configmap`, as shown in the example above. Keep both plugins enabled together.
+
 Check with:
 
 ```bash
