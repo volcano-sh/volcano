@@ -127,43 +127,62 @@ func newRollbackSession(t *testing.T, withBoundTask bool) (*framework.Session, *
 }
 
 func TestStatementRollbackRestoresTaskTopologyState(t *testing.T) {
-	t.Run("discard", func(t *testing.T) {
-		session, manager, tasks, node := newRollbackSession(t, false)
-		before := snapshotManager(manager)
-		statement := framework.NewStatement(session)
+	placements := []struct {
+		name  string
+		place func(*framework.Statement, *api.TaskInfo, *api.NodeInfo) error
+	}{
+		{
+			name: "allocate",
+			place: func(statement *framework.Statement, task *api.TaskInfo, node *api.NodeInfo) error {
+				return statement.Allocate(task, node)
+			},
+		},
+		{
+			name: "pipeline",
+			place: func(statement *framework.Statement, task *api.TaskInfo, node *api.NodeInfo) error {
+				return statement.Pipeline(task, node.Name, false)
+			},
+		},
+	}
+	for _, placement := range placements {
+		t.Run(placement.name+" discard", func(t *testing.T) {
+			session, manager, tasks, node := newRollbackSession(t, false)
+			before := snapshotManager(manager)
+			statement := framework.NewStatement(session)
 
-		for _, task := range tasks {
-			if err := statement.Allocate(task, node); err != nil {
-				t.Fatalf("allocate %s: %v", task.Name, err)
+			for _, task := range tasks {
+				if err := placement.place(statement, task, node); err != nil {
+					t.Fatalf("%s %s: %v", placement.name, task.Name, err)
+				}
 			}
-		}
-		if got := manager.nodeTaskSet[node.Name]["worker"]; got != len(tasks) {
-			t.Fatalf("bound worker count = %d, want %d", got, len(tasks))
-		}
+			if got := manager.nodeTaskSet[node.Name]["worker"]; got != len(tasks) {
+				t.Fatalf("placed worker count = %d, want %d", got, len(tasks))
+			}
 
-		statement.Discard()
-		if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
-			t.Fatalf("discard did not restore task-topology state\nbefore: %#v\nafter:  %#v", before, after)
-		}
+			statement.Discard()
+			if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
+				t.Fatalf("discard did not restore task-topology state\nbefore: %#v\nafter:  %#v", before, after)
+			}
 
-		statement.Discard()
-		if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
-			t.Fatalf("repeated discard changed task-topology state\nbefore: %#v\nafter:  %#v", before, after)
-		}
-	})
+			statement.Discard()
+			if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
+				t.Fatalf("repeated discard changed task-topology state\nbefore: %#v\nafter:  %#v", before, after)
+			}
+		})
 
-	t.Run("failed allocation", func(t *testing.T) {
-		session, manager, tasks, _ := newRollbackSession(t, false)
-		before := snapshotManager(manager)
+		t.Run("failed "+placement.name, func(t *testing.T) {
+			session, manager, tasks, _ := newRollbackSession(t, false)
+			before := snapshotManager(manager)
 
-		err := framework.NewStatement(session).Allocate(tasks[0], &api.NodeInfo{Name: "missing"})
-		if err == nil {
-			t.Fatal("allocate to missing node succeeded")
-		}
-		if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
-			t.Fatalf("failed allocation did not restore task-topology state\nbefore: %#v\nafter:  %#v", before, after)
-		}
-	})
+			err := placement.place(framework.NewStatement(session), tasks[0], &api.NodeInfo{Name: "missing"})
+			if err == nil {
+				t.Fatalf("%s to missing node succeeded", placement.name)
+			}
+			if after := snapshotManager(manager); !reflect.DeepEqual(before, after) {
+				t.Fatalf("failed %s did not restore task-topology state\nbefore: %#v\nafter:  %#v", placement.name, before, after)
+			}
+		})
+	}
 
 	t.Run("discard eviction", func(t *testing.T) {
 		session, manager, tasks, _ := newRollbackSession(t, true)
