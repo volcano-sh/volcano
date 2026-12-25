@@ -845,6 +845,35 @@ func (hni *HyperNodesInfo) rebuildAllCache(nodes []*corev1.Node) error {
 	})
 
 	all := sets.New(names...)
+	// Resolve every exact HyperNode membership claim before recursive cache
+	// construction. A recursive walk can otherwise let a nested, lower-priority
+	// parent claim a child before the globally preferred parent is visited.
+	claims := make(map[string]string)
+	for _, name := range names {
+		hn := hni.hyperNodes[name].HyperNode
+		if hn == nil {
+			continue
+		}
+		for _, member := range hn.Spec.Members {
+			if member.Type != topologyv1alpha1.MemberTypeHyperNode {
+				continue
+			}
+			child := hni.exactMatchMember(member.Selector)
+			if child == "" {
+				continue
+			}
+			winner, exists := claims[child]
+			if !exists || hyperNodeComesBefore(hn, hni.hyperNodes[winner].HyperNode) {
+				claims[child] = name
+			}
+		}
+	}
+	for child, parent := range claims {
+		if err := hni.addChild(parent, child); err != nil {
+			return err
+		}
+	}
+
 	processed := sets.New[string]()
 	ancestorsChain := sets.New[string]()
 	for _, name := range names {

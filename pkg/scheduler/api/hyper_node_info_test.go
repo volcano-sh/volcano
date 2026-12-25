@@ -498,6 +498,51 @@ func TestHyperNodesInfo_MultipleParentWinnerIsOrderIndependent(t *testing.T) {
 	}
 }
 
+func TestHyperNodesInfo_NestedMultipleParentWinnerIsOrderIndependent(t *testing.T) {
+	createdAt := func(day int) metav1.Time {
+		return metav1.NewTime(time.Date(2026, time.January, day, 0, 0, 0, 0, time.UTC))
+	}
+	makeTopology := func() []*topologyv1alpha1.HyperNode {
+		rack := BuildHyperNode("rack", 1, []MemberConfig{{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"}})
+		spineZ := BuildHyperNode("spine-z", 2, []MemberConfig{{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		spineA := BuildHyperNode("spine-a", 2, []MemberConfig{{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		root := BuildHyperNode("root", 3, []MemberConfig{{Name: "spine-z", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		rack.CreationTimestamp = createdAt(4)
+		spineA.CreationTimestamp = createdAt(2)
+		spineZ.CreationTimestamp = createdAt(3)
+		root.CreationTimestamp = createdAt(1)
+		return []*topologyv1alpha1.HyperNode{rack, spineZ, root, spineA}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		order []int
+	}{
+		{name: "nested parent arrives first", order: []int{0, 1, 2, 3}},
+		{name: "preferred parent arrives first", order: []int{3, 0, 1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := makeTopology()
+			factory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(factory.Core().V1().Nodes().Lister())
+			for _, index := range tc.order {
+				hni.hyperNodes[nodes[index].Name] = NewHyperNodeInfo(nodes[index])
+			}
+			assert.NoError(t, hni.rebuildAllCache(nil))
+			hni.setReady(true)
+
+			assert.True(t, hni.Ready())
+			assert.Equal(t, "spine-a", hni.hyperNodes["rack"].Parent)
+			assert.True(t, hni.hyperNodes["spine-a"].Children.Has("rack"))
+			assert.False(t, hni.hyperNodes["spine-z"].Children.Has("rack"))
+			assert.Equal(t, sets.New("node-a"), hni.realNodesSet["rack"])
+			assert.Equal(t, sets.New("node-a"), hni.realNodesSet["spine-a"])
+			assert.Empty(t, hni.realNodesSet["spine-z"])
+			assert.Empty(t, hni.realNodesSet["root"])
+		})
+	}
+}
+
 func TestHyperNodesInfo_GetRegexSelectorLeafHyperNodes(t *testing.T) {
 	exactSelector := "exact"
 	regexSelector := "regex"
