@@ -104,8 +104,11 @@ func (b *Bucket) TaskBound(task *api.TaskInfo) {
 	b.node[task.NodeName]++
 	b.boundTask++
 
-	delete(b.tasks, task.Pod.UID)
-	b.CalcResReq(task.Resreq, reqSub)
+	// A victim restored by a discarded eviction was never pending in the bucket.
+	if _, pending := b.tasks[task.Pod.UID]; pending {
+		delete(b.tasks, task.Pod.UID)
+		b.CalcResReq(task.Resreq, reqSub)
+	}
 }
 
 // TaskUnbound restores bucket state after task deallocation.
@@ -120,6 +123,10 @@ func (b *Bucket) TaskUnbound(task *api.TaskInfo) {
 		b.boundTask--
 	}
 
+	// An eviction victim is releasing, so only a rolled-back placement is pending again.
+	if task.Status != api.Pending {
+		return
+	}
 	b.tasks[task.Pod.UID] = task
 	b.CalcResReq(task.Resreq, reqAdd)
 }

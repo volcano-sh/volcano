@@ -201,3 +201,19 @@ func TestStatementRollbackRestoresTaskTopologyState(t *testing.T) {
 		}
 	})
 }
+
+func TestEvictionKeepsVictimOutOfPendingBucket(t *testing.T) {
+	session, manager, tasks, node := newRollbackSession(t, true)
+	victim := tasks[0]
+	bucket := manager.GetBucket(victim)
+	want := snapshotManager(manager)
+	want.buckets[bucket.index].boundTask--
+	delete(want.buckets[bucket.index].node, node.Name)
+	delete(want.nodeTaskSet, node.Name)
+
+	framework.NewStatement(session).Evict(victim, "test")
+
+	if got := snapshotManager(manager); !reflect.DeepEqual(want, got) {
+		t.Fatalf("eviction did not only release the victim's node\nwant: %#v\ngot:  %#v", want, got)
+	}
+}
