@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
@@ -72,26 +73,28 @@ func snapshotManager(jm *JobManager) managerState {
 	return state
 }
 
-func newRollbackSession(t *testing.T, withBoundTask bool) (*framework.Session, *JobManager, []*api.TaskInfo, *api.NodeInfo) {
+func buildWorker(name, nodeName string, phase v1.PodPhase) *v1.Pod {
+	pod := util.BuildPod("ns1", name, nodeName, phase, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
+	pod.Annotations[batchv1alpha1.TaskSpecKey] = "worker"
+	return pod
+}
+
+// openTopologySession opens a session for the job in podgroup pg1 and returns the
+// plugin, the job's manager and the job's tasks sorted by name.
+func openTopologySession(t *testing.T, annotations map[string]string, nodeNames []string, pods ...*v1.Pod) (*framework.Session, *taskTopologyPlugin, *JobManager, []*api.TaskInfo) {
 	t.Helper()
 
 	schedulerCache := cache.NewDefaultMockSchedulerCache("test-scheduler")
-	schedulerCache.AddOrUpdateNode(
-		util.BuildNode("n1", api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
-	)
-	for index, name := range []string{"worker-0", "worker-1"} {
-		nodeName := ""
-		phase := v1.PodPending
-		if withBoundTask && index == 0 {
-			nodeName = "n1"
-			phase = v1.PodRunning
-		}
-		pod := util.BuildPod("ns1", name, nodeName, phase, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
-		pod.Annotations[batchv1alpha1.TaskSpecKey] = "worker"
+	for _, nodeName := range nodeNames {
+		schedulerCache.AddOrUpdateNode(
+			util.BuildNode(nodeName, api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
+		)
+	}
+	for _, pod := range pods {
 		schedulerCache.AddPod(pod)
 	}
-	podGroup := util.BuildPodGroup("pg1", "ns1", "q1", 2, nil, v1beta1.PodGroupInqueue)
-	podGroup.Annotations = map[string]string{JobAffinityAnnotations: "worker"}
+	podGroup := util.BuildPodGroup("pg1", "ns1", "q1", 1, nil, v1beta1.PodGroupInqueue)
+	podGroup.Annotations = annotations
 	schedulerCache.AddPodGroupV1beta1(podGroup)
 	schedulerCache.AddQueueV1beta1(util.BuildQueue("q1", 1, nil))
 
@@ -123,6 +126,21 @@ func newRollbackSession(t *testing.T, withBoundTask bool) (*framework.Session, *
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Name < tasks[j].Name })
 
+	return session, plugin, manager, tasks
+}
+
+func newRollbackSession(t *testing.T, withBoundTask bool) (*framework.Session, *JobManager, []*api.TaskInfo, *api.NodeInfo) {
+	t.Helper()
+
+	firstWorker := buildWorker("worker-0", "", v1.PodPending)
+	if withBoundTask {
+		firstWorker = buildWorker("worker-0", "n1", v1.PodRunning)
+	}
+	session, _, manager, tasks := openTopologySession(t,
+		map[string]string{JobAffinityAnnotations: "worker"},
+		[]string{"n1"},
+		firstWorker, buildWorker("worker-1", "", v1.PodPending),
+	)
 	return session, manager, tasks, session.Nodes["n1"]
 }
 
@@ -215,5 +233,36 @@ func TestEvictionKeepsVictimOutOfPendingBucket(t *testing.T) {
 
 	if got := snapshotManager(manager); !reflect.DeepEqual(want, got) {
 		t.Fatalf("eviction did not only release the victim's node\nwant: %#v\ngot:  %#v", want, got)
+	}
+}
+
+func TestAntiAffinityIgnoresTasksThatLeftTheirNode(t *testing.T) {
+	releasing := buildWorker("worker-2", "n1", v1.PodRunning)
+	deletedAt := metav1.Now()
+	releasing.DeletionTimestamp = &deletedAt
+	session, plugin, _, tasks := openTopologySession(t,
+		map[string]string{JobAntiAffinityAnnotations: "worker"},
+		[]string{"n1", "n2", "n3"},
+		buildWorker("worker-0", "n1", v1.PodSucceeded),
+		buildWorker("worker-1", "n1", v1.PodFailed),
+		releasing,
+		buildWorker("worker-3", "n2", v1.PodRunning),
+		buildWorker("worker-4", "", v1.PodPending),
+	)
+	pending := tasks[4]
+
+	scores := make(map[string]float64, len(session.Nodes))
+	for name, node := range session.Nodes {
+		score, err := plugin.NodeOrderFn(pending, node)
+		if err != nil {
+			t.Fatalf("score %s: %v", name, err)
+		}
+		scores[name] = score
+	}
+	if scores["n1"] != scores["n3"] {
+		t.Errorf("node with only finished and releasing workers scored %v, want the empty node's %v", scores["n1"], scores["n3"])
+	}
+	if scores["n2"] >= scores["n3"] {
+		t.Errorf("node with a running worker scored %v, want less than the empty node's %v", scores["n2"], scores["n3"])
 	}
 }

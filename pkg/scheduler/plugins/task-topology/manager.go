@@ -161,7 +161,8 @@ func (jm *JobManager) AddTaskToBucket(bucketIndex int, taskName string, task *ap
 	bucket := jm.buckets[bucketIndex]
 	jm.podInBucket[task.Pod.UID] = bucketIndex
 	bucket.AddTask(taskName, task)
-	if task.NodeName != "" {
+	// Succeeded, failed and releasing tasks keep NodeName after they stop occupying the node.
+	if task.OccupiesTopologyDomain() {
 		jm.addTaskToNode(taskName, task.NodeName)
 	}
 	if size := len(bucket.tasks) + bucket.boundTask; size > jm.bucketMaxSize {
