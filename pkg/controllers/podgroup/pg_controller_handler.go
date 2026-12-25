@@ -148,7 +148,7 @@ func (pg *pgcontroller) addStatefulSet(obj interface{}) {
 			klog.Errorf("Failed to convert label selector for StatefulSet <%s/%s>: %v", sts.Namespace, sts.Name, err)
 			return
 		}
-		pods, err := pg.podInformer.Lister().List(labelSelector)
+		pods, err := pg.podLister.Pods(sts.Namespace).List(labelSelector)
 		if err != nil {
 			klog.Errorf("Failed to list pods for StatefulSet <%s/%s>: %v", sts.Namespace, sts.Name, err)
 			return
