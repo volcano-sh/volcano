@@ -223,7 +223,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	reclaimableQueues := map[api.QueueID]bool{}
 	for _, n := range domainNodes {
 		for _, taskOnNode := range n.Tasks {
-			if taskOnNode.Status != api.Running || !taskOnNode.Preemptable {
+			if (taskOnNode.Status != api.Running && taskOnNode.Status != api.Allocated) || !taskOnNode.Preemptable {
 				continue
 			}
 			victimJob, found := ssn.Jobs[taskOnNode.Job]

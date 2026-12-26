@@ -27,6 +27,9 @@ import (
 
 // JobInfo struct.
 type JobInfo struct {
+	// Preempted applies only to the current restart, not to cached job state.
+	Preempted bool
+
 	Namespace string
 	Name      string
 	UID       types.UID

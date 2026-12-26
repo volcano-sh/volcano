@@ -39,6 +39,8 @@ type Request struct {
 	ExitCode    int32
 	Action      v1alpha1.Action
 	JobVersion  int32
+	// Preempted records the cause without replacing the user's lifecycle event.
+	Preempted bool
 }
 
 // String function returns the request in string format.

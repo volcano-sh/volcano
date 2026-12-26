@@ -75,8 +75,31 @@ type Target struct {
 }
 
 type Action struct {
-	Action v1alpha1.Action
-	Target Target
+	Action    v1alpha1.Action
+	Target    Target
+	Preempted bool
+}
+
+// A scheduler disruption runs the configured restart policy without
+// consuming a retry intended for workload failures.
+func (a Action) restart(job *apis.JobInfo) error {
+	update := func(status *vcbatch.JobStatus) bool {
+		status.State.Phase = vcbatch.Restarting
+		if !a.Preempted {
+			status.RetryCount++
+		}
+		return true
+	}
+	if a.Action != v1alpha1.RestartJobAction {
+		return KillTarget(job, a.Target, update)
+	}
+	if a.Preempted {
+		// Keep the retry exemption local to this kill, never in the cache.
+		restartInfo := *job
+		restartInfo.Preempted = true
+		job = &restartInfo
+	}
+	return KillJob(job, PodRetainPhaseNone, update)
 }
 
 // State interface.

@@ -30,7 +30,6 @@ import (
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	"volcano.sh/volcano/pkg/controllers/apis"
 	"volcano.sh/volcano/pkg/scheduler/api"
-	"volcano.sh/volcano/pkg/util"
 )
 
 const (
@@ -40,7 +39,7 @@ const (
 	persistentVolumeClaimFmt = "%s-pvc-%s"
 	// OutOfSyncKey is the pod annotation indicates that the pod should be restarted.
 	// And vcjob events (e.g. PodFailed, PodEvicted) of the pod with the annotation will be ignored.
-	OutOfSyncKey = util.ControllerOutOfSyncKey
+	OutOfSyncKey = "volcano.sh/controller-out-of-sync"
 )
 
 // GetPodIndexUnderTask returns task Index.

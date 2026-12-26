@@ -26,6 +26,35 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
 
+func TestCreateJobBundlesPrefersUnstartedVictims(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   api.TaskStatus
+		priority int32
+		want     []api.TaskID
+	}{
+		{"allocated before running", api.Allocated, 0, []api.TaskID{"c", "d"}},
+		{"bound before running", api.Bound, 0, []api.TaskID{"c", "d"}},
+		{"priority before status", api.Allocated, 1, []api.TaskID{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tasks := []*api.TaskInfo{
+				{UID: "a", TransactionContext: api.TransactionContext{Status: api.Running}, Resreq: api.EmptyResource()},
+				{UID: "b", TransactionContext: api.TransactionContext{Status: api.Running}, Resreq: api.EmptyResource()},
+				{UID: "d", TransactionContext: api.TransactionContext{Status: tc.status}, Priority: tc.priority, Resreq: api.EmptyResource()},
+				{UID: "c", TransactionContext: api.TransactionContext{Status: tc.status}, Priority: tc.priority, Resreq: api.EmptyResource()},
+			}
+			job := api.NewJobInfo("victim", tasks...)
+			job.MinAvailable = 2
+			bundles := CreateJobBundles(job, tasks)
+			if assert.Len(t, bundles, 2) && assert.Len(t, bundles[0].Tasks, 2) {
+				assert.Equal(t, BundleSafe, bundles[0].Type)
+				assert.Equal(t, tc.want, []api.TaskID{bundles[0].Tasks[0].UID, bundles[0].Tasks[1].UID})
+			}
+		})
+	}
+}
+
 func TestCreateJobBundles_SafeAndWhole(t *testing.T) {
 	job := &api.JobInfo{
 		MinAvailable: 3,

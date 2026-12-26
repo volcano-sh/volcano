@@ -1,9 +1,5 @@
 /*
-Copyright 2017 The Kubernetes Authors.
-Copyright 2018-2025 The Volcano Authors.
-
-Modifications made by Volcano authors:
-- Enhanced test coverage for cache functionality
+Copyright 2026 The Volcano Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,69 +18,77 @@ package cache
 
 import (
 	"context"
-	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	fake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/fake"
 	kt "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
-	"testing"
-	"volcano.sh/volcano/pkg/util"
 )
 
-func TestSchedulerEvictionMarker(t *testing.T) {
+func TestEvictDuringBind(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		annotations     map[string]string
-		failPatch       bool
-		repeatCondition bool
+		name       string
+		uid        types.UID
+		conflict   bool
+		wantDelete bool
 	}{
-		{name: "no annotations"}, {name: "preserve annotations", annotations: map[string]string{"keep": "value"}},
-		{name: "patch failure still deletes", failPatch: true}, {name: "existing conditions still delete", repeatCondition: true},
+		{"bind completed first", "original", true, true},
+		{"same name different UID", "replacement", true, false},
+		{"status already marked", "original", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "victim", Namespace: "ns", UID: types.UID("original"), Annotations: tc.annotations}}
-			client := fake.NewClientset(pod)
-			evictor := &defaultEvictor{kubeclient: client, recorder: record.NewFakeRecorder(10)}
-			if tc.failPatch {
-				client.PrependReactor("patch", "pods", func(kt.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("injected patch failure") })
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "victim", Namespace: "ns", UID: "original", ResourceVersion: "1"}}
+			current := pod.DeepCopy()
+			current.UID = tc.uid
+			current.Spec.NodeName = "node"
+			current.ResourceVersion = "2"
+			if !tc.conflict {
+				pod.Status.Conditions = []v1.PodCondition{
+					{Type: v1.PodReady, Status: v1.ConditionFalse, Reason: "Evict", Message: "Pod is evicted, because of gangpreempt"},
+					{Type: v1.DisruptionTarget, Status: v1.ConditionTrue, Reason: v1.PodReasonPreemptionByScheduler, Message: ": preempting to accommodate a higher priority pod"},
+				}
+				current = pod.DeepCopy()
 			}
-			marked := false
-			client.PrependReactor("delete", "pods", func(action kt.Action) (bool, runtime.Object, error) {
-				current, err := client.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), "ns", "victim")
-				if err != nil {
-					return true, nil, err
+			client := fake.NewClientset(current)
+			updates := 0
+			client.PrependReactor("update", "pods", func(a kt.Action) (bool, runtime.Object, error) {
+				updates++
+				assert.Equal(t, "status", a.GetSubresource())
+				got := a.(kt.UpdateAction).GetObject().(*v1.Pod)
+				assert.Equal(t, pod.UID, got.UID)
+				if tc.conflict && updates == 1 {
+					return true, nil, apierrors.NewConflict(v1.Resource("pods"), pod.Name, nil)
 				}
-				actual := current.(*v1.Pod)
-				marked = actual.Annotations[util.ControllerOutOfSyncKey] == "true"
-				if actual.Annotations["keep"] != tc.annotations["keep"] {
-					t.Error("existing annotation lost")
-				}
-				opts := action.(kt.DeleteAction).GetDeleteOptions()
-				if opts.Preconditions == nil || opts.Preconditions.UID == nil || *opts.Preconditions.UID != pod.UID {
-					t.Error("delete lacks UID guard")
-				}
+				assert.Equal(t, current.ResourceVersion, got.ResourceVersion)
+				assert.Equal(t, current.Spec.NodeName, got.Spec.NodeName)
+				assert.Len(t, got.Status.Conditions, 2)
 				return false, nil, nil
 			})
-			if tc.repeatCondition {
-				// Derive the exact existing eviction conditions through a first call.
-				client.PrependReactor("delete", "pods", func(kt.Action) (bool, runtime.Object, error) { return true, nil, nil })
-				if err := evictor.Evict(pod, "gangpreempt"); err != nil {
-					t.Fatal(err)
+			evictor := &defaultEvictor{kubeclient: client, recorder: record.NewFakeRecorder(1)}
+			require.NoError(t, evictor.Evict(pod, "gangpreempt"))
+			pods := client.CoreV1().Pods(pod.Namespace)
+			got, err := pods.Get(context.Background(), pod.Name, metav1.GetOptions{})
+			if !tc.wantDelete {
+				require.NoError(t, err)
+				assert.Equal(t, current, got)
+				assert.Equal(t, 1, updates)
+				return
+			}
+			assert.True(t, apierrors.IsNotFound(err))
+			if tc.conflict {
+				assert.Equal(t, 2, updates)
+			}
+			for _, a := range client.Actions() {
+				if del, ok := a.(kt.DeleteAction); ok {
+					assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, del.GetDeleteOptions().Preconditions)
 				}
-				pod, _ = client.CoreV1().Pods("ns").Get(context.Background(), "victim", metav1.GetOptions{})
-				client.ReactionChain = client.ReactionChain[1:]
-			}
-			if err := evictor.Evict(pod, "gangpreempt"); err != nil {
-				t.Fatal(err)
-			}
-			if marked == tc.failPatch {
-				t.Errorf("marked=%v with failPatch=%v", marked, tc.failPatch)
-			}
-			if _, err := client.CoreV1().Pods("ns").Get(context.Background(), "victim", metav1.GetOptions{}); err == nil {
-				t.Error("victim not deleted")
 			}
 		})
 	}
