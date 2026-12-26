@@ -45,9 +45,10 @@ const (
 )
 
 type operation struct {
-	name   Operation
-	task   *api.TaskInfo
-	reason string
+	name           Operation
+	task           *api.TaskInfo
+	reason         string
+	previousStatus api.TaskStatus
 }
 
 // Statement structure
@@ -92,6 +93,7 @@ func (s *Statement) PlacedNodes() map[string]struct{} {
 
 // Evict the pod
 func (s *Statement) Evict(reclaimee *api.TaskInfo, reason string) {
+	previousStatus := reclaimee.Status
 	// Update status in session
 	if job, found := s.ssn.Jobs[reclaimee.Job]; found {
 		job.UpdateTaskStatus(reclaimee, api.Releasing)
@@ -115,15 +117,16 @@ func (s *Statement) Evict(reclaimee *api.TaskInfo, reason string) {
 	}
 
 	s.operations = append(s.operations, operation{
-		name:   Evict,
-		task:   reclaimee,
-		reason: reason,
+		name:           Evict,
+		task:           reclaimee,
+		reason:         reason,
+		previousStatus: previousStatus,
 	})
 }
 
-func (s *Statement) evict(reclaimee *api.TaskInfo, reason string) error {
+func (s *Statement) evict(reclaimee *api.TaskInfo, reason string, previous ...api.TaskStatus) error {
 	if err := s.ssn.cache.Evict(reclaimee, reason); err != nil {
-		if e := s.unevict(reclaimee); e != nil {
+		if e := s.unevict(reclaimee, previous...); e != nil {
 			klog.Errorf("Faled to unevict task <%v/%v>: %v.", reclaimee.Namespace, reclaimee.Name, e)
 		}
 		return err
@@ -132,11 +135,15 @@ func (s *Statement) evict(reclaimee *api.TaskInfo, reason string) error {
 	return nil
 }
 
-func (s *Statement) unevict(reclaimee *api.TaskInfo) error {
+func (s *Statement) unevict(reclaimee *api.TaskInfo, previous ...api.TaskStatus) error {
+	status := api.Running
+	if len(previous) > 0 {
+		status = previous[0]
+	}
 	// Update status in session
 	job, found := s.ssn.Jobs[reclaimee.Job]
 	if found {
-		job.UpdateTaskStatus(reclaimee, api.Running)
+		job.UpdateTaskStatus(reclaimee, status)
 	} else {
 		klog.Errorf("Failed to find Job <%s> in Session <%s> index when unevicting.",
 			reclaimee.Job, s.ssn.UID)
@@ -394,7 +401,7 @@ func (s *Statement) Discard() {
 		op.task.GenerateLastTxContext()
 		switch op.name {
 		case Evict:
-			err := s.unevict(op.task)
+			err := s.unevict(op.task, op.previousStatus)
 			if err != nil {
 				klog.Errorf("Failed to unevict task: %s", err.Error())
 			}
@@ -420,7 +427,7 @@ func (s *Statement) Commit() {
 		op.task.ClearLastTxContext()
 		switch op.name {
 		case Evict:
-			err := s.evict(op.task, op.reason)
+			err := s.evict(op.task, op.reason, op.previousStatus)
 			if err != nil {
 				klog.Errorf("Failed to evict task: %s", err.Error())
 			}
@@ -460,9 +467,10 @@ func SaveOperations(stmts ...*Statement) *Statement {
 			task := op.task.Clone()
 			task.EvictionOccurred = op.task.EvictionOccurred
 			stmtTmp.operations = append(stmtTmp.operations, operation{
-				name:   op.name,
-				task:   task,
-				reason: op.reason,
+				name:           op.name,
+				task:           task,
+				reason:         op.reason,
+				previousStatus: op.previousStatus,
 			})
 		}
 	}
@@ -477,6 +485,7 @@ func (s *Statement) RecoverOperations(stmt *Statement) error {
 	for _, op := range stmt.operations {
 		switch op.name {
 		case Evict:
+			op.task.Status = op.previousStatus
 			s.Evict(op.task, op.reason)
 		case Pipeline:
 			err := s.Pipeline(op.task, op.task.NodeName, op.task.EvictionOccurred)

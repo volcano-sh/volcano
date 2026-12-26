@@ -122,7 +122,8 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	reclaimerJob.Queue = "q1"
 
 	victim := testTask(victimJobID, "victim", nodeName, api.Running, 10, 1000)
-	victimJob := api.NewJobInfo(victimJobID, victim)
+	allocated := testTask(victimJobID, "allocated", nodeName, api.Allocated, 10, 1000)
+	victimJob := api.NewJobInfo(victimJobID, victim, allocated)
 	victimJob.Queue = "q2"
 	victimJob.Preemptable = true
 
@@ -159,6 +160,7 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	node := &api.NodeInfo{
 		Name: nodeName,
 		Tasks: map[api.TaskID]*api.TaskInfo{
+			api.PodKey(allocated.Pod):            allocated,
 			api.PodKey(victim.Pod):               victim,
 			api.PodKey(nonReclaimableVictim.Pod): nonReclaimableVictim,
 		},
@@ -172,8 +174,11 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	pending := []*api.TaskInfo{reclaimer}
 	jobNeed := utils.SumInitResreq(pending)
 	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, nil, reclaimerJob, pending, jobNeed, "d1"))
-	assert.Len(t, victims, 1)
-	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
+	var ids []api.TaskID
+	for _, task := range victims {
+		ids = append(ids, task.UID)
+	}
+	assert.Equal(t, []api.TaskID{allocated.UID, victim.UID}, ids)
 }
 
 func TestSelectDomainVictims_ReclaimableParentBoundary(t *testing.T) {

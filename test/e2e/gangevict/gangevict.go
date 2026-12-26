@@ -38,6 +38,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
+	bus "volcano.sh/apis/pkg/apis/bus/v1alpha1"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 
@@ -607,6 +608,69 @@ var _ = Describe("GangPreempt E2E Test", func() {
 			e2eutil.CleanupTestContext(ctx)
 		}
 		cmc.UndoChanged()
+	})
+
+	It("evicts newly allocated workers before running workers in the same job", func() {
+		// Stage both jobs before re-enabling allocate. With FIFO job order,
+		// allocate fills the two spare slots with the older job's new workers
+		// and gangpreempt must immediately take them back for the newer job.
+		const queue, low, high = "bind-q", "bind-low", "bind-high"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{queue}, NodesNumLimit: 4, NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{queue: deservedCPU(4)},
+			PriorityClasses:  map[string]int32{low: 10, high: 100},
+		})
+		victim := createGangJob(ctx, "bind-victim", queue, low, e2eutil.CPU1Mem1, 2, 2, true)
+		Expect(e2eutil.WaitTasksReady(ctx, victim, 2)).To(Succeed())
+		pause := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		idleConfig := strings.Replace(gangEvictConfig, "allocate, backfill, gangreclaim, gangpreempt", "enqueue", 1)
+		Expect(pause.ChangeBy(applySchedulerConfig(idleConfig))).To(Succeed())
+		defer func() { Expect(pause.UndoChanged()).To(Succeed()) }()
+		victim.Spec.Tasks[0].Replicas = 4
+		Expect(e2eutil.UpdateJob(ctx, victim)).To(Succeed())
+		Expect(e2eutil.WaitTasksPending(ctx, victim, 2)).To(Succeed())
+		pods := ctx.Kubeclient.CoreV1().Pods(victim.Namespace)
+		before, err := pods.List(context.TODO(), metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		pending := sets.New[string]()
+		running := runningPodUIDsByRole(ctx, victim, victim.Spec.Tasks[0].Name)
+		for _, pod := range before.Items {
+			if metav1.IsControlledBy(&pod, victim) && pod.Spec.NodeName == "" {
+				pending.Insert(string(pod.UID))
+			}
+		}
+		Expect(pending.Len()).To(Equal(2))
+		Expect(running.Len()).To(Equal(2))
+		requester := createGangJob(ctx, "bind-requester", queue, high, e2eutil.CPU1Mem1, 2, 2, false)
+		Expect(e2eutil.WaitTasksPending(ctx, requester, 2)).To(Succeed())
+
+		By("Resuming allocation with both jobs queued")
+		config := gangEvictConfig
+		for _, plugin := range []string{"priority", "gang", "drf"} {
+			entry := "  - name: " + plugin + "\n"
+			config = strings.Replace(config, entry, entry+"    enableJobOrder: false\n", 1)
+		}
+		resume := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		Expect(resume.ChangeBy(applySchedulerConfig(config))).To(Succeed())
+		Expect(e2eutil.WaitTasksReady(ctx, requester, 2)).To(Succeed())
+		Eventually(func(g Gomega) {
+			events, err := ctx.Kubeclient.CoreV1().Events(victim.Namespace).List(context.TODO(), metav1.ListOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			evicted := sets.New[string]()
+			for _, event := range events.Items {
+				if event.Reason == "Evict" {
+					evicted.Insert(string(event.InvolvedObject.UID))
+				}
+			}
+			g.Expect(evicted.Intersection(pending)).To(Equal(pending))
+			g.Expect(evicted.Intersection(running)).To(BeEmpty())
+			after, err := pods.List(context.TODO(), metav1.ListOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, pod := range after.Items {
+				g.Expect(pending.Has(string(pod.UID))).To(BeFalse())
+			}
+			g.Expect(runningPodUIDsByRole(ctx, victim, victim.Spec.Tasks[0].Name)).To(Equal(running))
+		}, time.Minute, time.Second).Should(Succeed())
 	})
 
 	// GP-1: Safe-bundle preemption -- surplus tasks evicted, victim gang survives.
@@ -2290,5 +2354,93 @@ var _ = Describe("GangEvict Minimal Victims E2E Test", func() {
 
 		Consistently(func() []string { return evictedRoles(ctx, victim, before) }, 20*time.Second, 2*time.Second).
 			Should(Equal([]string{"r1", "r2"}))
+	})
+})
+
+var _ = Describe("Scheduler preemption retry budget E2E Test", func() {
+	var ctx *e2eutil.TestContext
+	var cmc *e2eutil.ConfigMapCase
+	BeforeEach(func() {
+		cmc = e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		Expect(cmc.ChangeBy(applySchedulerConfig(gangEvictConfig))).To(Succeed())
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues: []string{"retry-q"}, NodesNumLimit: 4, NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{"retry-q": deservedCPU(4)},
+			PriorityClasses:  map[string]int32{"retry-low": 10, "retry-high": 100},
+		})
+	})
+	AfterEach(func() {
+		if ctx != nil {
+			e2eutil.CleanupTestContext(ctx)
+		}
+		if cmc != nil {
+			Expect(cmc.UndoChanged()).To(Succeed())
+		}
+	})
+	It("scheduler preemptions preserve retries while an external deletion still restarts the Job", func() {
+		victim := e2eutil.CreateJob(ctx, &e2eutil.JobSpec{
+			Name:     "retry-victim",
+			Queue:    "retry-q",
+			Pri:      "retry-low",
+			Min:      2,
+			MaxRetry: 3,
+			Policies: []batchv1alpha1.LifecyclePolicy{{Event: bus.PodEvictedEvent, Action: bus.RestartJobAction}},
+			Tasks: []e2eutil.TaskSpec{{
+				Img:    e2eutil.DefaultNginxImage,
+				Req:    e2eutil.CPU1Mem1,
+				Min:    2,
+				Rep:    4,
+				Labels: map[string]string{schedulingv1beta1.PodPreemptable: "true"},
+			}},
+		})
+		role := victim.Spec.Tasks[0].Name
+		Expect(e2eutil.WaitTasksReady(ctx, victim, 4)).To(Succeed())
+		for wave := int32(0); wave <= victim.Spec.MaxRetry; wave++ {
+			By(fmt.Sprintf("Preempting two of four workers in round %d", wave+1))
+			original := runningPodUIDsByRole(ctx, victim, role)
+			Expect(original.Len()).To(Equal(4))
+			requester := createGangJob(ctx, fmt.Sprintf("retry-high-%d", wave), "retry-q", "retry-high", e2eutil.CPU1Mem1, 2, 2, false)
+			Expect(e2eutil.WaitTasksReady(ctx, requester, 2)).To(Succeed())
+			Eventually(func(g Gomega) {
+				events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				evicted := sets.New[string]()
+				for _, event := range events.Items {
+					if event.Reason == "Evict" && original.Has(string(event.InvolvedObject.UID)) {
+						evicted.Insert(string(event.InvolvedObject.UID))
+					}
+				}
+				g.Expect(evicted.Len()).To(Equal(2))
+			}, 30*time.Second, time.Second).Should(Succeed())
+			e2eutil.DeleteJob(ctx, requester)
+			By("Checking RestartJob also replaced the two workers that were not preempted")
+			Eventually(func(g Gomega) {
+				workers := runningPodUIDsByRole(ctx, victim, role)
+				g.Expect(workers.Len()).To(Equal(4))
+				g.Expect(workers.Intersection(original)).To(BeEmpty())
+			}, 2*time.Minute, time.Second).Should(Succeed())
+			Consistently(func(g Gomega) {
+				current, err := ctx.Vcclient.BatchV1alpha1().Jobs(ctx.Namespace).Get(context.TODO(), victim.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(current.Status.RetryCount).To(Equal(int32(0)))
+				g.Expect(current.Status.State.Phase).NotTo(Equal(batchv1alpha1.Failed))
+			}, 3*time.Second, time.Second).Should(Succeed())
+		}
+		By("An external deletion still consumes one retry")
+		pods, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods.Items {
+			if metav1.IsControlledBy(&pod, victim) && pod.DeletionTimestamp == nil && pod.Status.Phase == v1.PodRunning {
+				Expect(ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}})).To(Succeed())
+				break
+			}
+		}
+		Eventually(func() (int32, error) {
+			current, err := ctx.Vcclient.BatchV1alpha1().Jobs(ctx.Namespace).Get(context.TODO(), victim.Name, metav1.GetOptions{})
+			if err != nil {
+				return -1, err
+			}
+			return current.Status.RetryCount, nil
+		}, 60*time.Second, time.Second).Should(Equal(int32(1)))
 	})
 })

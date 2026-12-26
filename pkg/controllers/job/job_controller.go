@@ -102,7 +102,8 @@ type delayAction struct {
 	partition string
 
 	// The event caused the action
-	event busv1alpha1.Event
+	event     busv1alpha1.Event
+	preempted bool
 
 	// The action to take.
 	action busv1alpha1.Action

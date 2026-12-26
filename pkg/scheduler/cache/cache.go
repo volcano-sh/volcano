@@ -294,36 +294,45 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	// record that we are evicting the pod
 	de.recorder.AnnotatedEventf(p, annotations, v1.EventTypeWarning, "Evict", "%s", evictMsg)
 
+	ctx := context.TODO()
+	pods := de.kubeclient.CoreV1().Pods(p.Namespace)
 	pod := p.DeepCopy()
-	condition := &v1.PodCondition{
-		Type:    v1.PodReady,
-		Status:  v1.ConditionFalse,
-		Reason:  "Evict",
-		Message: evictMsg,
-	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
+	// An asynchronous bind can advance the resource version before eviction.
+	// Refresh only on conflict and never follow a reused name to a new Pod.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if pod == nil {
+			current, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != p.UID {
+				// The original Pod is already gone.
+				return nil
+			}
+			pod = current
+		}
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.PodReady, Status: v1.ConditionFalse, Reason: "Evict", Message: evictMsg,
+		})
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.DisruptionTarget, Status: v1.ConditionTrue,
+			Reason:  v1.PodReasonPreemptionByScheduler,
+			Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
+		})
+		_, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			pod = nil
+		}
+		return err
+	})
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
-
-	condition = &v1.PodCondition{
-		Type:    v1.DisruptionTarget,
-		Status:  v1.ConditionTrue,
-		Reason:  v1.PodReasonPreemptionByScheduler,
-		Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
-	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
-	}
-
-	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
-		klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
+	if err != nil || pod == nil {
 		return err
 	}
-	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{}); err != nil {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}
+	if err := pods.Delete(ctx, p.Name, opts); err != nil && !apierrors.IsNotFound(err) {
 		klog.Errorf("Failed to evict pod <%v/%v>: %#v", p.Namespace, p.Name, err)
 		return err
 	}

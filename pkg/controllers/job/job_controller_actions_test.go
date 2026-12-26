@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1992,6 +1993,40 @@ func TestIsDependsOnPodsReady(t *testing.T) {
 			ready := fakeController.isDependsOnPodsReady(tc.Task, tc.Job)
 			if ready != tc.ExpectedReady {
 				t.Errorf("Case %d (%s): expected ready: %v, got: %v", i, tc.Name, tc.ExpectedReady, ready)
+			}
+		})
+	}
+}
+
+func TestPreemptedRestartClearsFailedWorkerAtLastRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		preempted bool
+	}{
+		{"preempted restart replaces failed worker", true},
+		{"ordinary final retry retains failed worker", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newFakeController()
+			job := testJobUID(&v1alpha1.Job{ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "ns"}})
+			job.ResourceVersion = "1"
+			job.Spec.MaxRetry = 3
+			job.Status.RetryCount = 2
+			_, err := cc.vcClient.BatchV1alpha1().Jobs(job.Namespace).Create(context.TODO(), job, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, cc.cache.Add(job))
+			pod := buildPod(job.Namespace, "worker", v1.PodFailed, nil)
+			pods := cc.kubeClient.CoreV1().Pods(job.Namespace)
+			_, err = pods.Create(context.TODO(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			info := &apis.JobInfo{Job: job, Namespace: job.Namespace, Name: job.Name, UID: job.UID,
+				Preempted: tc.preempted, Pods: map[string]map[string]*v1.Pod{"worker": {pod.Name: pod}}}
+			require.NoError(t, cc.killJob(info, state.PodRetainPhaseNone, nil))
+			_, err = pods.Get(context.TODO(), pod.Name, metav1.GetOptions{})
+			if tc.preempted {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}
