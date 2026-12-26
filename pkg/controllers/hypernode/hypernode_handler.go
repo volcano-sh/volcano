@@ -19,6 +19,7 @@ package hypernode
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -38,6 +39,7 @@ func (hn *hyperNodeController) addHyperNode(obj interface{}) {
 	}
 	klog.V(3).InfoS("Add HyperNode", "name", hyperNode.Name)
 	hn.enqueueHyperNode(hyperNode)
+	hn.enqueueAncestors(hyperNode.Name)
 }
 
 func (hn *hyperNodeController) updateHyperNode(oldObj, newObj interface{}) {
@@ -48,6 +50,65 @@ func (hn *hyperNodeController) updateHyperNode(oldObj, newObj interface{}) {
 	}
 	klog.V(3).InfoS("Update HyperNode", "name", hyperNode.Name)
 	hn.enqueueHyperNode(hyperNode)
+
+	// Ancestors resolve this HyperNode from its spec, so a status-only
+	// update does not change their nodeCount.
+	oldHyperNode, ok := oldObj.(*topologyv1alpha1.HyperNode)
+	if !ok || !equality.Semantic.DeepEqual(oldHyperNode.Spec, hyperNode.Spec) {
+		hn.enqueueAncestors(hyperNode.Name)
+	}
+}
+
+func (hn *hyperNodeController) deleteHyperNode(obj interface{}) {
+	hyperNode, ok := obj.(*topologyv1alpha1.HyperNode)
+	if !ok {
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			klog.ErrorS(nil, "Cannot convert to *topologyv1alpha1.HyperNode", "obj", obj)
+			return
+		}
+		hyperNode, ok = tombstone.Obj.(*topologyv1alpha1.HyperNode)
+		if !ok {
+			klog.ErrorS(nil, "Cannot convert tombstone to *topologyv1alpha1.HyperNode", "obj", tombstone.Obj)
+			return
+		}
+	}
+	klog.V(3).InfoS("Delete HyperNode", "name", hyperNode.Name)
+	hn.enqueueAncestors(hyperNode.Name)
+}
+
+// enqueueAncestors enqueues every HyperNode that contains the named HyperNode,
+// directly or through other HyperNodes, because their nodeCount depends on it.
+func (hn *hyperNodeController) enqueueAncestors(name string) {
+	hyperNodes, err := hn.hyperNodeLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list HyperNodes", "name", name)
+		return
+	}
+
+	visited := sets.New(name)
+	pending := []string{name}
+	for len(pending) > 0 {
+		child := pending[0]
+		pending = pending[1:]
+		for _, parent := range hyperNodes {
+			if visited.Has(parent.Name) || !hasHyperNodeMember(parent, child) {
+				continue
+			}
+			visited.Insert(parent.Name)
+			hn.enqueueHyperNode(parent)
+			pending = append(pending, parent.Name)
+		}
+	}
+}
+
+func hasHyperNodeMember(hyperNode *topologyv1alpha1.HyperNode, name string) bool {
+	for _, member := range hyperNode.Spec.Members {
+		if hypernodeutil.HyperNodeMemberName(member) == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (hn *hyperNodeController) enqueueHyperNode(hyperNode *topologyv1alpha1.HyperNode) {
@@ -124,9 +185,5 @@ func (hn *hyperNodeController) actualNodeCnt(hyperNode *topologyv1alpha1.HyperNo
 		klog.ErrorS(err, "Failed to list nodes", "name", hyperNode.Name)
 		return 0
 	}
-	members := sets.New[string]()
-	for _, member := range hyperNode.Spec.Members {
-		members.Insert(hypernodeutil.GetMembers(member.Selector, nodes).UnsortedList()...)
-	}
-	return len(members)
+	return hypernodeutil.ResolveNodes(hyperNode, hn.hyperNodeLister.Get, nodes).Len()
 }

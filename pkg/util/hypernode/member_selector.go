@@ -70,3 +70,53 @@ func GetMembers(selector topologyv1alpha1.MemberSelector, nodes []*corev1.Node) 
 
 	return members
 }
+
+// HyperNodeMemberName returns the name of the HyperNode selected by a
+// HyperNode-type member. HyperNode members only support exactMatch, so it
+// returns an empty string for any other member.
+func HyperNodeMemberName(member topologyv1alpha1.MemberSpec) string {
+	if member.Type != topologyv1alpha1.MemberTypeHyperNode || member.Selector.ExactMatch == nil {
+		return ""
+	}
+	return member.Selector.ExactMatch.Name
+}
+
+// ResolveNodes returns the Nodes that a HyperNode contains, including the
+// Nodes of its HyperNode members. A HyperNode member that does not exist or
+// that would form a cycle contributes no Nodes.
+func ResolveNodes(hyperNode *topologyv1alpha1.HyperNode,
+	getHyperNode func(name string) (*topologyv1alpha1.HyperNode, error),
+	nodes []*corev1.Node) sets.Set[string] {
+	return resolveNodes(hyperNode, getHyperNode, nodes, sets.New[string]())
+}
+
+func resolveNodes(hyperNode *topologyv1alpha1.HyperNode,
+	getHyperNode func(name string) (*topologyv1alpha1.HyperNode, error),
+	nodes []*corev1.Node, ancestors sets.Set[string]) sets.Set[string] {
+	ancestors.Insert(hyperNode.Name)
+	defer ancestors.Delete(hyperNode.Name)
+
+	members := sets.New[string]()
+	for _, member := range hyperNode.Spec.Members {
+		switch member.Type {
+		case topologyv1alpha1.MemberTypeNode:
+			members.Insert(GetMembers(member.Selector, nodes).UnsortedList()...)
+		case topologyv1alpha1.MemberTypeHyperNode:
+			name := HyperNodeMemberName(member)
+			if name == "" {
+				continue
+			}
+			if ancestors.Has(name) {
+				klog.ErrorS(nil, "Skipping HyperNode member that forms a cycle", "hyperNode", hyperNode.Name, "member", name)
+				continue
+			}
+			child, err := getHyperNode(name)
+			if err != nil {
+				klog.V(4).InfoS("Skipping HyperNode member that cannot be found", "hyperNode", hyperNode.Name, "member", name, "err", err)
+				continue
+			}
+			members.Insert(resolveNodes(child, getHyperNode, nodes, ancestors).UnsortedList()...)
+		}
+	}
+	return members
+}
