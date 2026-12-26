@@ -109,17 +109,18 @@ func GetInqueueResource(job *api.JobInfo, allocated *api.Resource) *api.Resource
 			if reservedMemory > 0 {
 				inqueue.Memory = reservedMemory
 			}
-		case v1.ResourcePods:
-			// pods is stored in ScalarResources in whole units (see api.NewResource),
-			// unlike other scalars which are milli-units, so reserve it without conversion.
-			// It is also excluded from the generic scalar branch below because
-			// v1helper.IsScalarResourceName(pods) is false.
-			reservedPods := minResources.ScalarResources[rName] - allocated.ScalarResources[rName]
-			if reservedPods > 0 {
+		case v1.ResourcePods, v1.ResourceEphemeralStorage:
+			// pods (whole units) and ephemeral-storage (milli-units) are kept in
+			// ScalarResources by api.NewResource, and allocated uses the same units,
+			// so the remainder is a plain subtraction. They need their own branch because
+			// v1helper.IsScalarResourceName is false for both, so the generic scalar
+			// branch below would skip them.
+			reserved := minResources.ScalarResources[rName] - allocated.ScalarResources[rName]
+			if reserved > 0 {
 				if inqueue.ScalarResources == nil {
 					inqueue.ScalarResources = make(map[v1.ResourceName]float64)
 				}
-				inqueue.ScalarResources[rName] = reservedPods
+				inqueue.ScalarResources[rName] = reserved
 			}
 		default:
 			if api.IsCountQuota(rName) || !v1helper.IsScalarResourceName(rName) {
