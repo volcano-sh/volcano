@@ -48,10 +48,10 @@ spec:
       template:
         spec:
           restartPolicy: Never
-          imagePullPolicy: IfNotPresent
           containers:
             - name: sleeper
               image: debian:buster
+              imagePullPolicy: IfNotPresent
               command:
                 - /bin/bash
                 - -c
