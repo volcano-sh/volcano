@@ -38,6 +38,17 @@ type Bundle struct {
 	GlobalRes *api.Resource
 }
 
+func victimRank(status api.TaskStatus) int {
+	switch status {
+	case api.Allocated:
+		return 0
+	case api.Bound:
+		return 1
+	default:
+		return 2
+	}
+}
+
 // CreateJobBundles splits local candidate tasks into safe/whole bundles at job level.
 //
 // A task is "safe" iff evicting it does not flip the job from gang-ready to
@@ -58,6 +69,10 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 	sort.Slice(localTasks, func(i, j int) bool {
 		if localTasks[i].Priority != localTasks[j].Priority {
 			return localTasks[i].Priority < localTasks[j].Priority
+		}
+		// Preserve running work when the same priority can be freed before startup.
+		if l, r := victimRank(localTasks[i].Status), victimRank(localTasks[j].Status); l != r {
+			return l < r
 		}
 		return localTasks[i].UID < localTasks[j].UID
 	})
