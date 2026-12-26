@@ -169,6 +169,13 @@ func (hn *hyperNodeController) Initialize(opt *framework.ControllerOption) error
 		UpdateFunc: hn.updateHyperNode,
 	})
 
+	// Add event handlers for Node to keep HyperNode status.nodeCount up to date
+	nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    hn.addNode,
+		UpdateFunc: hn.updateNode,
+		DeleteFunc: hn.deleteNode,
+	})
+
 	return nil
 }
 
