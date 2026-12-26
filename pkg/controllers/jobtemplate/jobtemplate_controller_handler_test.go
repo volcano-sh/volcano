@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	jobflowv1alpha1 "volcano.sh/apis/pkg/apis/flow/v1alpha1"
@@ -85,6 +86,59 @@ func TestAddJob(t *testing.T) {
 			queueLen := fakeController.queue.Len()
 			if testcase.ExpectValue != queueLen {
 				t.Errorf("case %d (%s): expected: %v, got %v ", i, testcase.Name, testcase.ExpectValue, queueLen)
+			}
+		})
+	}
+}
+
+func TestDeleteJob(t *testing.T) {
+	namespace := "test"
+	job := &batch.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "job1",
+			Namespace: namespace,
+			Labels:    map[string]string{CreatedByJobTemplate: GetTemplateString(namespace, "jobtemplate1")},
+		},
+	}
+	expectReq := apis.FlowRequest{Namespace: namespace, JobTemplateName: "jobtemplate1"}
+
+	testCases := []struct {
+		Name      string
+		obj       interface{}
+		ExpectReq *apis.FlowRequest
+	}{
+		{
+			Name:      "deleted job created by a JobTemplate",
+			obj:       job,
+			ExpectReq: &expectReq,
+		},
+		{
+			Name:      "tombstone of a job created by a JobTemplate",
+			obj:       cache.DeletedFinalStateUnknown{Key: namespace + "/job1", Obj: job},
+			ExpectReq: &expectReq,
+		},
+		{
+			Name: "deleted job not created by a JobTemplate",
+			obj: &batch.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "job2", Namespace: namespace},
+			},
+		},
+	}
+	for i, testcase := range testCases {
+		t.Run(testcase.Name, func(t *testing.T) {
+			fakeController := newFakeController()
+			fakeController.deleteJob(testcase.obj)
+			if testcase.ExpectReq == nil {
+				if queueLen := fakeController.queue.Len(); queueLen != 0 {
+					t.Errorf("case %d (%s): expected an empty queue, got %d requests", i, testcase.Name, queueLen)
+				}
+				return
+			}
+			if queueLen := fakeController.queue.Len(); queueLen != 1 {
+				t.Fatalf("case %d (%s): expected 1 request, got %d", i, testcase.Name, queueLen)
+			}
+			if req, _ := fakeController.queue.Get(); req != *testcase.ExpectReq {
+				t.Errorf("case %d (%s): expected request %v, got %v", i, testcase.Name, *testcase.ExpectReq, req)
 			}
 		})
 	}
