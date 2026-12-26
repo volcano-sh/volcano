@@ -1073,3 +1073,71 @@ func TestGetMembers(t *testing.T) {
 		})
 	}
 }
+
+func TestHyperNodesInfo_DeleteHyperNode_ListedByParent(t *testing.T) {
+	leaf := BuildHyperNode("leaf", 1, []MemberConfig{{"node-0", topologyv1alpha1.MemberTypeNode, "exact", nil}})
+	spine := BuildHyperNode("spine", 2, []MemberConfig{{"leaf", topologyv1alpha1.MemberTypeHyperNode, "exact", nil}})
+	core := BuildHyperNode("core", 3, []MemberConfig{{"spine", topologyv1alpha1.MemberTypeHyperNode, "exact", nil}})
+
+	tests := []struct {
+		name    string
+		deleted []string
+	}{
+		{name: "leaf", deleted: []string{"leaf"}},
+		{name: "intermediate", deleted: []string{"spine"}},
+		{name: "leaf deleted twice", deleted: []string{"leaf", "leaf"}},
+		{name: "intermediate deleted twice", deleted: []string{"spine", "spine"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			informerFactory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(informerFactory.Core().V1().Nodes().Lister())
+			for _, hn := range []*topologyv1alpha1.HyperNode{leaf, spine, core} {
+				assert.NoError(t, hni.UpdateHyperNode(hn.DeepCopy()))
+			}
+			generation := hni.Generation()
+
+			for _, name := range tt.deleted {
+				assert.NoError(t, hni.DeleteHyperNode(name))
+				assert.NotContains(t, hni.hyperNodes, name)
+			}
+
+			assert.Equal(t, generation+1, hni.Generation())
+			for name, info := range hni.hyperNodes {
+				for child := range info.Children {
+					assert.Contains(t, hni.hyperNodes, child, "%s keeps a dangling child", name)
+				}
+			}
+		})
+	}
+}
+
+func TestHyperNodesInfo_UpdateHyperNode_RecreatedAfterFailedDelete(t *testing.T) {
+	leaf := BuildHyperNode("leaf", 1, []MemberConfig{{"node-0", topologyv1alpha1.MemberTypeNode, "exact", nil}})
+	claimed := BuildHyperNode("claimed", 1, []MemberConfig{{"node-1", topologyv1alpha1.MemberTypeNode, "exact", nil}})
+	owner := BuildHyperNode("owner", 2, []MemberConfig{{"claimed", topologyv1alpha1.MemberTypeHyperNode, "exact", nil}})
+	spine := BuildHyperNode("spine", 2, []MemberConfig{
+		{"leaf", topologyv1alpha1.MemberTypeHyperNode, "exact", nil},
+		{"claimed", topologyv1alpha1.MemberTypeHyperNode, "exact", nil},
+	})
+
+	informerFactory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+	hni := NewHyperNodesInfo(informerFactory.Core().V1().Nodes().Lister())
+	for _, hn := range []*topologyv1alpha1.HyperNode{leaf, claimed, owner} {
+		assert.NoError(t, hni.UpdateHyperNode(hn.DeepCopy()))
+	}
+	// "claimed" already has a parent, so rebuilding "spine" fails, and so does
+	// the deletion of its child "leaf".
+	assert.Error(t, hni.UpdateHyperNode(spine.DeepCopy()))
+	assert.Error(t, hni.DeleteHyperNode("leaf"))
+
+	// Resolve the conflict, then recreate "leaf" with the same spec.
+	assert.NoError(t, hni.DeleteHyperNode("owner"))
+	assert.NoError(t, hni.UpdateHyperNode(leaf.DeepCopy()))
+
+	assert.False(t, hni.hyperNodes["leaf"].isDeleting)
+	assert.True(t, hni.hyperNodes["spine"].Children.HasAll("leaf", "claimed"))
+	assert.Equal(t, sets.New("node-0", "node-1"), hni.realNodesSet["spine"])
+	assert.True(t, hni.Ready())
+}

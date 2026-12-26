@@ -653,7 +653,11 @@ func (nta *networkTopologyAwarePlugin) hyperNodeGradientFn(ssn *framework.Sessio
 			if enqueued.Has(child) {
 				continue
 			}
-			processQueue = append(processQueue, ssn.HyperNodes[child])
+			childHN, ok := ssn.HyperNodes[child]
+			if !ok {
+				continue
+			}
+			processQueue = append(processQueue, childHN)
 			enqueued.Insert(child)
 		}
 	}
