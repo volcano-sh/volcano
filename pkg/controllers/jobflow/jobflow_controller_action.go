@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -79,6 +80,11 @@ func (jf *jobflowcontroller) deployJob(jobFlow *v1alpha1flow.JobFlow) error {
 		jobName := getJobName(jobFlow.Name, flow.Name)
 		if _, err := jf.jobLister.Jobs(jobFlow.Namespace).Get(jobName); err != nil {
 			if errors.IsNotFound(err) {
+				// A finished job may have been deleted, e.g. by its
+				// ttlSecondsAfterFinished. Don't run it again.
+				if _, finished := recordedFinishedPhase(jobFlow, jobName); finished {
+					continue
+				}
 				// If it is not distributed, judge whether the dependency of the VcJob meets the requirements
 				if flow.DependsOn == nil || flow.DependsOn.Targets == nil {
 					if err := jf.createJob(jobFlow, flow); err != nil {
@@ -111,6 +117,9 @@ func (jf *jobflowcontroller) judge(jobFlow *v1alpha1flow.JobFlow, flow v1alpha1f
 		job, err := jf.jobLister.Jobs(jobFlow.Namespace).Get(targetJobName)
 		if err != nil {
 			if errors.IsNotFound(err) {
+				if phase, finished := recordedFinishedPhase(jobFlow, targetJobName); finished && phase == v1alpha1.Completed {
+					continue
+				}
 				klog.Info(fmt.Sprintf("No %v Job found！", targetJobName))
 				return false, nil
 			}
@@ -121,6 +130,22 @@ func (jf *jobflowcontroller) judge(jobFlow *v1alpha1flow.JobFlow, flow v1alpha1f
 		}
 	}
 	return true, nil
+}
+
+// recordedFinishedPhase returns the phase the JobFlow status recorded for
+// jobName, if that phase is a finished one.
+func recordedFinishedPhase(jobFlow *v1alpha1flow.JobFlow, jobName string) (v1alpha1.JobPhase, bool) {
+	for _, jobStatus := range jobFlow.Status.JobStatusList {
+		if jobStatus.Name != jobName {
+			continue
+		}
+		switch jobStatus.State {
+		case v1alpha1.Completed, v1alpha1.Failed, v1alpha1.Terminated:
+			return jobStatus.State, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // createJob
@@ -170,6 +195,27 @@ func (jf *jobflowcontroller) getAllJobStatus(jobFlow *v1alpha1flow.JobFlow) (*v1
 			CreateTimestamp: job.CreationTimestamp,
 			RunningDuration: job.Status.RunningDuration,
 			TaskStatusCount: job.Status.TaskStatusCount,
+		}
+	}
+	// Keep counting finished jobs that were deleted, so the JobFlow can still
+	// reach Succeed or Failed.
+	counted := sets.New[string]()
+	for _, job := range jobList {
+		counted.Insert(job.Name)
+	}
+	for _, flow := range jobFlow.Spec.Flows {
+		jobName := getJobName(jobFlow.Name, flow.Name)
+		if counted.Has(jobName) {
+			continue
+		}
+		phase, finished := recordedFinishedPhase(jobFlow, jobName)
+		if !finished {
+			continue
+		}
+		counted.Insert(jobName)
+		statusListJobMap[phase] = append(statusListJobMap[phase], jobName)
+		if condition, ok := jobFlow.Status.Conditions[jobName]; ok {
+			conditions[jobName] = condition
 		}
 	}
 	jobStatusList := make([]v1alpha1flow.JobStatus, 0)
