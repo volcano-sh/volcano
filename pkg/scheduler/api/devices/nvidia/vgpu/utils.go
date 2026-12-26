@@ -67,9 +67,21 @@ func decodeNodeDevices(name, str string) (*GPUDevices, string) {
 				klog.Error("wrong Node GPU info: ", val)
 				return nil, ""
 			}
-			count, _ := strconv.Atoi(items[1])
-			devmem, _ := strconv.Atoi(items[2])
-			health, _ := strconv.ParseBool(items[4])
+			count, err := strconv.ParseUint(items[1], 10, 32)
+			if err != nil {
+				klog.Errorf("wrong Node GPU count %q in %q: %v", items[1], val, err)
+				return nil, ""
+			}
+			devmem, err := strconv.ParseUint(items[2], 10, 32)
+			if err != nil {
+				klog.Errorf("wrong Node GPU memory %q in %q: %v", items[2], val, err)
+				return nil, ""
+			}
+			health, err := strconv.ParseBool(items[4])
+			if err != nil {
+				klog.Errorf("wrong Node GPU health %q in %q: %v", items[4], val, err)
+				return nil, ""
+			}
 			i := GPUDevice{
 				ID:          index,
 				Node:        name,
