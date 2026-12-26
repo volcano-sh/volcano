@@ -241,8 +241,16 @@ func CleanupTestContext(ctx *TestContext) {
 }
 
 func createPriorityClasses(cxt *TestContext) {
-	for name, value := range cxt.PriorityClasses {
-		_, err := cxt.Kubeclient.SchedulingV1().PriorityClasses().Create(context.TODO(),
+	err := ensurePriorityClasses(cxt.Kubeclient, cxt.PriorityClasses)
+	Expect(err).NotTo(HaveOccurred(), "failed to create priority class")
+}
+
+// ensurePriorityClasses creates the requested PriorityClasses. PriorityClasses are
+// cluster scoped, so one left behind by an earlier test can already exist. Reuse it
+// when its value matches, and report an error when the value is different.
+func ensurePriorityClasses(client kubernetes.Interface, priorityClasses map[string]int32) error {
+	for name, value := range priorityClasses {
+		_, err := client.SchedulingV1().PriorityClasses().Create(context.TODO(),
 			&schedv1.PriorityClass{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name,
@@ -251,8 +259,21 @@ func createPriorityClasses(cxt *TestContext) {
 				GlobalDefault: false,
 			},
 			metav1.CreateOptions{})
-		Expect(err).NotTo(HaveOccurred(), "failed to create priority class: %s", name)
+		if errors.IsAlreadyExists(err) {
+			existing, getErr := client.SchedulingV1().PriorityClasses().Get(context.TODO(), name, metav1.GetOptions{})
+			if getErr != nil {
+				return fmt.Errorf("failed to get existing priority class %s: %w", name, getErr)
+			}
+			if existing.Value != value {
+				return fmt.Errorf("priority class %s already exists with value %d, want %d", name, existing.Value, value)
+			}
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to create priority class %s: %w", name, err)
+		}
 	}
+	return nil
 }
 
 func deletePriorityClasses(cxt *TestContext) {
