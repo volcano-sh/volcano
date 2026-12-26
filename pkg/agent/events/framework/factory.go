@@ -81,8 +81,14 @@ func (f *EventQueueFactory) SyncConfig(cfg *api.ColocationConfig) error {
 
 func (f *EventQueueFactory) Start(ctx context.Context) error {
 	klog.InfoS("Start event queue factory")
+	// A probe can be registered in multiple event queues, so it must only be started once.
+	started := make(map[Probe]bool)
 	for _, event := range f.Queues {
 		for _, probe := range event.Probes {
+			if started[probe] {
+				continue
+			}
+			started[probe] = true
 			go probe.Run(ctx.Done())
 		}
 	}
