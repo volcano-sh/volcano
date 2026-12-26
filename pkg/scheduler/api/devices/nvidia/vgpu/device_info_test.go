@@ -19,6 +19,7 @@ package vgpu
 import (
 	"context"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
 )
 
@@ -268,5 +270,97 @@ func TestReleaseKeepsCommittedAnnotations(t *testing.T) {
 	got, _ := client.CoreV1().Pods("default").Get(context.Background(), "worker-0", metav1.GetOptions{})
 	if got.Annotations[AssignedIDsAnnotations] == "" {
 		t.Errorf("committed pod's vgpu-ids-new must be preserved on apiserver")
+	}
+}
+
+func setNodeLockFlags(t *testing.T, nodeLockEnable bool) {
+	t.Helper()
+	origFlags := devices.GetDeviceFlags()
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
+	devices.SetDeviceFlags(devices.DeviceFlags{VGPUEnable: true, NodeLockEnable: nodeLockEnable})
+}
+
+// buildVGPUNode builds a node with one registered GPU. An empty lock means the node is not locked.
+func buildVGPUNode(name, lock string) *v1.Node {
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Annotations: map[string]string{
+				config.VolcanoVGPURegister: "GPU-" + name + ",10,16384,NVIDIA,true,hami-core:",
+			},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceName(config.VolcanoVGPUNumber): resource.MustParse("10"),
+				v1.ResourceName(config.VolcanoVGPUMemory): resource.MustParse("16384"),
+				v1.ResourceName(config.VolcanoVGPUCores):  resource.MustParse("100"),
+			},
+		},
+	}
+	if lock != "" {
+		node.Annotations[DeviceName] = lock
+	}
+	return node
+}
+
+func TestFilterNodeWithNodeLock(t *testing.T) {
+	freshLock := time.Now().Format(time.RFC3339)
+	expiredLock := time.Now().Add(-time.Hour).Format(time.RFC3339)
+
+	tests := []struct {
+		name           string
+		nodeLockEnable bool
+		lock           string
+		wantCode       int
+	}{
+		{name: "node without a lock fits", nodeLockEnable: true, wantCode: devices.Success},
+		{name: "node with a fresh lock is skipped", nodeLockEnable: true, lock: freshLock, wantCode: devices.UnschedulableAndUnresolvable},
+		{name: "node with an expired lock fits", nodeLockEnable: true, lock: expiredLock, wantCode: devices.Success},
+		{name: "lock is ignored when node lock is disabled", nodeLockEnable: false, lock: freshLock, wantCode: devices.Success},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setNodeLockFlags(t, tt.nodeLockEnable)
+			gs := NewGPUDevices("node1", buildVGPUNode("node1", tt.lock))
+			if gs == nil {
+				t.Fatal("NewGPUDevices returned nil")
+			}
+			pod := makeVGPUPod("pod1", "default", "pod1", 4096, false, "")
+
+			// Preemption checks run on a copy, so the copy must give the same answer.
+			for _, d := range []*GPUDevices{gs, gs.DeepCopy().(*GPUDevices)} {
+				code, msg, err := d.FilterNode(pod, "binpack")
+				if err != nil {
+					t.Fatalf("FilterNode returned error: %v", err)
+				}
+				if code != tt.wantCode {
+					t.Errorf("FilterNode code = %d (%q), want %d", code, msg, tt.wantCode)
+				}
+			}
+		})
+	}
+}
+
+func TestAllocateLocksNodeForLaterPods(t *testing.T) {
+	setNodeLockFlags(t, true)
+	node := buildVGPUNode("node1", "")
+	gs := NewGPUDevices(node.Name, node)
+	if gs == nil {
+		t.Fatal("NewGPUDevices returned nil")
+	}
+
+	first := makeVGPUPod("first", "default", "first", 4096, false, "")
+	if _, err := gs.Allocate(fake.NewSimpleClientset(node), first); err != nil {
+		t.Fatalf("Allocate returned error: %v", err)
+	}
+
+	second := makeVGPUPod("second", "default", "second", 4096, false, "")
+	code, _, err := gs.FilterNode(second, "binpack")
+	if err != nil {
+		t.Fatalf("FilterNode returned error: %v", err)
+	}
+	if code != devices.UnschedulableAndUnresolvable {
+		t.Errorf("FilterNode code = %d, want %d", code, devices.UnschedulableAndUnresolvable)
 	}
 }

@@ -77,6 +77,8 @@ type GPUDevices struct {
 	Device map[int]*GPUDevice
 	// Sharing sharing handler
 	Sharing SharingFactory
+	// lock is the value of the node lock annotation, empty if the node is not locked
+	lock string
 }
 
 // NewGPUDevice creates a device
@@ -136,6 +138,7 @@ func NewGPUDevices(name string, node *v1.Node) *GPUDevices {
 	}
 
 	nodedevices.Sharing = sharingHandler
+	nodedevices.lock = node.Annotations[DeviceName]
 	return nodedevices
 }
 
@@ -305,8 +308,13 @@ func (gs *GPUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) (*de
 }
 
 func (gs *GPUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, string, error) {
-	if devices.GetDeviceFlags().VGPUEnable {
+	flags := devices.GetDeviceFlags()
+	if flags.VGPUEnable {
 		klog.V(4).Infoln("hami-vgpu DeviceSharing starts filtering pods", pod.Name)
+		// Allocate would fail on this node. Evicting pods does not release the lock, so preemption can't help.
+		if flags.NodeLockEnable && gs != nil && nodelock.IsLocked(gs.lock) {
+			return devices.UnschedulableAndUnresolvable, "node is locked by another vGPU allocation", nil
+		}
 		fit, _, score, err := checkNodeGPUSharingPredicateAndScore(pod, gs, true, schedulePolicy)
 		if err != nil || !fit {
 			klog.ErrorS(err, "Failed to fitler node to vgpu task", "pod", pod.Name)
@@ -335,6 +343,8 @@ func (gs *GPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*d
 		if err != nil {
 			return nil, errors.Errorf("node %s locked for %s hamivgpu lockname %s", gs.Name, pod.Name, err.Error())
 		}
+		// The session snapshot does not see the new annotation, so keep later pods in it off this node.
+		gs.lock = time.Now().Format(time.RFC3339)
 	}
 
 	annotations := make(map[string]string)
@@ -369,6 +379,7 @@ func (gs *GPUDevices) DeepCopy() interface{} {
 		Score:   gs.Score,
 		Sharing: gs.Sharing,
 		Device:  make(map[int]*GPUDevice, len(gs.Device)),
+		lock:    gs.lock,
 	}
 	for id, dev := range gs.Device {
 		newDev := &GPUDevice{
