@@ -139,6 +139,7 @@ type priorityWeight struct {
 //	      podaffinity.weight: 2
 //	      balancedresource.weight: 1
 //	      balancedresource.resources: nvidia.com/gpu, example.com/foo
+//	      # a YAML list also works: balancedresource.resources: [nvidia.com/gpu, example.com/foo]
 //	      tainttoleration.weight: 3
 //	      imagelocality.weight: 1
 //	      podtopologyspread.weight: 2
@@ -184,14 +185,28 @@ func calculateWeight(args framework.Arguments) priorityWeight {
 
 	// Checks whether balancedresource.resources is provided or not. If provided, it
 	// defines the resources considered by Balanced Resource Allocation.
-	resourcesStr, ok := args[BalancedResourceResources].(string)
-	if !ok {
-		resourcesStr = ""
+	// Both a comma separated string and a YAML list of strings are accepted.
+	var resources []string
+	switch v := args[BalancedResourceResources].(type) {
+	case nil:
+	case string:
+		resources = strings.FieldsFunc(v, func(r rune) bool {
+			return r == ',' || unicode.IsSpace(r)
+		})
+	case []interface{}:
+		for _, item := range v {
+			name, ok := item.(string)
+			if !ok {
+				klog.Warningf("Ignoring item of type %T in %s, expected a string", item, BalancedResourceResources)
+				continue
+			}
+			if name = strings.TrimSpace(name); name != "" {
+				resources = append(resources, name)
+			}
+		}
+	default:
+		klog.Warningf("Unsupported type %T for %s, using the default resources", v, BalancedResourceResources)
 	}
-
-	resources := strings.FieldsFunc(resourcesStr, func(r rune) bool {
-		return r == ',' || unicode.IsSpace(r)
-	})
 	for _, resource := range resources {
 		weight.balancedAllocationResources[v1.ResourceName(resource)] = 1
 	}
