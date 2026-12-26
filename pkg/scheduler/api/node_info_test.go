@@ -22,9 +22,11 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/cpuset"
+	"k8s.io/utils/ptr"
 
 	nodeinfov1alpha1 "volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api/devices"
@@ -523,5 +525,127 @@ func TestNodeInfoClonePreservesUnassignedNumaPods(t *testing.T) {
 	clone.UnassignedNumaPods[PodMeta{UID: "uid-2", Name: "p2", Namespace: "ns1"}] = ResNumaSets{"cpu": cpuset.New(9)}
 	if !ni.UnassignedNumaPods[PodMeta{UID: "uid-2", Name: "p2", Namespace: "ns1"}]["cpu"].Equals(cpuset.New(0, 1)) {
 		t.Errorf("Clone mutation leaked back into original: %v", ni.UnassignedNumaPods)
+	}
+}
+
+// TestNodeInfoWithDRAExtendedResources covers KEP-5004: an extended resource that a DeviceClass maps
+// to DRA and that the node does not advertise gets a placeholder in Allocatable and Idle, so tasks
+// requesting it are accounted on the node like any other resource.
+func TestNodeInfoWithDRAExtendedResources(t *testing.T) {
+	gpuClass := &resourceapi.DeviceClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu.example.com"},
+		Spec:       resourceapi.DeviceClassSpec{ExtendedResourceName: ptr.To(string(testGPU))},
+	}
+	draExtendedResources := NewDRAExtendedResources([]*resourceapi.DeviceClass{gpuClass})
+	gpuRequest := BuildResourceList("1", "1Gi", ScalarResource{Name: string(testGPU), Value: "1"})
+	draOnlyNode := buildNode("n1", nil, BuildResourceList("4", "8Gi", ScalarResource{Name: "pods", Value: "10"}))
+	devicePluginNode := buildNode("n1", nil, BuildResourceList("4", "8Gi", ScalarResource{Name: "pods", Value: "10"}, ScalarResource{Name: string(testGPU), Value: "2"}))
+
+	tests := []struct {
+		name                 string
+		node                 *v1.Node
+		draExtendedResources *Resource
+		status               TaskStatus
+		wantAllocatableGPU   float64
+		wantErr              bool
+	}{
+		{
+			name:                 "Binding task on a DRA-only node is added",
+			node:                 draOnlyNode,
+			draExtendedResources: draExtendedResources,
+			status:               Binding,
+			wantAllocatableGPU:   draExtendedResourcePlaceholder,
+		},
+		{
+			name:                 "Releasing task on a DRA-only node is added",
+			node:                 draOnlyNode,
+			draExtendedResources: draExtendedResources,
+			status:               Releasing,
+			wantAllocatableGPU:   draExtendedResourcePlaceholder,
+		},
+		{
+			name:                 "device plugin node keeps its real amount",
+			node:                 devicePluginNode,
+			draExtendedResources: draExtendedResources,
+			status:               Binding,
+			wantAllocatableGPU:   2000,
+		},
+		{
+			name:    "without DRA extended resources a Binding task is rejected",
+			node:    draOnlyNode,
+			status:  Binding,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ni := NewNodeInfo(tt.node)
+			ni.SetDRAExtendedResources(tt.draExtendedResources)
+			if got := ni.Allocatable.Get(testGPU); got != tt.wantAllocatableGPU {
+				t.Errorf("Allocatable %s = %v, want %v", testGPU, got, tt.wantAllocatableGPU)
+			}
+			idleBefore, usedBefore := ni.Idle.Clone(), ni.Used.Clone()
+
+			task := NewTaskInfo(buildPod("c1", "p1", "", v1.PodPending, gpuRequest, []metav1.OwnerReference{}, map[string]string{}))
+			task.Status = tt.status
+			err := ni.AddTask(task)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("AddTask() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if got, want := ni.Idle.Get(testGPU), tt.wantAllocatableGPU-1000; got != want {
+				t.Errorf("Idle %s = %v, want %v", testGPU, got, want)
+			}
+			if clone := ni.Clone(); !clone.Allocatable.Equal(ni.Allocatable, Zero) || !clone.Idle.Equal(ni.Idle, Zero) || !clone.Used.Equal(ni.Used, Zero) {
+				t.Errorf("Clone must keep the DRA extended resources, got allocatable %s idle %s used %s, want %s %s %s",
+					clone.Allocatable, clone.Idle, clone.Used, ni.Allocatable, ni.Idle, ni.Used)
+			}
+
+			ni.RemoveTask(task)
+			if !ni.Idle.Equal(idleBefore, Zero) || !ni.Used.Equal(usedBefore, Zero) {
+				t.Errorf("RemoveTask must restore Idle and Used, got idle %s used %s, want %s %s", ni.Idle, ni.Used, idleBefore, usedBefore)
+			}
+		})
+	}
+}
+
+// TestNodeInfoSetDRAExtendedResources checks that a DeviceClass change applies to a node that already
+// has tasks, and that removing a task afterwards does not fail.
+func TestNodeInfoSetDRAExtendedResources(t *testing.T) {
+	gpuClass := &resourceapi.DeviceClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu.example.com"},
+		Spec:       resourceapi.DeviceClassSpec{ExtendedResourceName: ptr.To(string(testGPU))},
+	}
+	draExtendedResources := NewDRAExtendedResources([]*resourceapi.DeviceClass{gpuClass})
+	gpuRequest := BuildResourceList("1", "1Gi", ScalarResource{Name: string(testGPU), Value: "1"})
+
+	ni := NewNodeInfo(buildNode("n1", nil, BuildResourceList("4", "8Gi", ScalarResource{Name: "pods", Value: "10"})))
+	ni.SetDRAExtendedResources(draExtendedResources)
+	task := NewTaskInfo(buildPod("c1", "p1", "n1", v1.PodRunning, gpuRequest, []metav1.OwnerReference{}, map[string]string{}))
+	if err := ni.AddTask(task); err != nil {
+		t.Fatalf("AddTask() unexpected error: %v", err)
+	}
+
+	// The DeviceClass is deleted: the placeholder goes away, the task stays accounted in Used.
+	ni.SetDRAExtendedResources(EmptyResource())
+	if got := ni.Allocatable.Get(testGPU); got != 0 {
+		t.Errorf("Allocatable %s = %v after the DeviceClass is deleted, want 0", testGPU, got)
+	}
+	if got := ni.Used.Get(testGPU); got != 1000 {
+		t.Errorf("Used %s = %v, want 1000", testGPU, got)
+	}
+
+	ni.RemoveTask(task)
+	if got := ni.Used.Get(testGPU); got != 0 {
+		t.Errorf("Used %s = %v after RemoveTask, want 0", testGPU, got)
+	}
+
+	// The DeviceClass is created again: the node gets the placeholder back.
+	ni.SetDRAExtendedResources(draExtendedResources)
+	if got := ni.Idle.Get(testGPU); got != draExtendedResourcePlaceholder {
+		t.Errorf("Idle %s = %v, want %v", testGPU, got, float64(draExtendedResourcePlaceholder))
 	}
 }

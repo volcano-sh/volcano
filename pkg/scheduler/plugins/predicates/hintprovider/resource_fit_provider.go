@@ -30,7 +30,12 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 )
 
-type ResourceFitHintProvider struct{}
+// ResourceFitHintProvider wakes Jobs rejected by resource fit when Pod or Node events may make them fit.
+// DRAExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004); like
+// NodeInfo, a Node gets a placeholder for those it does not advertise. nil disables this.
+type ResourceFitHintProvider struct {
+	DRAExtendedResources *api.Resource
+}
 
 func (p *ResourceFitHintProvider) EventsToRegister(context.Context) ([]unschedulable.EventWithHint, error) {
 	podActionType := fwk.Delete
@@ -48,13 +53,13 @@ func (p *ResourceFitHintProvider) EventsToRegister(context.Context) ([]unschedul
 			Event:       fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.UpdateNodeAllocatable | fwk.UpdateNodeAnnotation},
 			JobKeysFn:   resourcefit.NodeGrowthJobKeys,
 			EventKeysFn: resourcefit.NodeGrowthEventKeys,
-			HintFn:      resourceFitNodeHint,
+			HintFn:      p.resourceFitNodeHint,
 		},
 		{
 			Event:       fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Add},
 			JobKeysFn:   resourcefit.NodeAddJobKeys,
 			EventKeysFn: resourcefit.NodeAddEventKeys,
-			HintFn:      resourceFitNodeHint,
+			HintFn:      p.resourceFitNodeHint,
 		},
 	}, nil
 }
@@ -97,7 +102,7 @@ func resourceFitPodHint(job *api.JobInfo, rejection unschedulable.Rejection, old
 	return resourceReleaseHint(job, rejection, api.GetPodResourceRequest(oldPod), api.GetPodResourceRequest(newPod)), nil
 }
 
-func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
+func (p *ResourceFitHintProvider) resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, oldObj, newObj any) (unschedulable.HintResult, error) {
 	newNode, ok := newObj.(*v1.Node)
 	if !ok || newNode == nil {
 		return unschedulable.HintWakeup, fmt.Errorf("expected new object to be *v1.Node, got %T", newObj)
@@ -105,7 +110,7 @@ func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, ol
 	// 1. A newly added Node triggers a retry when its allocatable resources can
 	// satisfy at least one rejected task's initial resource request.
 	if oldObj == nil {
-		return newNodeFitHint(job, rejection, api.NewNodeAllocatable(newNode)), nil
+		return newNodeFitHint(job, rejection, p.nodeAllocatable(newNode)), nil
 	}
 	oldNode, ok := oldObj.(*v1.Node)
 	if !ok || oldNode == nil {
@@ -114,7 +119,15 @@ func resourceFitNodeHint(job *api.JobInfo, rejection unschedulable.Rejection, ol
 
 	// 2. A Node update triggers a retry only when requested allocatable
 	// resources increase.
-	return allocatableIncreaseHint(job, rejection, api.NewNodeAllocatable(oldNode), api.NewNodeAllocatable(newNode)), nil
+	return allocatableIncreaseHint(job, rejection, p.nodeAllocatable(oldNode), p.nodeAllocatable(newNode)), nil
+}
+
+// nodeAllocatable returns the allocatable that Volcano's resource fit uses for node, including the
+// placeholder of the DRA extended resources that node does not advertise.
+func (p *ResourceFitHintProvider) nodeAllocatable(node *v1.Node) *api.Resource {
+	allocatable := api.NewNodeAllocatable(node)
+	api.AddDRAExtendedResources(allocatable, node, p.DRAExtendedResources)
+	return allocatable
 }
 
 // newNodeFitHint reports whether a newly added Node's allocatable resources can

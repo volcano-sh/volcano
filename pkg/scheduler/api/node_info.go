@@ -99,6 +99,30 @@ type NodeInfo struct {
 
 	// BindGeneration is used to check conflict before binding
 	BindGeneration int64
+
+	// draExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004).
+	// Those the node does not advertise get a placeholder in Allocatable and Idle, so that resource
+	// checks pass for them and the DRA plugin decides whether devices are available. nil disables this.
+	draExtendedResources *Resource
+}
+
+// SetDRAExtendedResources sets the extended resources backed by DRA and rebuilds the node's
+// resources, so that a DeviceClass change also applies to nodes that already exist.
+func (ni *NodeInfo) SetDRAExtendedResources(draExtendedResources *Resource) {
+	if ni.draExtendedResources == nil && draExtendedResources == nil {
+		return
+	}
+	ni.draExtendedResources = draExtendedResources
+	if ni.Node != nil {
+		ni.setNode(ni.Node)
+	}
+}
+
+// addDRAExtendedResources adds the placeholder of the DRA extended resources that the node does
+// not advertise to Allocatable and Idle.
+func (ni *NodeInfo) addDRAExtendedResources() {
+	AddDRAExtendedResources(ni.Allocatable, ni.Node, ni.draExtendedResources)
+	AddDRAExtendedResources(ni.Idle, ni.Node, ni.draExtendedResources)
 }
 
 // PodGroupOldState records podgroup old state
@@ -219,6 +243,8 @@ func (ni *NodeInfo) RefreshNumaSchedulerInfoByCrd() {
 // Clone used to clone nodeInfo Object
 func (ni *NodeInfo) Clone() *NodeInfo {
 	res := NewNodeInfo(ni.Node)
+	res.draExtendedResources = ni.draExtendedResources
+	res.addDRAExtendedResources()
 
 	for _, p := range ni.Tasks {
 		res.AddTask(p)
@@ -426,6 +452,7 @@ func (ni *NodeInfo) setNode(node *v1.Node) {
 	ni.Pipelined = EmptyResource()
 	ni.Idle = NewResource(node.Status.Allocatable).Add(ni.OversubscriptionResource)
 	ni.Used = EmptyResource()
+	ni.addDRAExtendedResources()
 
 	for _, ti := range ni.Tasks {
 		switch ti.Status {

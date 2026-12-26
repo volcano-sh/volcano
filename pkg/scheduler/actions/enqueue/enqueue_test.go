@@ -20,6 +20,11 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -29,6 +34,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/drf"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
+	"volcano.sh/volcano/pkg/scheduler/plugins/overcommit"
 	"volcano.sh/volcano/pkg/scheduler/plugins/proportion"
 	"volcano.sh/volcano/pkg/scheduler/plugins/sla"
 	"volcano.sh/volcano/pkg/scheduler/uthelper"
@@ -36,13 +42,25 @@ import (
 )
 
 func TestEnqueue(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, true)
+
 	plugins := map[string]framework.PluginBuilder{
 		drf.PluginName:        drf.New,
 		gang.PluginName:       gang.New,
 		sla.PluginName:        sla.New,
 		proportion.PluginName: proportion.New,
+		overcommit.PluginName: overcommit.New,
 	}
 	options.Default()
+
+	// KEP-5004: extendedGPU is not advertised by any node; a DeviceClass maps it to DRA devices.
+	const extendedGPU = "example.com/gpu"
+	gpuClassSelectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}
+	extendedGPUClass := util.BuildDeviceClass("gpu.example.com", gpuClassSelectors, nil)
+	extendedGPUClass.Spec.ExtendedResourceName = ptr.To(extendedGPU)
+	extendedGPURequest := api.BuildResourceList("1", "1G", api.ScalarResource{Name: extendedGPU, Value: "1"})
+	draOnlyNode := util.BuildNode("n1", api.BuildResourceList("4", "4G", api.ScalarResource{Name: "pods", Value: "10"}), nil)
 	tests := []uthelper.TestCommonStruct{
 		{
 			Name: "when podgroup status is inqueue",
@@ -121,6 +139,40 @@ func TestEnqueue(t *testing.T) {
 				"c1/pg1": scheduling.PodGroupPending,
 			},
 		},
+		{
+			Name: "podgroup requesting an extended resource backed by a DeviceClass is enqueued",
+			PodGroups: []*schedulingv1.PodGroup{
+				util.BuildPodGroupWithMinResources("pg1", "c1", "c1", 1, nil, extendedGPURequest, schedulingv1.PodGroupPending),
+			},
+			Pods: []*v1.Pod{
+				util.BuildPod("c1", "p1", "", v1.PodPending, extendedGPURequest, "pg1", nil, nil),
+			},
+			Nodes:         []*v1.Node{draOnlyNode},
+			DeviceClasses: []*resourcev1.DeviceClass{extendedGPUClass},
+			Queues: []*schedulingv1.Queue{
+				util.BuildQueue("c1", 1, api.BuildResourceList("4", "4G")),
+			},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"c1/pg1": scheduling.PodGroupInqueue,
+			},
+		},
+		{
+			Name: "podgroup requesting an extended resource without a DeviceClass mapping is not enqueued",
+			PodGroups: []*schedulingv1.PodGroup{
+				util.BuildPodGroupWithMinResources("pg1", "c1", "c1", 1, nil, extendedGPURequest, schedulingv1.PodGroupPending),
+			},
+			Pods: []*v1.Pod{
+				util.BuildPod("c1", "p1", "", v1.PodPending, extendedGPURequest, "pg1", nil, nil),
+			},
+			Nodes:         []*v1.Node{draOnlyNode},
+			DeviceClasses: []*resourcev1.DeviceClass{util.BuildDeviceClass("gpu.example.com", gpuClassSelectors, nil)},
+			Queues: []*schedulingv1.Queue{
+				util.BuildQueue("c1", 1, api.BuildResourceList("4", "4G")),
+			},
+			ExpectStatus: map[api.JobID]scheduling.PodGroupPhase{
+				"c1/pg1": scheduling.PodGroupPending,
+			},
+		},
 	}
 
 	trueValue := true
@@ -148,6 +200,10 @@ func TestEnqueue(t *testing.T) {
 				{
 					Name:            gang.PluginName,
 					EnabledJobOrder: &trueValue,
+				},
+				{
+					Name:               overcommit.PluginName,
+					EnabledJobEnqueued: &trueValue,
 				},
 			},
 		},
