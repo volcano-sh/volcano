@@ -373,3 +373,55 @@ func TestSelectMinimalVictimsAndPlan_SearchesBoundaryBundleInLogSimulations(t *t
 		})
 	}
 }
+
+// TestSelectMinimalVictimsAndPlan_ReprievesSameNodeRedundantBundles covers the gap
+// off-node pruning cannot reach: small bundles on the placed node itself are selected
+// first, then a later WHOLE bundle on the same node is sufficient on its own, so the
+// small bundles must be reprieved instead of evicted.
+func TestSelectMinimalVictimsAndPlan_ReprievesSameNodeRedundantBundles(t *testing.T) {
+	ensureServerOptsForTest()
+
+	jobID := api.JobID("ns/preemptor")
+	job := api.NewJobInfo(jobID, makeTaskWithCPU(jobID, "p1", 4000))
+
+	node := newTestNode("n1", 12000)
+	small1ID := api.JobID("ns/small-1")
+	small2ID := api.JobID("ns/small-2")
+	bigID := api.JobID("ns/big")
+	fillerID := api.JobID("ns/filler")
+	small1Tasks := addVictims(t, node, small1ID, "s1")
+	small2Tasks := addVictims(t, node, small2ID, "s2")
+	bigTasks := addVictims(t, node, bigID, "b1", "b2", "b3", "b4")
+	filler := makeTaskWithCPU(fillerID, "f1", 6000)
+	filler.Status = api.Running
+	filler.NodeName = node.Name
+	assert.NoError(t, node.AddTask(filler))
+
+	small1Job := api.NewJobInfo(small1ID, small1Tasks...)
+	small2Job := api.NewJobInfo(small2ID, small2Tasks...)
+	bigJob := api.NewJobInfo(bigID, bigTasks...)
+	fillerJob := api.NewJobInfo(fillerID, filler)
+
+	ssn := &framework.Session{
+		Jobs: map[api.JobID]*api.JobInfo{
+			jobID: job, small1ID: small1Job, small2ID: small2Job, bigID: bigJob, fillerID: fillerJob,
+		},
+		Nodes: map[string]*api.NodeInfo{node.Name: node},
+	}
+	hn := testDomainHyperNode(ssn, framework.ClusterTopHyperNode, []*api.NodeInfo{node})
+
+	bundles := []*Bundle{
+		{Type: BundleSafe, Job: small1Job, Tasks: small1Tasks, LocalRes: sumTasks(small1Tasks), GlobalRes: api.EmptyResource()},
+		{Type: BundleSafe, Job: small2Job, Tasks: small2Tasks, LocalRes: sumTasks(small2Tasks), GlobalRes: api.EmptyResource()},
+		{Type: BundleWhole, Job: bigJob, Tasks: bigTasks, LocalRes: sumTasks(bigTasks), GlobalRes: api.EmptyResource()},
+	}
+
+	stmt := framework.NewStatement(ssn)
+	_, ok := SelectMinimalVictimsAndPlan(ssn, stmt, nil, job, hn, bundles,
+		api.EmptyResource(), &api.Resource{MilliCPU: 4000}, "test", true)
+
+	assert.True(t, ok)
+	assert.Equal(t, []string{"b1", "b2", "b3", "b4"}, evictedNames(bigJob))
+	assert.Empty(t, evictedNames(small1Job), "redundant same-node bundle should be reprieved")
+	assert.Empty(t, evictedNames(small2Job), "redundant same-node bundle should be reprieved")
+}
