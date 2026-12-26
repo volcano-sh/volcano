@@ -896,7 +896,7 @@ func (ji *JobInfo) Clone() *JobInfo {
 	for subJobID, subJob := range ji.SubJobs {
 		if sji, found := info.SubJobs[subJobID]; found {
 			sji.CloneStatusFrom(subJob)
-		} else {
+		} else if len(subJob.Tasks) > 0 {
 			klog.Errorf("Failed to clone subJob %s for job %s", subJob.UID, ji.UID)
 		}
 	}
