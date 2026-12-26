@@ -319,6 +319,11 @@ func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) error {
 			node := sc.Nodes[ti.NodeName]
 			if node != nil {
 				node.RemoveTask(ti)
+				// An informer-miss may have retained a Pod-created placeholder.
+				// Drop it when the last task leaves, unless it holds NUMA data.
+				if node.Node == nil && len(node.Tasks) == 0 && node.NumaInfo == nil && len(node.UnassignedNumaPods) == 0 {
+					delete(sc.Nodes, ti.NodeName)
+				}
 			}
 		}
 	}
@@ -588,7 +593,11 @@ func (sc *SchedulerCache) AddOrUpdateNode(node *v1.Node) error {
 func (sc *SchedulerCache) RemoveNode(nodeName string) error {
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
+	return sc.removeNodeLocked(nodeName)
+}
 
+// Assumes that lock is already acquired.
+func (sc *SchedulerCache) removeNodeLocked(nodeName string) error {
 	for i, name := range sc.NodeList {
 		if name == nodeName {
 			sc.NodeList = append(sc.NodeList[:i], sc.NodeList[i+1:]...)
@@ -684,11 +693,20 @@ func (sc *SchedulerCache) SyncNode(nodeName string) error {
 	node, err := sc.nodeInformer.Lister().Get(nodeName)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			var oldNode *v1.Node
-			if sc.unschedulableJobCache != nil {
-				oldNode = sc.nodeObject(nodeName)
+			sc.Mutex.Lock()
+			cached := sc.Nodes[nodeName]
+			// A bound Pod can arrive before its Node informer entry. The
+			// placeholder is not schedulable; keep its tasks for SetNode.
+			if cached != nil && cached.Node == nil && len(cached.Tasks) > 0 {
+				sc.Mutex.Unlock()
+				return nil
 			}
-			deleteErr := sc.RemoveNode(nodeName)
+			var oldNode *v1.Node
+			if sc.unschedulableJobCache != nil && cached != nil {
+				oldNode = cached.Node
+			}
+			deleteErr := sc.removeNodeLocked(nodeName)
+			sc.Mutex.Unlock()
 			if deleteErr != nil {
 				klog.Errorf("Failed to delete node <%s> and remove from cache: %s", nodeName, deleteErr.Error())
 				return deleteErr
