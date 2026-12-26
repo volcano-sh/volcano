@@ -21,6 +21,7 @@ import (
 	"os"
 	"sort"
 	"time"
+	_ "time/tzdata" // the image has no zoneinfo, CronJob timeZone needs it
 
 	"github.com/spf13/pflag"
 	"go.uber.org/automaxprocs/maxprocs"
