@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -295,43 +294,45 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	// record that we are evicting the pod
 	de.recorder.AnnotatedEventf(p, annotations, v1.EventTypeWarning, "Evict", "%s", evictMsg)
 
+	ctx := context.TODO()
+	pods := de.kubeclient.CoreV1().Pods(p.Namespace)
 	pod := p.DeepCopy()
-	condition := &v1.PodCondition{
-		Type:    v1.PodReady,
-		Status:  v1.ConditionFalse,
-		Reason:  "Evict",
-		Message: evictMsg,
+	// An asynchronous bind can advance the resource version before eviction.
+	// Refresh only on conflict and never follow a reused name to a new Pod.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if pod == nil {
+			current, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != p.UID {
+				// The original Pod is already gone.
+				return nil
+			}
+			pod = current
+		}
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.PodReady, Status: v1.ConditionFalse, Reason: "Evict", Message: evictMsg,
+		})
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.DisruptionTarget, Status: v1.ConditionTrue,
+			Reason:  v1.PodReasonPreemptionByScheduler,
+			Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
+		})
+		_, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			pod = nil
+		}
+		return err
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
 	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-	}
-
-	condition = &v1.PodCondition{
-		Type:    v1.DisruptionTarget,
-		Status:  v1.ConditionTrue,
-		Reason:  v1.PodReasonPreemptionByScheduler,
-		Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
-	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-	}
-
-	updatedPod, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{})
-	if err != nil {
-		klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
+	if err != nil || pod == nil {
 		return err
 	}
-	pod = updatedPod
-	// A successful marker suppresses workload failure policies for scheduler
-	// evictions. Failure is best-effort: preserve eviction progress and let the
-	// existing controller policy handle an unmarked deletion.
-	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).Patch(context.TODO(), p.Name,
-		types.JSONPatchType, util.OutOfSyncPodPatch(pod), metav1.PatchOptions{}); err != nil {
-		klog.ErrorS(err, "Failed to mark scheduler eviction as out of sync", "pod", klog.KObj(p))
-	}
-	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}
+	if err := pods.Delete(ctx, p.Name, opts); err != nil && !apierrors.IsNotFound(err) {
 		klog.Errorf("Failed to evict pod <%v/%v>: %#v", p.Namespace, p.Name, err)
 		return err
 	}
