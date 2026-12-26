@@ -318,6 +318,19 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 		specChanged = membersChanged || tierChanged || oldSpec.TierName != hn.Spec.TierName
 	}
 
+	// A cached claimant may be retried after its previous owner releases a
+	// member, even though the claimant's spec has not changed.
+	ownershipChanged := false
+	for _, member := range hn.Spec.Members {
+		if member.Type == topologyv1alpha1.MemberTypeHyperNode && member.Selector.ExactMatch != nil {
+			child := hni.hyperNodes[member.Selector.ExactMatch.Name]
+			if !membersChanged && child != nil && child.Parent == "" {
+				ownershipChanged = true
+				break
+			}
+		}
+	}
+
 	// A deterministic parent choice is needed when informer delivery order
 	// differs after a scheduler restart. Creation time is only a stable proxy:
 	// it does not record when a HyperNode first claimed a member.
@@ -331,14 +344,14 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 	}
 
 	// Fast-path: skip all rebuild work when the spec is unchanged AND the HyperNode
-	// has only exact-match members.
+	// has only exact-match members with no released ownership to re-evaluate.
 	//
 	// Regex/label-match members resolve to a node set that depends on current cluster
 	// state (i.e. which nodes exist), not just the spec. When a node is added or
 	// deleted, UpdateHyperNode is called with the same unchanged spec to trigger a
 	// re-evaluation of the selector. In that case we must NOT skip the rebuild even
 	// though specChanged == false.
-	if !specChanged && exists && !hyperNodeHasRegexOrLabelMember(hn) {
+	if !specChanged && !ownershipChanged && exists && !hyperNodeHasRegexOrLabelMember(hn) {
 		old.HyperNode = hn
 		old.tier = hn.Spec.Tier
 		old.tierName = hn.Spec.TierName
@@ -384,7 +397,7 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 	// - members (spec) changed, OR
 	// - this HyperNode uses regex/label selectors whose resolved node set may have
 	//   changed because a cluster node was added or deleted.
-	if membersChanged || hyperNodeHasRegexOrLabelMember(hn) {
+	if membersChanged || ownershipChanged || hyperNodeHasRegexOrLabelMember(hn) {
 		nodes, err := hni.nodeLister.List(labels.Everything())
 		if err != nil {
 			klog.ErrorS(err, "Failed to list nodes", "hyperNodeName", name)
@@ -393,7 +406,7 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 		}
 
 		var rebuildErr error
-		if preferredParentConflict {
+		if preferredParentConflict || ownershipChanged {
 			rebuildErr = hni.rebuildAllCache(nodes)
 		} else {
 			rebuildErr = hni.rebuildCache(name, nodes)
@@ -418,7 +431,7 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 
 		hni.setReady(true)
 	}
-	effectiveTopologyChanged := specChanged
+	effectiveTopologyChanged := specChanged || ownershipChanged
 	if previousResolvedNodes != nil {
 		for _, ancestor := range hni.hyperNodes.GetAncestors(name) {
 			before, existedBefore := previousResolvedNodes[ancestor]
@@ -608,7 +621,11 @@ func (hni *HyperNodesInfo) updateParent(hn *topologyv1alpha1.HyperNode) sets.Set
 
 	removedMembers := oldMembers.Difference(newMembers)
 	for member := range removedMembers {
-		hni.resetParent(member)
+		if child := hni.hyperNodes[member]; child != nil && child.Parent == hn.Name {
+			hni.resetParent(member)
+		} else {
+			removedMembers.Delete(member)
+		}
 	}
 	return removedMembers
 }
@@ -915,7 +932,9 @@ func (hni *HyperNodesInfo) updateHyperNodesSetByTier(hyperNode *topologyv1alpha1
 func (hni *HyperNodesInfo) removeParent(name string) {
 	children := hni.HyperNodeChildren(name)
 	for child := range children {
-		hni.resetParent(child)
+		if info := hni.hyperNodes[child]; info != nil && info.Parent == name {
+			hni.resetParent(child)
+		}
 	}
 }
 
