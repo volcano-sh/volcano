@@ -1828,6 +1828,59 @@ func TestSchedulerCache_DeleteHyperNode(t *testing.T) {
 	}
 }
 
+func TestSchedulerCache_RequeuesHyperNodeClaimWhenParentReleasesChild(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		name := "update"
+		if deleting {
+			name = "delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			sc := NewDefaultMockSchedulerCache("volcano")
+			t.Cleanup(sc.hyperNodesQueue.ShutDown)
+			store := sc.hyperNodeInformer.Informer().GetIndexer()
+			rack := schedulingapi.BuildHyperNode("rack", 1, []schedulingapi.MemberConfig{
+				{Name: "worker", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			members := []schedulingapi.MemberConfig{
+				{Name: rack.Name, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			}
+			oldParent := schedulingapi.BuildHyperNode("old-spine", 2, members)
+			newParent := schedulingapi.BuildHyperNode("new-spine", 2, members)
+			oldParent.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+			newParent.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
+			for _, hn := range []*topologyv1alpha1.HyperNode{rack, oldParent, newParent} {
+				require.NoError(t, store.Add(hn))
+			}
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+rack.Name))
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+oldParent.Name))
+			require.ErrorContains(t, sc.SyncHyperNode("hyperNode/"+newParent.Name), "already has a parent")
+			assert.True(t, sc.HyperNodesInfo.Ready())
+			assert.Nil(t, sc.HyperNodesInfo.HyperNode(newParent.Name))
+			assert.Equal(t, oldParent.Name, sc.HyperNodesInfo.HyperNodes()[rack.Name].Parent)
+
+			if deleting {
+				require.NoError(t, store.Delete(oldParent))
+			} else {
+				released := schedulingapi.BuildHyperNode(oldParent.Name, 2, []schedulingapi.MemberConfig{
+					{Name: "other-rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				})
+				require.NoError(t, store.Update(released))
+			}
+			require.NoError(t, sc.SyncHyperNode("hyperNode/"+oldParent.Name))
+			require.Equal(t, 1, sc.hyperNodesQueue.Len())
+			item, shutdown := sc.hyperNodesQueue.Get()
+			require.False(t, shutdown)
+			defer sc.hyperNodesQueue.Done(item)
+			assert.Equal(t, "hyperNode/"+newParent.Name, item.Object)
+
+			require.NoError(t, sc.SyncHyperNode(item.Object))
+			assert.True(t, sc.HyperNodesInfo.Ready())
+			assert.Equal(t, newParent.Name, sc.HyperNodesInfo.HyperNodes()[rack.Name].Parent)
+			assert.Equal(t, sets.New("worker"), sc.HyperNodesInfo.RealNodesSet()[newParent.Name])
+		})
+	}
+}
+
 func TestSchedulerCache_SyncHyperNode(t *testing.T) {
 	exactSelector := "exact"
 	regexSelector := "regex"
@@ -2708,4 +2761,86 @@ func TestPodEventsInvalidatePlacementWithoutRecomputing(t *testing.T) {
 	}
 	assert.Greater(t, job.TaskPlacementGeneration, generation)
 	assert.Equal(t, "persisted", job.AllocatedHyperNode, "Session reconciliation owns clearing stale placement")
+}
+
+func TestSchedulerCache_CompetingHyperNodeRelease(t *testing.T) {
+	tests := []struct {
+		name          string
+		releaseWinner bool
+		deleting      bool
+	}{
+		{name: "delete winner", releaseWinner: true, deleting: true},
+		{name: "update winner", releaseWinner: true},
+		{name: "delete loser", deleting: true},
+		{name: "update loser"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := NewDefaultMockSchedulerCache("volcano")
+			t.Cleanup(sc.hyperNodesQueue.ShutDown)
+			store := sc.hyperNodeInformer.Informer().GetIndexer()
+			processNext := func(want string) {
+				t.Helper()
+				require.Positive(t, sc.hyperNodesQueue.Len())
+				item, shutdown := sc.hyperNodesQueue.Get()
+				require.False(t, shutdown)
+				defer sc.hyperNodesQueue.Done(item)
+				require.Equal(t, "hyperNode/"+want, item.Object)
+				require.NoError(t, sc.SyncHyperNode(item.Object))
+			}
+			rack := schedulingapi.BuildHyperNode("rack", 1, []schedulingapi.MemberConfig{
+				{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			members := []schedulingapi.MemberConfig{
+				{Name: rack.Name, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			}
+			winner := schedulingapi.BuildHyperNode("spine-a", 2, members)
+			loser := schedulingapi.BuildHyperNode("spine-z", 2, members)
+			winner.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+			loser.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+			for _, hn := range []*topologyv1alpha1.HyperNode{rack, loser, winner} {
+				require.NoError(t, store.Add(hn))
+				sc.AddHyperNode(hn, false)
+				processNext(hn.Name)
+			}
+			checkOwner := func(owner string) {
+				t.Helper()
+				assert.Equal(t, owner, sc.HyperNodesInfo.HyperNodes()[rack.Name].Parent)
+				assert.Equal(t, sets.New("rack"), sc.HyperNodesInfo.HyperNodes()[owner].Children)
+				assert.Equal(t, sets.New("node-a"), sc.HyperNodesInfo.RealNodesSet()[owner])
+				assert.Equal(t, sets.New("node-a"), sc.HyperNodesInfo.RealNodesSet()[rack.Name])
+				assert.True(t, sc.HyperNodesInfo.Ready())
+			}
+			checkOwner(winner.Name)
+			assert.Empty(t, sc.HyperNodesInfo.HyperNodes()[loser.Name].Children)
+			assert.Empty(t, sc.HyperNodesInfo.RealNodesSet()[loser.Name])
+			departing, remaining := loser, winner
+			if tt.releaseWinner {
+				departing, remaining = winner, loser
+			}
+			if tt.deleting {
+				require.NoError(t, store.Delete(departing))
+				sc.DeleteHyperNode(departing)
+			} else {
+				updated := departing.DeepCopy()
+				updated.Spec.Members = nil
+				require.NoError(t, store.Update(updated))
+				sc.UpdateHyperNode(departing, updated)
+			}
+			processNext(departing.Name)
+			if !tt.releaseWinner {
+				checkOwner(remaining.Name)
+			}
+			// Consume the claim requeued from the informer with its unchanged spec.
+			processNext(remaining.Name)
+			checkOwner(remaining.Name)
+			if tt.deleting {
+				assert.Nil(t, sc.HyperNodesInfo.HyperNode(departing.Name))
+			} else {
+				assert.Empty(t, sc.HyperNodesInfo.HyperNodes()[departing.Name].Children)
+				assert.Empty(t, sc.HyperNodesInfo.RealNodesSet()[departing.Name])
+			}
+			assert.Zero(t, sc.hyperNodesQueue.Len())
+		})
+	}
 }
