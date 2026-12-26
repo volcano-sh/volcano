@@ -1011,6 +1011,55 @@ func TestValidateJobCreate(t *testing.T) {
 			ret:            " either VolumeClaim or VolumeClaimName must be specified;",
 			ExpectErr:      true,
 		},
+		{
+			Name:                     "volume with both VolumeClaimName and VolumeClaim",
+			PodLevelResourcesEnabled: false,
+			Job: v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "conflicting-volume",
+					Namespace: namespace,
+				},
+				Spec: v1alpha1.JobSpec{
+					MinAvailable: 1,
+					Queue:        "default",
+					Tasks: []v1alpha1.TaskSpec{
+						{
+							Name:     "task-1",
+							Replicas: 1,
+							Template: v1.PodTemplateSpec{
+								ObjectMeta: metav1.ObjectMeta{
+									Labels: map[string]string{"name": "test"},
+								},
+								Spec: v1.PodSpec{
+									Containers: []v1.Container{
+										{
+											Name:  "fake-name",
+											Image: "busybox:1.24",
+										},
+									},
+								},
+							},
+						},
+					},
+					Policies: []v1alpha1.LifecyclePolicy{
+						{
+							Event:  busv1alpha1.AnyEvent,
+							Action: busv1alpha1.AbortJobAction,
+						},
+					},
+					Volumes: []v1alpha1.VolumeSpec{
+						{
+							MountPath:       "/var",
+							VolumeClaimName: "pvc1",
+							VolumeClaim:     &v1.PersistentVolumeClaimSpec{},
+						},
+					},
+				},
+			},
+			reviewResponse: admissionv1.AdmissionResponse{Allowed: true},
+			ret:            "conflict: If you want to use an existing PVC, just specify VolumeClaimName.",
+			ExpectErr:      true,
+		},
 		// task Policy with any event and other events
 		{
 			Name:                     "taskpolicy-withAnyandOthrEvent",
