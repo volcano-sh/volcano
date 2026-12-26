@@ -35,6 +35,10 @@ import (
 // Operation type
 type Operation int8
 
+// ErrRollbackFailed marks a trial whose rollback did not complete. Callers must
+// stop using that trial's candidate state and handle the error at their own scope.
+var ErrRollbackFailed = errors.New("statement rollback failed")
+
 const (
 	// Evict op
 	Evict = iota
@@ -45,9 +49,10 @@ const (
 )
 
 type operation struct {
-	name   Operation
-	task   *api.TaskInfo
-	reason string
+	name                Operation
+	task                *api.TaskInfo
+	reason              string
+	previousPodNodeName string
 }
 
 // Statement structure
@@ -66,6 +71,18 @@ func NewStatement(ssn *Session) *Statement {
 // AddOperation adds operation to statement
 func (s *Statement) Operations() []operation {
 	return s.operations
+}
+
+// TouchedNodeNames returns the nodes whose Session state this statement changed.
+// Callers use the names to invalidate domain-local placement results.
+func (s *Statement) TouchedNodeNames() []string {
+	names := make([]string, 0, len(s.operations))
+	for _, op := range s.operations {
+		if op.task != nil && op.task.NodeName != "" {
+			names = append(names, op.task.NodeName)
+		}
+	}
+	return names
 }
 
 // HasEvictions returns whether the statement contains at least one eviction operation.
@@ -161,11 +178,17 @@ func (s *Statement) unevict(reclaimee *api.TaskInfo) error {
 
 // Pipeline the task for the node
 func (s *Statement) Pipeline(task *api.TaskInfo, hostname string, evictionOccurred bool) (err error) {
+	if node := s.ssn.Nodes[hostname]; node != nil {
+		if _, occupied := node.Tasks[api.PodKey(task.Pod)]; occupied {
+			return fmt.Errorf("task %s already exists on node %s", task.UID, hostname)
+		}
+	}
 	defer func() {
 		if err == nil {
 			return
 		}
-		if rollbackErr := s.unPipeline(task); rollbackErr != nil {
+		if rollbackErr := s.unPipeline(task, false); rollbackErr != nil {
+			err = errors.Join(err, ErrRollbackFailed, rollbackErr)
 			klog.Errorf("Failed to rollback pipeline for task <%v/%v> on node <%v> in Session <%v>: %v",
 				task.Namespace, task.Name, hostname, s.ssn.UID, rollbackErr)
 		}
@@ -231,24 +254,31 @@ func (s *Statement) pipeline(task *api.TaskInfo) {
 }
 
 func (s *Statement) UnPipeline(task *api.TaskInfo) error {
-	return s.unPipeline(task)
+	return s.unPipeline(task, true)
 }
 
-func (s *Statement) unPipeline(task *api.TaskInfo) error {
+func (s *Statement) unPipeline(task *api.TaskInfo, expectedOnNode bool) error {
+	var cleanupErrors []error
 	job, found := s.ssn.Jobs[task.Job]
 	if found {
 		job.UpdateTaskStatus(task, api.Pending)
 	} else {
 		klog.Errorf("Failed to find Job <%s> in Session <%s> index when unpipeline.", task.Job, s.ssn.UID)
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("job %s missing while unpipelining task %s", task.Job, task.UID))
 	}
 
 	if node, found := s.ssn.Nodes[task.NodeName]; found {
-		node.RemoveTask(task)
-		klog.V(3).Infof("After unpipelined Task <%v/%v> to Node <%v>: idle <%v>, used <%v>, releasing <%v>",
-			task.Namespace, task.Name, node.Name, node.Idle, node.Used, node.Releasing)
-	} else {
+		if pipelinedTask, exists := node.Tasks[api.PodKey(task.Pod)]; exists && pipelinedTask.UID == task.UID {
+			node.RemoveTask(task)
+			klog.V(3).Infof("After unpipelined Task <%v/%v> to Node <%v>: idle <%v>, used <%v>, releasing <%v>",
+				task.Namespace, task.Name, node.Name, node.Idle, node.Used, node.Releasing)
+		} else if expectedOnNode {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("task %s missing from node %s during pipeline rollback", task.UID, task.NodeName))
+		}
+	} else if task.NodeName != "" {
 		klog.Errorf("Failed to find Node <%s> in Session <%s> index when unpipeline.",
 			task.NodeName, s.ssn.UID)
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("node %s missing while unpipelining task %s", task.NodeName, task.UID))
 	}
 
 	for _, eh := range s.ssn.eventHandlers {
@@ -257,6 +287,9 @@ func (s *Statement) unPipeline(task *api.TaskInfo) error {
 				Task: task,
 			}
 			eh.DeallocateFunc(eventInfo)
+			if eventInfo.Err != nil {
+				cleanupErrors = append(cleanupErrors, eventInfo.Err)
+			}
 		}
 	}
 	task.NodeName = ""
@@ -264,17 +297,26 @@ func (s *Statement) unPipeline(task *api.TaskInfo) error {
 	task.PreserveNomination = false
 	task.JobAllocatedHyperNode = ""
 
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 // Allocate the task to node
 func (s *Statement) Allocate(task *api.TaskInfo, nodeInfo *api.NodeInfo) (err error) {
+	if nodeInfo == nil {
+		return fmt.Errorf("cannot allocate task %s to a missing node", task.UID)
+	}
+	if _, occupied := nodeInfo.Tasks[api.PodKey(task.Pod)]; occupied {
+		return fmt.Errorf("task %s already exists on node %s", task.UID, nodeInfo.Name)
+	}
+	previousPodNodeName := task.Pod.Spec.NodeName
 	defer func() {
 		if err != nil {
-			if rollbackErr := s.unallocate(task); rollbackErr != nil {
+			if rollbackErr := s.unallocate(task, false); rollbackErr != nil {
+				err = errors.Join(err, ErrRollbackFailed, rollbackErr)
 				klog.Errorf("Failed to rollback allocation for Task <%v/%v> on node <%v> in Session <%v>: %v",
 					task.Namespace, task.Name, nodeInfo.Name, s.ssn.UID, rollbackErr)
 			}
+			task.Pod.Spec.NodeName = previousPodNodeName
 		}
 	}()
 	errInfos := make([]error, 0)
@@ -331,8 +373,9 @@ func (s *Statement) Allocate(task *api.TaskInfo, nodeInfo *api.NodeInfo) (err er
 		// Update status in session
 		klog.V(3).Info("Allocating operations ...")
 		s.operations = append(s.operations, operation{
-			name: Allocate,
-			task: task,
+			name:                Allocate,
+			task:                task,
+			previousPodNodeName: previousPodNodeName,
 		})
 	}
 
@@ -358,7 +401,8 @@ func (s *Statement) allocate(task *api.TaskInfo) error {
 }
 
 // unallocate the pod for task
-func (s *Statement) unallocate(task *api.TaskInfo) error {
+func (s *Statement) unallocate(task *api.TaskInfo, expectedOnNode bool) error {
+	var cleanupErrors []error
 	// Update status in session
 	job, found := s.ssn.Jobs[task.Job]
 	if found {
@@ -366,30 +410,61 @@ func (s *Statement) unallocate(task *api.TaskInfo) error {
 	} else {
 		klog.Errorf("Failed to find Job <%s> in Session <%s> index when unallocating.",
 			task.Job, s.ssn.UID)
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("job %s missing while unallocating task %s", task.Job, task.UID))
 	}
 
 	if node, found := s.ssn.Nodes[task.NodeName]; found {
-		klog.V(3).Infof("Remove Task <%v> on node <%v>", task.Name, task.NodeName)
-		node.RemoveTask(task)
+		// NodeInfo stores a clone, so compare task identity rather than pointers.
+		// Allocate rejects an existing Pod key before any state mutation.
+		if allocatedTask, allocated := node.Tasks[api.PodKey(task.Pod)]; allocated && allocatedTask.UID == task.UID {
+			klog.V(3).Infof("Remove Task <%v> on node <%v>", task.Name, task.NodeName)
+			node.RemoveTask(task)
+		} else if expectedOnNode {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("task %s missing from node %s during rollback", task.UID, task.NodeName))
+		}
+	} else if task.NodeName != "" {
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("node %s missing while unallocating task %s", task.NodeName, task.UID))
 	}
 
 	for _, eh := range s.ssn.eventHandlers {
 		if eh.DeallocateFunc != nil {
-			eh.DeallocateFunc(&Event{
+			eventInfo := &Event{
 				Task: task,
-			})
+			}
+			eh.DeallocateFunc(eventInfo)
+			if eventInfo.Err != nil {
+				cleanupErrors = append(cleanupErrors, eventInfo.Err)
+			}
 		}
+	}
+	if task.Pod != nil && task.Pod.Spec.NodeName == task.NodeName {
+		task.Pod.Spec.NodeName = ""
 	}
 	task.NodeName = ""
 	task.JobAllocatedHyperNode = ""
 
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 // Discard operation for evict, pipeline and allocate
 func (s *Statement) Discard() {
+	if err := s.DiscardWithError(); err != nil {
+		klog.ErrorS(err, "Failed to discard statement operations")
+	}
+}
+
+// DiscardWithError reverses operations and reports cleanup failures to callers
+// that must not retry scheduling from an uncertain state.
+func (s *Statement) DiscardWithError() error {
+	return s.discardFrom(0)
+}
+
+// discardFrom only reverses operations added after start. Recovery can be
+// attempted on a statement that already owns earlier operations.
+func (s *Statement) discardFrom(start int) error {
 	klog.V(3).Info("Discarding operations ...")
-	for i := len(s.operations) - 1; i >= 0; i-- {
+	var cleanupErrors []error
+	for i := len(s.operations) - 1; i >= start; i-- {
 		op := s.operations[i]
 		op.task.GenerateLastTxContext()
 		switch op.name {
@@ -397,20 +472,31 @@ func (s *Statement) Discard() {
 			err := s.unevict(op.task)
 			if err != nil {
 				klog.Errorf("Failed to unevict task: %s", err.Error())
+				cleanupErrors = append(cleanupErrors, err)
 			}
 		case Pipeline:
-			err := s.unPipeline(op.task)
+			err := s.unPipeline(op.task, true)
 			if err != nil {
 				klog.Errorf("Failed to unpipeline task: %s", err.Error())
+				cleanupErrors = append(cleanupErrors, err)
 			}
 		case Allocate:
-			err := s.unallocate(op.task)
+			err := s.unallocate(op.task, true)
+			if op.task.Pod != nil {
+				op.task.Pod.Spec.NodeName = op.previousPodNodeName
+			}
 			if err != nil {
 				klog.Errorf("Failed to unallocate task: %s", err.Error())
+				cleanupErrors = append(cleanupErrors, err)
 			}
 		}
 	}
-	s.operations = nil
+	if start == 0 {
+		s.operations = nil
+	} else {
+		s.operations = s.operations[:start]
+	}
+	return errors.Join(cleanupErrors...)
 }
 
 // Commit operation for evict and pipeline
@@ -429,8 +515,11 @@ func (s *Statement) Commit() {
 		case Allocate:
 			err := s.allocate(op.task)
 			if err != nil {
-				if e := s.unallocate(op.task); e != nil {
+				if e := s.unallocate(op.task, true); e != nil {
 					klog.Errorf("Failed to unallocate task <%v/%v>: %v.", op.task.Namespace, op.task.Name, e)
+				}
+				if op.task.Pod != nil {
+					op.task.Pod.Spec.NodeName = op.previousPodNodeName
 				}
 				klog.Errorf("Failed to allocate task <%v/%v>: %v.", op.task.Namespace, op.task.Name, err)
 			}
@@ -460,19 +549,26 @@ func SaveOperations(stmts ...*Statement) *Statement {
 			task := op.task.Clone()
 			task.EvictionOccurred = op.task.EvictionOccurred
 			stmtTmp.operations = append(stmtTmp.operations, operation{
-				name:   op.name,
-				task:   task,
-				reason: op.reason,
+				name:                op.name,
+				task:                task,
+				reason:              op.reason,
+				previousPodNodeName: op.previousPodNodeName,
 			})
 		}
 	}
 	return stmtTmp
 }
 
-func (s *Statement) RecoverOperations(stmt *Statement) error {
+func (s *Statement) RecoverOperations(stmt *Statement) (err error) {
 	if stmt == nil {
 		return errors.New("statement is nil")
 	}
+	start := len(s.operations)
+	defer func() {
+		if err != nil && len(s.operations) > start {
+			err = errors.Join(err, s.discardFrom(start))
+		}
+	}()
 	s.outputOperations("Recover operations: ", 4)
 	for _, op := range stmt.operations {
 		switch op.name {
