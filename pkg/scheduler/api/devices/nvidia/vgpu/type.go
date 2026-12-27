@@ -57,6 +57,13 @@ const (
 	vGPUControllerHAMICore        = "hami-core"
 	vGPUControllerMIG             = "mig"
 	vGPUControllerMPS             = "mps"
+	// vGPUControllerFlexibleMIG names the handler of a "mig" node that reports its MIG profiles.
+	vGPUControllerFlexibleMIG = "mig-flexible"
+
+	// NodeMigProfilesAnnotation holds the MIG profiles and placements of each GPU, reported by the device plugin.
+	NodeMigProfilesAnnotation = "volcano.sh/node-vgpu-mig-profiles"
+	// MigProfilePreferenceAnnotation lists the MIG profiles a pod would rather get, most wanted first.
+	MigProfilePreferenceAnnotation = "nvidia.com/mig-profile-preference"
 )
 
 var (

@@ -36,6 +36,10 @@ func (f HAMICoreFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, st
 	return true, gd.UUID
 }
 
+func (f HAMICoreFactory) RollbackTryAddPod(gd *GPUDevice, mem uint, core uint, devID string) {
+	rollbackUsage(gd, mem, core)
+}
+
 func (f HAMICoreFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, devID string) error {
 	if _, ok := gd.PodMap[podUID]; ok {
 		return nil

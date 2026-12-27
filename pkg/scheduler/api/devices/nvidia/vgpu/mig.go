@@ -56,6 +56,10 @@ func (f MIGFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, string)
 	return true, dev
 }
 
+func (f MIGFactory) RollbackTryAddPod(gd *GPUDevice, mem uint, core uint, devID string) {
+	rollbackUsage(gd, mem, core)
+}
+
 func (f MIGFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, devID string) error {
 	group, index, err := decodeMIGID(devID)
 	if err != nil {

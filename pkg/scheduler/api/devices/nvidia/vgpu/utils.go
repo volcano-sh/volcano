@@ -49,7 +49,10 @@ func extractGeometryFromType(t string) ([]config.Geometry, error) {
 	return []config.Geometry{}, errors.New("mig type not found")
 }
 
-func decodeNodeDevices(name, str string) (*GPUDevices, string) {
+// decodeNodeDevices also takes the MIG profiles annotation. A node in mig mode
+// that carries it is scheduled by placement, and its knownMigGeometries are
+// not consulted.
+func decodeNodeDevices(name, str, migProfiles string) (*GPUDevices, string) {
 	if !strings.Contains(str, ":") {
 		return nil, ""
 	}
@@ -60,6 +63,11 @@ func decodeNodeDevices(name, str string) (*GPUDevices, string) {
 		Score:  float64(0),
 	}
 	sharingMode := vGPUControllerHAMICore
+	flexible := migProfiles != ""
+	var profiles map[string][]MigProfile
+	if flexible {
+		profiles = decodeNodeMigProfiles(migProfiles)
+	}
 	for index, val := range tmp {
 		if strings.Contains(val, ",") {
 			items := strings.Split(val, ",")
@@ -84,7 +92,9 @@ func decodeNodeDevices(name, str string) (*GPUDevices, string) {
 					Index: -1},
 			}
 			sharingMode = getSharingMode(items[5])
-			if sharingMode == vGPUControllerMIG {
+			if sharingMode == vGPUControllerMIG && flexible {
+				i.MigProfiles = profiles[i.UUID]
+			} else if sharingMode == vGPUControllerMIG {
 				var err error
 				i.MigTemplate, err = extractGeometryFromType(i.Type)
 				if err != nil {
@@ -96,6 +106,9 @@ func decodeNodeDevices(name, str string) (*GPUDevices, string) {
 		}
 	}
 	retval.Mode = sharingMode
+	if sharingMode == vGPUControllerMIG && flexible {
+		return retval, vGPUControllerFlexibleMIG
+	}
 	return retval, sharingMode
 }
 
@@ -311,6 +324,7 @@ func checkType(annos map[string]string, d GPUDevice, n devices.ContainerDeviceRe
 func getGPUDeviceSnapShot(snap *GPUDevices) *GPUDevices {
 	ret := GPUDevices{
 		Name:    snap.Name,
+		Mode:    snap.Mode,
 		Device:  make(map[int]*GPUDevice),
 		Score:   float64(0),
 		Sharing: snap.Sharing,
@@ -338,7 +352,9 @@ func getGPUDeviceSnapShot(snap *GPUDevices) *GPUDevices {
 				UsedCore:    val.UsedCore,
 				MigTemplate: val.MigTemplate,
 				MigUsage:    val.MigUsage,
+				MigProfiles: val.MigProfiles,
 			}
+			ret.Device[index].MigAllocations = slices.Clone(val.MigAllocations)
 			ret.Device[index].MigUsage = deepCopyMigInUse(val.MigUsage)
 			klog.V(4).Infoln("getGPUDeviceSnapShot:", ret.Device[index].UsedMem, val.UsedMem, ret.Device[index].MigUsage, val.MigUsage)
 		}
@@ -406,8 +422,11 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 		currentPodGroupKey = getPodGroupKey(pod)
 	}
 
+	sharing := sharingForPod(gs.Sharing, pod)
+
 	type tentativeAlloc struct {
 		device *GPUDevice
+		devID  string
 		mem    uint
 		core   uint
 	}
@@ -416,19 +435,7 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 			if alloc.device == nil {
 				continue
 			}
-			if alloc.device.UsedNum > 0 {
-				alloc.device.UsedNum--
-			}
-			if alloc.device.UsedMem >= alloc.mem {
-				alloc.device.UsedMem -= alloc.mem
-			} else {
-				alloc.device.UsedMem = 0
-			}
-			if alloc.device.UsedCore >= alloc.core {
-				alloc.device.UsedCore -= alloc.core
-			} else {
-				alloc.device.UsedCore = 0
-			}
+			sharing.RollbackTryAddPod(alloc.device, alloc.mem, alloc.core, alloc.devID)
 		}
 	}
 
@@ -482,14 +489,42 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 				klog.Errorln("failed checktype", gs.Device[i].Type, val.Type)
 				continue
 			}
-			fit, uuid := gs.Sharing.TryAddPod(gs.Device[i], memreqForCard, uint(val.Coresreq))
+			fit, uuid := sharing.TryAddPod(gs.Device[i], memreqForCard, uint(val.Coresreq))
+			if mover, ok := sharing.(movingSharing); ok && !fit {
+				var held []string
+				for _, alloc := range tentativeAllocs {
+					if alloc.device == gs.Device[i] {
+						held = append(held, alloc.devID)
+					}
+				}
+				var moved map[string]string
+				fit, uuid, moved = mover.TryAddPodMoving(gs.Device[i], memreqForCard, uint(val.Coresreq), held)
+				for n := range tentativeAllocs {
+					if id, ok := moved[tentativeAllocs[n].devID]; ok && tentativeAllocs[n].device == gs.Device[i] {
+						tentativeAllocs[n].devID = id
+					}
+				}
+				for _, ctrDev := range ctrdevs {
+					for n := range ctrDev {
+						if id, ok := moved[ctrDev[n].UUID]; ok {
+							ctrDev[n].UUID = id
+						}
+					}
+				}
+			}
 			if !fit {
 				klog.V(3).Info(gs.Device[i].ID, "not fit")
 				continue
 			}
+			// A MIG placement is charged the memory of its profile, not the request.
+			usedMem := memreqForCard
+			if reserved := findMigAllocation(gs.Device[i], uuid, ""); reserved >= 0 {
+				usedMem = gs.Device[i].MigAllocations[reserved].Mem
+			}
 			tentativeAllocs = append(tentativeAllocs, tentativeAlloc{
 				device: gs.Device[i],
-				mem:    memreqForCard,
+				devID:  uuid,
+				mem:    usedMem,
 				core:   uint(val.Coresreq),
 			})
 			//total += gs.Devices[i].Count
@@ -500,7 +535,7 @@ func checkNodeGPUSharingPredicateAndScore(pod *v1.Pod, gssnap *GPUDevices, repli
 				devs = append(devs, ContainerDevice{
 					UUID:      uuid,
 					Type:      val.Type,
-					Usedmem:   memreqForCard,
+					Usedmem:   usedMem,
 					Usedcores: uint(val.Coresreq),
 				})
 				score += GPUScore(schedulePolicy, gs.Device[i])
