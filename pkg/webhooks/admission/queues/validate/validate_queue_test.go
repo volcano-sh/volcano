@@ -707,6 +707,23 @@ func TestAdmitQueues(t *testing.T) {
 		t.Errorf("Marshal hierarchicalQueueUnderAnotherQueue failed for %v.", err)
 	}
 
+	hierarchicalQueueUnderAnotherQueueReweighted := hierarchicalQueueUnderAnotherQueue.DeepCopy()
+	hierarchicalQueueUnderAnotherQueueReweighted.Spec.Weight = 2
+	hierarchicalQueueUnderAnotherQueueReweightedJSON, err := json.Marshal(hierarchicalQueueUnderAnotherQueueReweighted)
+	if err != nil {
+		t.Errorf("Marshal hierarchicalQueueUnderAnotherQueueReweighted failed for %v.", err)
+	}
+
+	hierarchicalQueueOutsideOtherQueues := hierarchicalQueueUnderAnotherQueue.DeepCopy()
+	hierarchicalQueueOutsideOtherQueues.Annotations = map[string]string{
+		schedulingv1beta1.KubeHierarchyAnnotationKey:       "root/node5",
+		schedulingv1beta1.KubeHierarchyWeightAnnotationKey: "1/5",
+	}
+	hierarchicalQueueOutsideOtherQueuesJSON, err := json.Marshal(hierarchicalQueueOutsideOtherQueues)
+	if err != nil {
+		t.Errorf("Marshal hierarchicalQueueOutsideOtherQueues failed for %v.", err)
+	}
+
 	hierarchicalQueueWithNameThatIsSubstringOfOtherQueue := schedulingv1beta1.Queue{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "hierarchical-queue-with-name-that-is-substring-of-other-queue",
@@ -1427,7 +1444,7 @@ func TestAdmitQueues(t *testing.T) {
 				Result: &metav1.Status{
 					Message: field.Invalid(field.NewPath("requestBody").Child("metadata").Child("annotations"),
 						"root/node1",
-						fmt.Sprintf("%s is not allowed to be in the sub path of %s of queue %s",
+						fmt.Sprintf("%s is not allowed to be a parent path of %s of queue %s",
 							"root/node1", "root/node1/node2", ordinaryHierchicalQueue.Name,
 						)).Error(),
 				},
@@ -1453,6 +1470,77 @@ func TestAdmitQueues(t *testing.T) {
 					},
 					Name:      "default",
 					Operation: "CREATE",
+					Object: runtime.RawExtension{
+						Raw: hierarchicalQueueUnderAnotherQueueJSON,
+					},
+				},
+			},
+			reviewResponse: &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Message: field.Invalid(field.NewPath("requestBody").Child("metadata").Child("annotations"),
+						"root/node1/node2/node3",
+						fmt.Sprintf("%s is not allowed to be in the sub path of %s of queue %s",
+							"root/node1/node2/node3", "root/node1/node2", ordinaryHierchicalQueue.Name,
+						)).Error(),
+				},
+			},
+		},
+		{
+			Name: "Normal Case Updating A Queue That Is Already Under Another Queue",
+			AR: admissionv1.AdmissionReview{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "AdmissionReview",
+					APIVersion: "admission.k8s.io/v1beta1",
+				},
+				Request: &admissionv1.AdmissionRequest{
+					Kind: metav1.GroupVersionKind{
+						Group:   "scheduling.volcano.sh",
+						Version: "v1beta1",
+						Kind:    "Queue",
+					},
+					Resource: metav1.GroupVersionResource{
+						Group:    "scheduling.volcano.sh",
+						Version:  "v1beta1",
+						Resource: "queues",
+					},
+					Name:      "hierarchical-queue-under-another-queue",
+					Operation: "UPDATE",
+					OldObject: runtime.RawExtension{
+						Raw: hierarchicalQueueUnderAnotherQueueJSON,
+					},
+					Object: runtime.RawExtension{
+						Raw: hierarchicalQueueUnderAnotherQueueReweightedJSON,
+					},
+				},
+			},
+			reviewResponse: &admissionv1.AdmissionResponse{
+				Allowed: true,
+			},
+		},
+		{
+			Name: "Abnormal Case Updating Hierarchy To Be Under Another Queue",
+			AR: admissionv1.AdmissionReview{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "AdmissionReview",
+					APIVersion: "admission.k8s.io/v1beta1",
+				},
+				Request: &admissionv1.AdmissionRequest{
+					Kind: metav1.GroupVersionKind{
+						Group:   "scheduling.volcano.sh",
+						Version: "v1beta1",
+						Kind:    "Queue",
+					},
+					Resource: metav1.GroupVersionResource{
+						Group:    "scheduling.volcano.sh",
+						Version:  "v1beta1",
+						Resource: "queues",
+					},
+					Name:      "hierarchical-queue-under-another-queue",
+					Operation: "UPDATE",
+					OldObject: runtime.RawExtension{
+						Raw: hierarchicalQueueOutsideOtherQueuesJSON,
+					},
 					Object: runtime.RawExtension{
 						Raw: hierarchicalQueueUnderAnotherQueueJSON,
 					},
@@ -3084,7 +3172,7 @@ func TestValidateHierarchicalAttributesReportsAllBadWeights(t *testing.T) {
 		},
 	}
 
-	errs := validateHierarchicalAttributes(queue, field.NewPath("metadata", "annotations"))
+	errs := validateHierarchicalAttributes(queue, nil, field.NewPath("metadata", "annotations"))
 	if len(errs) != 2 {
 		t.Fatalf("expected 2 errors, got %d: %v", len(errs), errs)
 	}

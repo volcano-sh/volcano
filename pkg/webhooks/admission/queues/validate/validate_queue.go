@@ -84,16 +84,16 @@ func AdmitQueues(ar admissionv1.AdmissionReview) *admissionv1.AdmissionResponse 
 
 	switch ar.Request.Operation {
 	case admissionv1.Create, admissionv1.Update:
-		err = validateQueue(queue)
-		if err != nil {
-			return util.ToAdmissionResponse(err)
-		}
 		var oldQueue *schedulingv1beta1.Queue
 		if ar.Request.Operation == admissionv1.Update {
 			oldQueue, err = schema.DecodeQueue(ar.Request.OldObject, ar.Request.Resource)
 			if err != nil {
 				return util.ToAdmissionResponse(err)
 			}
+		}
+		err = validateQueue(queue, oldQueue)
+		if err != nil {
+			return util.ToAdmissionResponse(err)
 		}
 
 		if ar.Request.Operation == admissionv1.Create || oldQueue.Spec.Parent != queue.Spec.Parent {
@@ -174,13 +174,13 @@ func validateAllowedNamespacesUpdate(oldQueue, newQueue *schedulingv1beta1.Queue
 	)
 }
 
-func validateQueue(queue *schedulingv1beta1.Queue) error {
+func validateQueue(queue, oldQueue *schedulingv1beta1.Queue) error {
 	errs := field.ErrorList{}
 	resourcePath := field.NewPath("requestBody")
 
 	errs = append(errs, validateResourceQuantityOfQueue(queue.Spec, resourcePath.Child("spec"))...)
 	errs = append(errs, validateStateOfQueue(queue.Status.State, resourcePath.Child("spec").Child("state"))...)
-	errs = append(errs, validateHierarchicalAttributes(queue, resourcePath.Child("metadata").Child("annotations"))...)
+	errs = append(errs, validateHierarchicalAttributes(queue, oldQueue, resourcePath.Child("metadata").Child("annotations"))...)
 
 	if len(errs) > 0 {
 		return errs.ToAggregate()
@@ -189,7 +189,7 @@ func validateQueue(queue *schedulingv1beta1.Queue) error {
 	return nil
 }
 
-func validateHierarchicalAttributes(queue *schedulingv1beta1.Queue, fldPath *field.Path) field.ErrorList {
+func validateHierarchicalAttributes(queue, oldQueue *schedulingv1beta1.Queue, fldPath *field.Path) field.ErrorList {
 	errs := field.ErrorList{}
 	hierarchy := queue.Annotations[schedulingv1beta1.KubeHierarchyAnnotationKey]
 	hierarchicalWeights := queue.Annotations[schedulingv1beta1.KubeHierarchyWeightAnnotationKey]
@@ -225,6 +225,9 @@ func validateHierarchicalAttributes(queue *schedulingv1beta1.Queue, fldPath *fie
 
 		// The node is not allowed to be in the sub path of a node.
 		// For example, a queue with "root/sci" conflicts with a queue with "root/sci/dev"
+		if oldQueue != nil && oldQueue.Annotations[schedulingv1beta1.KubeHierarchyAnnotationKey] == hierarchy {
+			return errs
+		}
 		queueList, err := config.QueueLister.List(labels.Everything())
 		if err != nil {
 			return append(errs, field.Invalid(fldPath, hierarchy,
@@ -237,10 +240,16 @@ func validateHierarchicalAttributes(queue *schedulingv1beta1.Queue, fldPath *fie
 			hierarchyInTree := queueInTree.Annotations[schedulingv1beta1.KubeHierarchyAnnotationKey]
 			// Add a "/" char to be sure, that we only compare parts that are full nodes.
 			// For example if we have in the cluster queue /root/scidev and wants to create a /root/sci
-			if hierarchyInTree != "" && queue.Name != queueInTree.Name &&
-				(strings.HasPrefix(hierarchyInTree, hierarchy+"/") || strings.HasPrefix(hierarchy, hierarchyInTree+"/")) {
+			if hierarchyInTree == "" || queue.Name == queueInTree.Name {
+				continue
+			}
+			if strings.HasPrefix(hierarchy, hierarchyInTree+"/") {
 				errs = append(errs, field.Invalid(fldPath, hierarchy,
 					fmt.Sprintf("%s is not allowed to be in the sub path of %s of queue %s",
+						hierarchy, hierarchyInTree, queueInTree.Name)))
+			} else if strings.HasPrefix(hierarchyInTree, hierarchy+"/") {
+				errs = append(errs, field.Invalid(fldPath, hierarchy,
+					fmt.Sprintf("%s is not allowed to be a parent path of %s of queue %s",
 						hierarchy, hierarchyInTree, queueInTree.Name)))
 			}
 		}
