@@ -1162,7 +1162,7 @@ func (ji *JobInfo) NeedContinueAllocating(subJobID SubJobID) bool {
 	}
 
 	// 2. if each task role has its independent minMember, check it
-	allocated := ji.getJobAllocatedRoles()
+	allocated := ji.GetJobAllocatedRoles()
 	for role := range failedRoles {
 		min := ji.TaskMinAvailable[role]
 		if min == 0 {
@@ -1178,8 +1178,8 @@ func (ji *JobInfo) NeedContinueAllocating(subJobID SubJobID) bool {
 	return true
 }
 
-// getJobAllocatedRoles returns result records each role's allocated number
-func (ji *JobInfo) getJobAllocatedRoles() map[string]int32 {
+// GetJobAllocatedRoles returns a map recording each role's allocated/ready task count.
+func (ji *JobInfo) GetJobAllocatedRoles() map[string]int32 {
 	occupiedMap := map[string]int32{}
 	for status, tasks := range ji.TaskStatusIndex {
 		if AllocatedStatus(status) ||
@@ -1238,7 +1238,7 @@ func (ji *JobInfo) CheckTaskReady() bool {
 	if ji.MinAvailable < ji.TaskMinAvailableTotal {
 		return true
 	}
-	occupiedMap := ji.getJobAllocatedRoles()
+	occupiedMap := ji.GetJobAllocatedRoles()
 	for taskSpec, minNum := range ji.TaskMinAvailable {
 		if occupiedMap[taskSpec] < minNum {
 			klog.V(4).Infof("Job %s/%s Task %s occupied %v less than task min available", ji.Namespace, ji.Name, taskSpec, occupiedMap[taskSpec])
