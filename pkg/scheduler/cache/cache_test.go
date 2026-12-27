@@ -544,8 +544,27 @@ func TestExecutePreBinds(t *testing.T) {
 	}
 }
 
+func TestExecutePreBindRollsBackFailedPreBinder(t *testing.T) {
+	bindContext := &BindContext{TaskInfo: api.NewTaskInfo(buildPod("test-ns", "test-pod", "node", v1.PodPending, nil, nil, nil))}
+
+	for _, preBindErr := range []error{nil, fmt.Errorf("prebind failed")} {
+		preBinder := &mockPreBinder{preBindFn: func(context.Context, *BindContext) error { return preBindErr }}
+		sc := &SchedulerCache{}
+
+		err := sc.executePreBind(context.Background(), bindContext, map[string]PreBinder{"prebinder": preBinder})
+
+		assert.Equal(t, preBindErr, err)
+		wantRollbacks := 0
+		if preBindErr != nil {
+			wantRollbacks = 1
+		}
+		assert.Equal(t, wantRollbacks, preBinder.rollbacks)
+	}
+}
+
 type mockPreBinder struct {
 	preBindFn func(context.Context, *BindContext) error
+	rollbacks int
 }
 
 func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error {
@@ -553,7 +572,7 @@ func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error
 }
 
 func (m *mockPreBinder) PreBindRollBack(ctx context.Context, bindCtx *BindContext) {
-	// do nothing
+	m.rollbacks++
 }
 
 func TestNewDefaultAndRootQueue(t *testing.T) {
