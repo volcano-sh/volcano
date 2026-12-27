@@ -924,7 +924,8 @@ func (ssn *Session) Evict(reclaimee *api.TaskInfo, reason string) error {
 	for _, eh := range ssn.eventHandlers {
 		if eh.DeallocateFunc != nil {
 			eh.DeallocateFunc(&Event{
-				Task: reclaimee,
+				Task:  reclaimee,
+				Evict: true,
 			})
 		}
 	}

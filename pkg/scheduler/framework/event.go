@@ -34,6 +34,9 @@ type Event struct {
 	// restore their own state only and skip the work they did when the task
 	// was first admitted to the node.
 	Restore bool
+	// Evict marks deallocation for a tentative or direct eviction. Handlers
+	// must preserve the task's assignment metadata in case eviction is rolled back.
+	Evict bool
 }
 
 // EventHandler structure

@@ -3,14 +3,17 @@ package framework
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
+	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
@@ -1313,4 +1316,45 @@ func TestQueueReclaimableBy(t *testing.T) {
 			assert.Equal(t, tt.want, ssn.QueueReclaimableBy(tt.victim, tt.reclaimer))
 		})
 	}
+}
+
+func TestSessionEvictSetsEvictFlag(t *testing.T) {
+	evictor := util.NewFakeEvictor(1)
+	sc := cache.NewCustomMockSchedulerCache("test-scheduler", nil, evictor, nil, nil, nil)
+	t.Cleanup(func() { cache.ShutdownMockSchedulerCache(sc) })
+	require.NoError(t, sc.AddOrUpdateNode(util.BuildNode("n1", api.BuildResourceList("4", "8Gi", []api.ScalarResource{{Name: "pods", Value: "10"}}...), nil)))
+	sc.AddQueueV1beta1(util.BuildQueue("q1", 1, nil))
+	sc.AddPodGroupV1beta1(util.BuildPodGroup("pg1", "ns1", "q1", 1, nil, schedulingv1.PodGroupRunning))
+	pod := util.BuildPod("ns1", "victim", "n1", v1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
+	sc.AddPod(pod)
+
+	ssn := OpenSession(sc, nil, nil)
+	defer CloseSession(ssn)
+
+	var task *api.TaskInfo
+	for _, job := range ssn.Jobs {
+		for _, running := range job.TaskStatusIndex[api.Running] {
+			if running.Name == "victim" {
+				task = running
+			}
+		}
+	}
+	require.NotNil(t, task, "running victim should exist in session")
+
+	var deallocateEvents []*Event
+	ssn.AddEventHandler(&EventHandler{
+		DeallocateFunc: func(event *Event) {
+			deallocateEvents = append(deallocateEvents, event)
+		},
+	})
+
+	require.NoError(t, ssn.Evict(task, "shuffle"))
+	select {
+	case key := <-evictor.Channel:
+		assert.Equal(t, "ns1/victim", key)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the victim's eviction request")
+	}
+	require.Len(t, deallocateEvents, 1)
+	assert.True(t, deallocateEvents[0].Evict)
 }

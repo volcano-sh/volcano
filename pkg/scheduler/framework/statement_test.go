@@ -365,6 +365,12 @@ func TestAllocateAutoRollbackOnError(t *testing.T) {
 func TestDiscardReversesOperations(t *testing.T) {
 	t.Run("discard reverses pipeline operation", func(t *testing.T) {
 		ssn, _, task, node := newTestSession(t)
+		var deallocateEvents []*Event
+		ssn.AddEventHandler(&EventHandler{
+			DeallocateFunc: func(event *Event) {
+				deallocateEvents = append(deallocateEvents, event)
+			},
+		})
 		stmt := NewStatement(ssn)
 
 		err := stmt.Pipeline(task, node.Name, false)
@@ -383,6 +389,12 @@ func TestDiscardReversesOperations(t *testing.T) {
 		}
 		if task.NodeName != "" {
 			t.Errorf("expected empty NodeName after Discard, got %s", task.NodeName)
+		}
+		if len(deallocateEvents) != 1 {
+			t.Fatalf("expected 1 deallocate event from Discard of Pipeline, got %d", len(deallocateEvents))
+		}
+		if deallocateEvents[0].Evict {
+			t.Errorf("expected Evict to be false for Discard of Pipeline")
 		}
 	})
 
@@ -409,6 +421,12 @@ func TestDiscardReversesOperations(t *testing.T) {
 
 	t.Run("discard reverses allocate operation", func(t *testing.T) {
 		ssn, _, task, node := newTestSession(t)
+		var deallocateEvents []*Event
+		ssn.AddEventHandler(&EventHandler{
+			DeallocateFunc: func(event *Event) {
+				deallocateEvents = append(deallocateEvents, event)
+			},
+		})
 		stmt := NewStatement(ssn)
 
 		err := stmt.Allocate(task, node)
@@ -427,6 +445,12 @@ func TestDiscardReversesOperations(t *testing.T) {
 		if task.NodeName != "" {
 			t.Errorf("expected empty NodeName after Discard, got %s", task.NodeName)
 		}
+		if len(deallocateEvents) != 1 {
+			t.Fatalf("expected 1 deallocate event from Discard of Allocate, got %d", len(deallocateEvents))
+		}
+		if deallocateEvents[0].Evict {
+			t.Errorf("expected Evict to be false for Discard of Allocate")
+		}
 	})
 
 	t.Run("discard reverses evict operation", func(t *testing.T) {
@@ -439,9 +463,13 @@ func TestDiscardReversesOperations(t *testing.T) {
 		job.UpdateTaskStatus(task, api.Running)
 
 		var allocateEvents []*Event
+		var deallocateEvents []*Event
 		ssn.AddEventHandler(&EventHandler{
 			AllocateFunc: func(event *Event) {
 				allocateEvents = append(allocateEvents, event)
+			},
+			DeallocateFunc: func(event *Event) {
+				deallocateEvents = append(deallocateEvents, event)
 			},
 		})
 
@@ -450,6 +478,12 @@ func TestDiscardReversesOperations(t *testing.T) {
 
 		if task.Status != api.Releasing {
 			t.Fatalf("expected Releasing status after Evict, got %v", task.Status)
+		}
+		if len(deallocateEvents) != 1 {
+			t.Fatalf("expected 1 deallocate event from Evict, got %d", len(deallocateEvents))
+		}
+		if !deallocateEvents[0].Evict {
+			t.Errorf("expected the deallocate event of an evicted task to have Evict set")
 		}
 
 		stmt.Discard()

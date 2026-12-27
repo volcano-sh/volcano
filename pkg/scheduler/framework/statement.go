@@ -108,7 +108,8 @@ func (s *Statement) Evict(reclaimee *api.TaskInfo, reason string) {
 	for _, eh := range s.ssn.eventHandlers {
 		if eh.DeallocateFunc != nil {
 			eventInfo := &Event{
-				Task: reclaimee,
+				Task:  reclaimee,
+				Evict: true,
 			}
 			eh.DeallocateFunc(eventInfo)
 		}
