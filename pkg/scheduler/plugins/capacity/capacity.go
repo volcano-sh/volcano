@@ -510,6 +510,14 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 
+			if hierarchyEnabled {
+				if exceeded, ancAttr := cp.exceedsNonSharedAncestorCapability(reclaimerAttr, attr, reclaimer.Resreq); exceeded {
+					klog.V(4).Infof("[capacity] Skip reclaimee <%s/%s> from queue <%s> for reclaimer <%s/%s>: non-shared ancestor <%s> would exceed realCapability <%v>.",
+						reclaimee.Namespace, reclaimee.Name, attr.queueID, reclaimer.Namespace, reclaimer.Name, ancAttr.name, ancAttr.realCapability)
+					continue
+				}
+			}
+
 			// allocations maps each queue to its current allocated resources (cloned) and 'allocated' points to this resource object.
 			// As victims (reclaimees) are selected, their resource requests are subtracted from the corresponding queue's allocation via this pointer.
 			// This ensures that subsequent victim selection for the same queue uses the updated allocation state.
@@ -1930,6 +1938,39 @@ func (cp *capacityPlugin) shouldSkipReclaimee(reclaimee, reclaimer *api.TaskInfo
 			reclaimee.Namespace, reclaimee.Name, reclaimee.Resreq, reclaimer.Namespace, reclaimer.Name, reclaimer.InitResreq)
 	}
 	return false, ""
+}
+
+// exceedsNonSharedAncestorCapability checks whether adding req to any ancestor
+// of reclaimerAttr that is not shared with reclaimeeAttr would exceed that
+// ancestor's realCapability. Reclaiming from a different subtree cannot free
+// capacity under a non-shared ancestor, so such victims cannot make the
+// reclaimer allocatable.
+func (cp *capacityPlugin) exceedsNonSharedAncestorCapability(
+	reclaimerAttr, reclaimeeAttr *queueAttr,
+	req *api.Resource,
+) (bool, *queueAttr) {
+	if reclaimerAttr == nil || reclaimeeAttr == nil || req == nil {
+		return false, nil
+	}
+	reclaimeeAncestors := make(map[api.QueueID]struct{}, len(reclaimeeAttr.ancestors)+1)
+	reclaimeeAncestors[reclaimeeAttr.queueID] = struct{}{}
+	for _, ancID := range reclaimeeAttr.ancestors {
+		reclaimeeAncestors[ancID] = struct{}{}
+	}
+	for _, ancID := range reclaimerAttr.ancestors {
+		if _, shared := reclaimeeAncestors[ancID]; shared {
+			continue
+		}
+		ancAttr := cp.queueOpts[ancID]
+		if ancAttr == nil || ancAttr.realCapability == nil {
+			continue
+		}
+		futureUsed := ancAttr.allocated.Clone().Add(req)
+		if allocatable, _ := futureUsed.LessEqualWithDimensionAndResourcesName(ancAttr.realCapability, req); !allocatable {
+			return true, ancAttr
+		}
+	}
+	return false, nil
 }
 
 // checkGuaranteeConstraint checks if removing the reclaimee would violate the queue's guarantee.
