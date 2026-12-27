@@ -523,6 +523,9 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 			if satisfies, _ := cp.checkGuaranteeConstraint(allocated, reclaimee, attr.guarantee); !satisfies {
 				continue
 			}
+			if hierarchyEnabled && !cp.checkNonSharedAncestorGuarantees(reclaimerAttr, attr, reclaimee, allocations, ancestorAllocations) {
+				continue
+			}
 
 			// A reclaimee is eligible as a victim if it is an immediate victim or
 			// if its queue's allocated resources exceed deserved resources on dimensions relevant to the reclaimee.
@@ -627,6 +630,10 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 		}
 		var victims []*api.TaskInfo
 		allocations := map[api.QueueID]*api.Resource{}
+		var reclaimerAttr *queueAttr
+		if evictCtx != nil && evictCtx.Job != nil {
+			reclaimerAttr = cp.queueOpts[evictCtx.Job.Queue]
+		}
 		for _, reclaimee := range candidates {
 			job := ssn.Jobs[reclaimee.Job]
 			attr := cp.queueOpts[job.Queue]
@@ -634,17 +641,27 @@ func (cp *capacityPlugin) OnSessionOpen(ssn *framework.Session) {
 				allocations[job.Queue] = attr.allocated.Clone()
 			}
 			allocated := allocations[job.Queue]
+			ancestorAllocations := make(map[api.QueueID]*api.Resource)
 			if satisfies, _ := cp.checkGuaranteeConstraint(allocated, reclaimee, attr.guarantee); !satisfies {
+				continue
+			}
+			if hierarchyEnabled && !cp.checkNonSharedAncestorGuarantees(reclaimerAttr, attr, reclaimee, allocations, ancestorAllocations) {
 				continue
 			}
 			if isVictim, _ := cp.isImmediateVictim(reclaimee, attr.deserved); isVictim {
 				allocated.Sub(reclaimee.Resreq)
+				for _, ancestorAllocated := range ancestorAllocations {
+					ancestorAllocated.Sub(reclaimee.Resreq)
+				}
 				victims = append(victims, reclaimee)
 				continue
 			}
 			reclaimable, _ := allocated.GreaterPartlyWithRelevantDimensions(attr.deserved, reclaimee.Resreq)
 			if reclaimable {
 				allocated.Sub(reclaimee.Resreq)
+				for _, ancestorAllocated := range ancestorAllocations {
+					ancestorAllocated.Sub(reclaimee.Resreq)
+				}
 				victims = append(victims, reclaimee)
 			}
 		}
@@ -1930,6 +1947,51 @@ func (cp *capacityPlugin) shouldSkipReclaimee(reclaimee, reclaimer *api.TaskInfo
 			reclaimee.Namespace, reclaimee.Name, reclaimee.Resreq, reclaimer.Namespace, reclaimer.Name, reclaimer.InitResreq)
 	}
 	return false, ""
+}
+
+// checkNonSharedAncestorGuarantees verifies that evicting reclaimee will not
+// push any non-root ancestor of reclaimeeAttr (that is not shared with
+// reclaimerAttr) below its guarantee floor, and registers those ancestors in
+// ancestorAllocations so their tracked allocations are decremented on acceptance.
+func (cp *capacityPlugin) checkNonSharedAncestorGuarantees(
+	reclaimerAttr, reclaimeeAttr *queueAttr,
+	reclaimee *api.TaskInfo,
+	allocations map[api.QueueID]*api.Resource,
+	ancestorAllocations map[api.QueueID]*api.Resource,
+) bool {
+	if reclaimeeAttr == nil || reclaimee == nil {
+		return true
+	}
+	shared := make(map[api.QueueID]struct{})
+	if reclaimerAttr != nil {
+		shared[reclaimerAttr.queueID] = struct{}{}
+		for _, ancID := range reclaimerAttr.ancestors {
+			shared[ancID] = struct{}{}
+		}
+	}
+	for _, ancID := range reclaimeeAttr.ancestors {
+		if ancID == rootQueueID {
+			continue
+		}
+		if _, isShared := shared[ancID]; isShared {
+			continue
+		}
+		ancAttr := cp.queueOpts[ancID]
+		if ancAttr == nil {
+			continue
+		}
+		if _, found := allocations[ancID]; !found {
+			allocations[ancID] = ancAttr.allocated.Clone()
+		}
+		ancAllocated := allocations[ancID]
+		if satisfies, _ := cp.checkGuaranteeConstraint(ancAllocated, reclaimee, ancAttr.guarantee); !satisfies {
+			klog.V(4).Infof("[capacity] Skip reclaimee <%s/%s> from queue <%s>: ancestor queue <%s> would drop below guarantee <%v> (allocated <%v>, resreq <%v>).",
+				reclaimee.Namespace, reclaimee.Name, reclaimeeAttr.name, ancAttr.name, ancAttr.guarantee, ancAllocated, reclaimee.Resreq)
+			return false
+		}
+		ancestorAllocations[ancID] = ancAllocated
+	}
+	return true
 }
 
 // checkGuaranteeConstraint checks if removing the reclaimee would violate the queue's guarantee.
