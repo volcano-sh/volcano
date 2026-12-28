@@ -1580,13 +1580,14 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 			continue
 		}
 
+		// Record the PreBinder before running it: a failed PreBind may be partially done and
+		// still holds what was reserved during allocation, so it has to be rolled back as well.
+		executedPreBinders = append(executedPreBinders, preBinder)
+
 		start := time.Now()
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
-				if executedPreBinders[i] != nil {
-					executedPreBinders[i].PreBindRollBack(ctx, bindContext)
-				}
+				executedPreBinders[i].PreBindRollBack(ctx, bindContext)
 			}
 			return err
 		}
@@ -1594,7 +1595,6 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 		if bindContext.TaskInfo != nil && bindContext.TaskInfo.Pod != nil {
 			metrics.UpdateTaskScheduleDuration(metrics.TaskStagePreBound, metrics.Duration(bindContext.TaskInfo.Pod.CreationTimestamp.Time))
 		}
-		executedPreBinders = append(executedPreBinders, preBinder)
 	}
 
 	return nil
