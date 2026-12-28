@@ -161,6 +161,7 @@ func (jf *jobflowcontroller) addJobTemplate(obj interface{}) {
 	}
 }
 
+// updateJobTemplate handles a changed JobTemplate spec the same way as a new JobTemplate.
 func (jf *jobflowcontroller) updateJobTemplate(oldObj, newObj interface{}) {
 	oldJobTemplate, ok := oldObj.(*jobflowv1alpha1.JobTemplate)
 	if !ok {

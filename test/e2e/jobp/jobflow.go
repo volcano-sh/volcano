@@ -78,6 +78,7 @@ var _ = Describe("JobFlow E2E Test", func() {
 
 		// The retries double from 5ms, so there is one after about 41s and the next one only
 		// after about 82s. A job created in between can't come from a retry.
+		// --max-requeue-num limits the number of retries, not their timing.
 		time.Sleep(45 * time.Second)
 
 		if invalidAtFirst {
