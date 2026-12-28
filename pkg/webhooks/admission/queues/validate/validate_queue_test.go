@@ -323,7 +323,7 @@ func TestValidateQueueDeletingNamespaceQueueReferences(t *testing.T) {
 			}
 			config.NamespaceQueueLister = schedulinglister.NewNamespaceQueueLister(namespaceQueueIndexer)
 
-			err := validateQueueDeleting(tt.queueName)
+			err := validateQueueDeleting(tt.queueName, nil)
 			if tt.expectedMessage == "" {
 				if err != nil {
 					t.Fatalf("expected deletion to be allowed, got %v", err)
@@ -392,6 +392,95 @@ func TestAdmitQueuesRejectsDeleteWithNamespaceQueueReference(t *testing.T) {
 	}
 	if response.Result == nil || !strings.Contains(response.Result.Message, "team-a/training") {
 		t.Fatalf("expected response to identify the NamespaceQueue reference, got %#v", response.Result)
+	}
+}
+
+func TestAdmitQueuesDeleteUsesOldObject(t *testing.T) {
+	oldQueueLister := config.QueueLister
+	oldAllocatedPodsCheck := config.EnableQueueAllocatedPodsCheck
+	t.Cleanup(func() {
+		config.QueueLister = oldQueueLister
+		config.EnableQueueAllocatedPodsCheck = oldAllocatedPodsCheck
+	})
+	config.EnableQueueAllocatedPodsCheck = true
+
+	newQueue := func(allocatedPods int64) *schedulingv1beta1.Queue {
+		return &schedulingv1beta1.Queue{
+			ObjectMeta: metav1.ObjectMeta{Name: "new-queue"},
+			Spec:       schedulingv1beta1.QueueSpec{Weight: 1},
+			Status: schedulingv1beta1.QueueStatus{
+				Allocated: v1.ResourceList{
+					v1.ResourcePods: *resource.NewQuantity(allocatedPods, resource.DecimalSI),
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name            string
+		oldObject       *schedulingv1beta1.Queue
+		cachedQueue     *schedulingv1beta1.Queue
+		expectedAllowed bool
+		expectedMessage string
+	}{
+		{
+			name:            "queue not in cache yet is allowed using OldObject",
+			oldObject:       newQueue(0),
+			expectedAllowed: true,
+		},
+		{
+			name:            "allocated pods in OldObject are rejected",
+			oldObject:       newQueue(2),
+			expectedMessage: "it has allocated Pods: 2",
+		},
+		{
+			name:            "without OldObject the cached queue is used",
+			cachedQueue:     newQueue(3),
+			expectedMessage: "it has allocated Pods: 3",
+		},
+		{
+			name:            "without OldObject a queue missing from the cache is rejected",
+			expectedMessage: "not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queueIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if tt.cachedQueue != nil {
+				if err := queueIndexer.Add(tt.cachedQueue); err != nil {
+					t.Fatalf("failed to add Queue to indexer: %v", err)
+				}
+			}
+			config.QueueLister = schedulinglister.NewQueueLister(queueIndexer)
+
+			request := &admissionv1.AdmissionRequest{
+				Resource: metav1.GroupVersionResource{
+					Group:    schedulingv1beta1.SchemeGroupVersion.Group,
+					Version:  schedulingv1beta1.SchemeGroupVersion.Version,
+					Resource: "queues",
+				},
+				Name:      "new-queue",
+				Operation: admissionv1.Delete,
+			}
+			if tt.oldObject != nil {
+				oldJSON, err := json.Marshal(tt.oldObject)
+				if err != nil {
+					t.Fatalf("failed to marshal Queue: %v", err)
+				}
+				request.OldObject = runtime.RawExtension{Raw: oldJSON}
+			}
+
+			response := AdmitQueues(admissionv1.AdmissionReview{Request: request})
+
+			if response.Allowed != tt.expectedAllowed {
+				t.Fatalf("expected allowed=%v, got %v (result: %#v)", tt.expectedAllowed, response.Allowed, response.Result)
+			}
+			if tt.expectedMessage != "" &&
+				(response.Result == nil || !strings.Contains(response.Result.Message, tt.expectedMessage)) {
+				t.Fatalf("expected message containing %q, got %#v", tt.expectedMessage, response.Result)
+			}
+		})
 	}
 }
 
