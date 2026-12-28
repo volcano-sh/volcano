@@ -22,10 +22,13 @@ limitations under the License.
 package allocate
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -34,9 +37,12 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
@@ -2870,6 +2876,134 @@ func TestAllocateWithDRA(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAllocateReleasesDRAReservation verifies that a device reserved for a task that does not end up
+// bound is released, so that it does not stay occupied in later sessions.
+func TestAllocateReleasesDRAReservation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+
+	options.ServerOpts = &options.ServerOption{
+		MinNodesToFind:             100,
+		MinPercentageOfNodesToFind: 5,
+		PercentageOfNodesToFind:    100,
+	}
+
+	trueValue := true
+	tiers := []conf.Tier{{
+		Plugins: []conf.PluginOption{
+			{
+				Name:                gang.PluginName,
+				EnabledJobReady:     &trueValue,
+				EnabledJobPipelined: &trueValue,
+			},
+			{
+				Name:             predicates.PluginName,
+				EnabledPredicate: &trueValue,
+				Arguments:        framework.Arguments{predicates.DynamicResourceAllocationEnable: trueValue},
+			},
+		},
+	}}
+
+	claimUID := types.UID("claim1")
+	newTest := func(minMember int32, extraPods ...*v1.Pod) *uthelper.TestCommonStruct {
+		claim := util.BuildResourceClaim("c1", "claim1",
+			[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
+		claim.UID = claimUID
+		return &uthelper.TestCommonStruct{
+			Plugins: map[string]framework.PluginBuilder{
+				gang.PluginName:       gang.New,
+				predicates.PluginName: predicates.New,
+			},
+			ResourceClaims: []*resourcev1.ResourceClaim{claim},
+			ResourceSlices: []*resourcev1.ResourceSlice{
+				util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+					[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+			},
+			DeviceClasses: []*resourcev1.DeviceClass{
+				util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+			},
+			PodGroups: []*schedulingv1.PodGroup{util.BuildPodGroup("pg1", "c1", "c1", minMember, nil, schedulingv1.PodGroupInqueue)},
+			Pods: append([]*v1.Pod{
+				util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, api.BuildResourceList("1", "1G"), "pg1", nil, nil,
+					[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+			}, extraPods...),
+			Queues: []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+			Nodes:  []*v1.Node{util.BuildNode("n1", api.BuildResourceList("3", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+		}
+	}
+
+	t.Run("gang left pipelined at session close", func(t *testing.T) {
+		// p2 only fits once the terminating Pod is gone, so the gang is pipelined and its statement
+		// is neither committed nor discarded.
+		terminating := util.BuildPod("c1", "terminating", "n1", v1.PodRunning, api.BuildResourceList("2", "1G"), "", nil, nil)
+		terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		test := newTest(2, terminating,
+			util.BuildPod("c1", "p2", "", v1.PodPending, api.BuildResourceList("2", "1G"), "pg1", nil, nil))
+
+		ssn := test.RegisterSession(tiers, nil)
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		test.Run([]framework.Action{New()})
+		assert.NotEmpty(t, ssn.Jobs["c1/pg1"].TaskStatusIndex[api.Pipelined])
+		assert.Empty(t, ssn.Jobs["c1/pg1"].TaskStatusIndex[api.Pending])
+		assert.NotNil(t, claims.GetPendingAllocation(claimUID))
+
+		test.Close()
+		assert.Nil(t, claims.GetPendingAllocation(claimUID))
+	})
+
+	t.Run("session closes while PreBind is in progress", func(t *testing.T) {
+		test := newTest(1)
+		ssn := test.RegisterSession(tiers, nil)
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		kubeClient := ssn.KubeClient()
+		started, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		kubeClient.(*fake.Clientset).PrependReactor("update", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+			return false, nil, nil
+		})
+
+		test.Run([]framework.Action{New()})
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("PreBind did not start")
+		}
+
+		// The device must stay reserved: nothing else records that it is taken yet.
+		test.Close()
+		assert.NotNil(t, claims.GetPendingAllocation(claimUID))
+
+		close(release)
+		assert.Eventually(t, func() bool {
+			return claims.GetPendingAllocation(claimUID) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+		claim, err := kubeClient.ResourceV1().ResourceClaims("c1").Get(context.Background(), "claim1", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotNil(t, claim.Status.Allocation)
+	})
+
+	t.Run("PreBind fails after commit", func(t *testing.T) {
+		test := newTest(1)
+		ssn := test.RegisterSession(tiers, nil)
+		defer test.Close()
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		var updates atomic.Int32
+		ssn.KubeClient().(*fake.Clientset).PrependReactor("update", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+			updates.Add(1)
+			return true, nil, fmt.Errorf("injected claim update failure")
+		})
+
+		test.Run([]framework.Action{New()})
+		assert.Eventually(t, func() bool {
+			return updates.Load() > 0 && claims.GetPendingAllocation(claimUID) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 }
 
 func lessFn(a, b interface{}) bool {
