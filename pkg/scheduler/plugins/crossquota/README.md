@@ -200,12 +200,12 @@ gpu-resource-names: "nvidia.com/gpu"
 quota-resources: "cpu,memory,hugepages-1Gi"
 quota.cpu: "4"
 quota.memory: "8Gi"
-quota.hugepages-1Gi: "2"
+quota.hugepages-1Gi: "2Gi"
 ```
 
 This configuration:
 - Supports custom resources beyond the standard Kubernetes resources
-- Limits non-GPU tasks to use maximum 2 hugepages of 1Gi each
+- Limits non-GPU tasks to use maximum 2 hugepages of 1Gi each (hugepages are measured in bytes, so the quota value must be a byte quantity such as "2Gi")
 
 ### Example 5: Backward Compatibility (CPU Only)
 
@@ -310,12 +310,13 @@ This configuration:
 
 ### Custom Resources
 
-- **Hugepages**: Supports hugepage resources (e.g., "hugepages-1Gi=2", "hugepages-2Mi=1000")
+- **Hugepages**: Supports hugepage resources; quota values are measured in bytes (e.g., `quota.hugepages-1Gi: "2Gi"` for 2 pages of 1Gi each)
 - **Other Custom Resources**: Supports any custom resource defined in the cluster
 
 ### Percentage Values
 
 - Must be between 0 and 100
+- 0 means the resource is completely banned for non-GPU pods on GPU nodes
 - Applied to the node's allocatable resource amount
 - Example: `quota-percentage.cpu: "50"` means 50% of the node's allocatable CPU
 
@@ -456,7 +457,7 @@ The plugin handles various error conditions:
 
 - **Invalid GPU Patterns**: Invalid regex patterns are logged and ignored
 - **Invalid Quota Values**: Invalid quota values result in errors during quota calculation
-- **Invalid Percentage Values**: Percentages outside 0-100 range are rejected
+- **Invalid Percentage Values**: Percentages outside the 0-100 range are rejected; a percentage of 0 is valid and completely bans the resource for non-GPU pods
 - **Missing Configuration**: If no quota is configured for a resource, full allocatable amount is used
 - **Resource Tracking**: Ensures accurate resource tracking even with task failures
 

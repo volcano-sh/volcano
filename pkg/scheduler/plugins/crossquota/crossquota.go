@@ -51,7 +51,7 @@ const (
 
 	// Annotations follow highest priority:
 	// volcano.sh/crossquota-<resName>: absolute quantity, e.g. "2", "4Gi"
-	// volcano.sh/crossquota-percentage-<resName>: percentage in [1,100]
+	// volcano.sh/crossquota-percentage-<resName>: percentage in [0,100], 0 means the resource is completely banned
 	AnnQuotaPrefix           = "volcano.sh/crossquota-"
 	AnnQuotaPercentagePrefix = "volcano.sh/crossquota-percentage-"
 
@@ -98,7 +98,7 @@ type crossQuotaPlugin struct {
 	// Pre-parsed quota configurations from plugin arguments
 	// Key: resource name, Value: parsed quota value
 	parsedQuotas map[corev1.ResourceName]float64
-	// Key: resource name, Value: percentage value (0-100)
+	// Key: resource name, Value: percentage value [0,100], 0 means the resource is completely banned
 	parsedQuotaPercentages map[corev1.ResourceName]float64
 
 	// Track allocatable resources for each GPU node
@@ -201,8 +201,8 @@ func (cq *crossQuotaPlugin) parseQuotaConfigurations() {
 					klog.Warningf("crossquota: invalid percentage configuration %q: %v", key, err)
 					continue
 				}
-				if percentage <= 0 || percentage > 100 {
-					klog.Warningf("crossquota: percentage configuration %q must be in (0,100], got %f", key, percentage)
+				if percentage < 0 || percentage > 100 {
+					klog.Warningf("crossquota: percentage configuration %q must be in [0,100], got %f", key, percentage)
 					continue
 				}
 				cq.parsedQuotaPercentages[resourceName] = percentage
@@ -259,6 +259,33 @@ func (cq *crossQuotaPlugin) parseWeightArguments() {
 	klog.V(3).Infof("crossquota: plugin weight=%d, resource weights=%v", cq.pluginWeight, cq.resourceWeights)
 }
 
+// normalizeStructuredArgument recursively converts the map[interface{}]interface{}
+// values produced by yaml.v2 (the library used to load the scheduler config)
+// into map[string]interface{}, including values nested inside slices, so
+// structured plugin arguments survive the real YAML configuration path.
+func normalizeStructuredArgument(v interface{}) interface{} {
+	switch typed := v.(type) {
+	case map[interface{}]interface{}:
+		normalized := make(map[string]interface{}, len(typed))
+		for k, val := range typed {
+			normalized[fmt.Sprintf("%v", k)] = normalizeStructuredArgument(val)
+		}
+		return normalized
+	case map[string]interface{}:
+		for k, val := range typed {
+			typed[k] = normalizeStructuredArgument(val)
+		}
+		return typed
+	case []interface{}:
+		for i := range typed {
+			typed[i] = normalizeStructuredArgument(typed[i])
+		}
+		return typed
+	default:
+		return v
+	}
+}
+
 // parseLabelSelector parses the label selector configuration from plugin arguments
 // It supports structured format with matchLabels and matchExpressions
 func (cq *crossQuotaPlugin) parseLabelSelector() {
@@ -270,8 +297,10 @@ func (cq *crossQuotaPlugin) parseLabelSelector() {
 		return
 	}
 
-	// Parse as structured map (format with matchLabels and matchExpressions)
-	selectorMap, ok := selectorConfig.(map[string]interface{})
+	// Parse as structured map (format with matchLabels and matchExpressions).
+	// Without the normalization, a selector configured through the scheduler
+	// config YAML would be silently dropped and every pod would be matched.
+	selectorMap, ok := normalizeStructuredArgument(selectorConfig).(map[string]interface{})
 	if !ok {
 		klog.Warningf("crossquota: label selector must be a map, got %T, will match all pods", selectorConfig)
 		return
@@ -329,12 +358,21 @@ func (cq *crossQuotaPlugin) matchesLabelSelector(task *api.TaskInfo) bool {
 	return cq.labelSelector.Matches(labels.Set(task.Pod.Labels))
 }
 
+// isQuotaConsumingStatus returns true if the task status should be treated as
+// consuming quota-controlled resources on the node. Pipelined tasks hold
+// resource reservations while waiting for preemption, so they must be counted
+// too; Releasing tasks are not counted, following the scheduler-wide
+// accounting convention that releasing resources are reusable (Idle + Releasing - Pipelined).
+func (cq *crossQuotaPlugin) isQuotaConsumingStatus(status api.TaskStatus) bool {
+	return api.AllocatedStatus(status) || status == api.Pipelined
+}
+
 // calculateCurrentUsage calculates current CPU pod resource usage on a node
-// Only counts tasks that are CPU pods, allocated, and match the label selector
+// Only counts tasks that are CPU pods, consuming quota, and match the label selector
 func (cq *crossQuotaPlugin) calculateCurrentUsage(node *api.NodeInfo) *api.Resource {
 	currentUsage := &api.Resource{}
 	for _, existingTask := range node.Tasks {
-		if cq.isCPUPod(existingTask) && api.AllocatedStatus(existingTask.Status) && cq.matchesLabelSelector(existingTask) {
+		if cq.isCPUPod(existingTask) && cq.isQuotaConsumingStatus(existingTask.Status) && cq.matchesLabelSelector(existingTask) {
 			// Add this task's resource usage to current usage
 			for _, rn := range cq.quotaResourceNames {
 				req := getTaskRequest(existingTask, rn)
@@ -471,14 +509,15 @@ func parseAbsoluteQuota(quotaStr string, rn corev1.ResourceName, source string) 
 	return float64(q.MilliValue()), nil
 }
 
-// parsePercentageQuota parses a percentage quota value and calculates the actual quota
+// parsePercentageQuota parses a percentage quota value and calculates the actual quota.
+// A percentage of 0 means the resource is completely banned for quota-controlled pods.
 func parsePercentageQuota(percentageStr string, allocatable float64, source string) (float64, error) {
 	pct, err := strconv.ParseFloat(percentageStr, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s %q: %v", source, percentageStr, err)
 	}
-	if pct <= 0 || pct > 100 {
-		return 0, fmt.Errorf("%s must be in (0,100], got %f", source, pct)
+	if pct < 0 || pct > 100 {
+		return 0, fmt.Errorf("%s must be in [0,100], got %f", source, pct)
 	}
 	return allocatable * pct / 100.0, nil
 }
@@ -517,9 +556,9 @@ func (cq *crossQuotaPlugin) calculateQuota(node *api.NodeInfo, rn corev1.Resourc
 // -------- Session lifecycle --------
 
 func (cq *crossQuotaPlugin) OnSessionOpen(ssn *framework.Session) {
-	klog.V(4).Infof("Enter crossquota plugin %v ...", cq.Name())
+	klog.V(5).Infof("Enter crossquota plugin %v ...", cq.Name())
 	defer func() {
-		klog.V(4).Infof("Leaving crossquota plugin. weight: %v ...", cq.pluginWeight)
+		klog.V(5).Infof("Leaving crossquota plugin. weight: %v ...", cq.pluginWeight)
 	}()
 
 	for _, node := range ssn.Nodes {
@@ -533,7 +572,12 @@ func (cq *crossQuotaPlugin) OnSessionOpen(ssn *framework.Session) {
 		for _, rn := range cq.quotaResourceNames {
 			q, err := cq.calculateQuota(node, rn)
 			if err != nil {
-				klog.Warningf("crossquota: node %s resource %s quota calc failed: %v", node.Name, rn, err)
+				// Fail closed: the quota for this resource stays 0, so pods
+				// requesting it are rejected by the predicate until the
+				// annotation is fixed. Keep this visible at Warning level so
+				// the persistent rejections stay explainable.
+				klog.Warningf("crossquota: node %s resource %s quota calc failed: %v, "+
+					"quota stays 0 and pods requesting it will be rejected", node.Name, rn, err)
 				continue
 			}
 			setNodeAllocatable(quotaResource, rn, q)
@@ -557,7 +601,10 @@ func (cq *crossQuotaPlugin) OnSessionOpen(ssn *framework.Session) {
 	if cq.pluginWeight != 0 {
 		ssn.AddNodeOrderFn(cq.Name(), nodeOrderFn)
 	} else {
-		klog.Infof("Crossquota weight is zero, skip node order function")
+		// A legitimate configuration (quota enforcement only, no node
+		// ordering); this fires every scheduling session, so keep it behind
+		// a verbosity gate instead of spamming the default log level.
+		klog.V(4).Infof("crossquota: weight is zero, skip node order function")
 	}
 }
 
@@ -611,6 +658,10 @@ func (cq *crossQuotaPlugin) calculateScore(task *api.TaskInfo, node *api.NodeInf
 	}
 	// Only on GPU nodes
 	if !cq.isGPUNode(node) {
+		return 0
+	}
+	// Only control pods that match the label selector, consistent with predicateFn
+	if !cq.matchesLabelSelector(task) {
 		return 0
 	}
 
@@ -689,7 +740,7 @@ func (cq *crossQuotaPlugin) getScoringStrategy(task *api.TaskInfo) ScoringStrate
 	case ScoringStrategyMostAllocated, ScoringStrategyLeastAllocated:
 		return ScoringStrategy(strategy)
 	default:
-		klog.V(3).Infof("Invalid scoring strategy '%s' for task %s/%s, using default",
+		klog.V(3).Infof("crossquota: invalid scoring strategy '%s' for task %s/%s, using default",
 			strategy, task.Namespace, task.Name)
 		return ScoringStrategyMostAllocated
 	}

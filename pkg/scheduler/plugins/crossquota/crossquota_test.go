@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v2"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -490,6 +492,19 @@ func TestCalculateQuota(t *testing.T) {
 			expectError:  false,
 		},
 		{
+			name: "Node with zero percentage annotation means complete ban",
+			node: buildNodeInfoWithAnnotations(types.UID("zero-percent-node"), "zero-percent-node",
+				api.BuildResourceList("0", "16Gi"),
+				api.BuildResourceList("0", "0"),
+				api.BuildResourceList("0", "16Gi"),
+				map[string]string{
+					AnnQuotaPercentagePrefix + "memory": "0",
+				}),
+			resourceName: corev1.ResourceMemory,
+			expected:     0, // 0% of 16Gi, memory is completely banned
+			expectError:  false,
+		},
+		{
 			name: "Node with ephemeral-storage quota annotation",
 			node: buildNodeInfoWithAnnotations(types.UID("ephemeral-storage-quota-node"), "ephemeral-storage-quota-node",
 				api.BuildResourceList("0", "0", []api.ScalarResource{{Name: "ephemeral-storage", Value: "20Gi"}}...),
@@ -907,6 +922,7 @@ func TestCalculateQuotaWithPluginConfig(t *testing.T) {
 			quotaKey("memory"):                      "8Gi",
 			quotaKey("ephemeral-storage"):           "10Gi",
 			quotaPercentageKey("ephemeral-storage"): "50",
+			quotaPercentageKey("example.com/fpga"):  "0", // 0% means the resource is completely banned
 		},
 		parsedQuotas:           make(map[corev1.ResourceName]float64),
 		parsedQuotaPercentages: make(map[corev1.ResourceName]float64),
@@ -922,6 +938,7 @@ func TestCalculateQuotaWithPluginConfig(t *testing.T) {
 					corev1.ResourceCPU:              resource.MustParse("8"),
 					corev1.ResourceMemory:           resource.MustParse("16Gi"),
 					corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+					"example.com/fpga":              resource.MustParse("2"),
 				},
 			},
 		},
@@ -930,6 +947,7 @@ func TestCalculateQuotaWithPluginConfig(t *testing.T) {
 			Memory:   16 * 1024 * 1024 * 1024,
 			ScalarResources: map[corev1.ResourceName]float64{
 				corev1.ResourceEphemeralStorage: 20 * 1024 * 1024 * 1024,
+				"example.com/fpga":              2000, // 2 in milli-units
 			},
 		},
 	}
@@ -959,6 +977,15 @@ func TestCalculateQuotaWithPluginConfig(t *testing.T) {
 	}
 	if result != 10*1024*1024*1024*1000 {
 		t.Errorf("Expected EphemeralStorage quota %d, but got %f", 10*1024*1024*1024*1000, result)
+	}
+
+	// Test zero-percentage quota (0% means the resource is completely banned)
+	result, err = plugin.calculateQuota(node, "example.com/fpga")
+	if err != nil {
+		t.Errorf("Unexpected error: %v", err)
+	}
+	if result != 0 {
+		t.Errorf("Expected banned resource quota 0, but got %f", result)
 	}
 }
 
@@ -1115,6 +1142,38 @@ func TestPredicateFn(t *testing.T) {
 		Memory:   8 * 1024 * 1024 * 1024, // Quota: 8Gi
 	}
 
+	// Create a tracked GPU node whose CPU quota is 0 (complete ban, e.g. quota-percentage.cpu: "0")
+	bannedNode := &api.NodeInfo{
+		Name: "gpu-node-ban",
+		Node: &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "gpu-node-ban",
+			},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("16Gi"),
+					"nvidia.com/gpu":      resource.MustParse("4"),
+				},
+			},
+		},
+		Allocatable: &api.Resource{
+			MilliCPU: 8000,
+			Memory:   16 * 1024 * 1024 * 1024,
+		},
+		Used:      &api.Resource{},
+		Idle:      &api.Resource{MilliCPU: 8000, Memory: 16 * 1024 * 1024 * 1024},
+		Releasing: &api.Resource{},
+		Pipelined: &api.Resource{},
+		Capacity:  &api.Resource{},
+		Tasks:     make(map[api.TaskID]*api.TaskInfo),
+		Others:    make(map[string]interface{}),
+	}
+	plugin.NodeQuotas["gpu-node-ban"] = &api.Resource{
+		MilliCPU: 0,                      // CPU completely banned
+		Memory:   8 * 1024 * 1024 * 1024, // Quota: 8Gi
+	}
+
 	// Create a CPU node (not tracked)
 	cpuNode := buildNodeInfo(types.UID("cpu-node-1"), "cpu-node-1",
 		api.BuildResourceList("8", "16Gi"),
@@ -1169,6 +1228,19 @@ func TestPredicateFn(t *testing.T) {
 			name:        "CPU task within quota - should pass",
 			task:        buildTaskInfo(types.UID("cpu-task-1"), "cpu-task-1", "default", api.BuildResourceList("1", "2Gi")),
 			node:        trackedNode,
+			expectError: false,
+		},
+		{
+			name:        "CPU task on zero-quota (banned) GPU node - should fail",
+			task:        buildTaskInfo(types.UID("cpu-task-ban"), "cpu-task-ban", "default", api.BuildResourceList("1", "1Gi")),
+			node:        bannedNode,
+			expectError: true,
+			errorMsg:    "cpu quota exceeded",
+		},
+		{
+			name:        "CPU task requesting no banned resource on zero-quota node - should pass",
+			task:        buildTaskInfo(types.UID("cpu-task-ban-0"), "cpu-task-ban-0", "default", api.BuildResourceList("0", "1Gi")),
+			node:        bannedNode,
 			expectError: false,
 		},
 	}
@@ -1372,11 +1444,11 @@ func TestParsePercentageQuota(t *testing.T) {
 			expected:    1010, // 50.5% of 2000
 		},
 		{
-			name:        "Zero percentage",
+			name:        "Zero percentage means complete ban",
 			percentage:  "0",
 			allocatable: 1000,
 			source:      "test-0",
-			expectErr:   true,
+			expected:    0, // 0% of 1000, the resource is completely banned
 		},
 		{
 			name:        "Negative percentage",
@@ -2108,6 +2180,66 @@ func TestParseLabelSelector(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "Selector loaded through the scheduler config YAML path",
+			// The scheduler loads its config with yaml.v2, which unmarshals
+			// nested maps as map[interface{}]interface{}. Build the arguments
+			// the same way to ensure the selector survives the real path.
+			arguments: func() framework.Arguments {
+				const confStr = `
+arguments:
+  label-selector:
+    matchLabels:
+      quota-controlled: "true"
+    matchExpressions:
+    - key: environment
+      operator: In
+      values:
+      - production
+      - staging
+`
+				var parsed struct {
+					Arguments map[string]interface{} `yaml:"arguments"`
+				}
+				if err := yaml.Unmarshal([]byte(confStr), &parsed); err != nil {
+					panic(err)
+				}
+				return framework.Arguments(parsed.Arguments)
+			}(),
+			expectEmpty: false,
+			description: "Should parse a selector produced by the yaml.v2 scheduler config loader",
+			validateFunc: func(t *testing.T, p *crossQuotaPlugin) {
+				matchingTask := buildTaskInfoWithLabelsAndAnnotations(
+					types.UID("yaml-matching"), "yaml-matching", "default",
+					api.BuildResourceList("1", "1Gi"),
+					map[string]string{"quota-controlled": "true", "environment": "production"},
+					nil,
+				)
+				if !p.matchesLabelSelector(matchingTask) {
+					t.Error("Expected task matching both matchLabels and matchExpressions to match")
+				}
+
+				missingLabelTask := buildTaskInfoWithLabelsAndAnnotations(
+					types.UID("yaml-missing-label"), "yaml-missing-label", "default",
+					api.BuildResourceList("1", "1Gi"),
+					map[string]string{"environment": "production"},
+					nil,
+				)
+				if p.matchesLabelSelector(missingLabelTask) {
+					t.Error("Expected task without the matchLabels key to not match")
+				}
+
+				excludedEnvTask := buildTaskInfoWithLabelsAndAnnotations(
+					types.UID("yaml-excluded-env"), "yaml-excluded-env", "default",
+					api.BuildResourceList("1", "1Gi"),
+					map[string]string{"quota-controlled": "true", "environment": "development"},
+					nil,
+				)
+				if p.matchesLabelSelector(excludedEnvTask) {
+					t.Error("Expected task outside the matchExpressions values to not match")
+				}
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -2119,9 +2251,12 @@ func TestParseLabelSelector(t *testing.T) {
 			plugin.parseLabelSelector()
 
 			if tc.expectEmpty {
-				if plugin.labelSelector == nil || !plugin.labelSelector.Empty() {
-					// When no label selector is configured, it should match everything
-					// Empty() returns true for labels.Everything()
+				// When no label selector is configured, it should match everything.
+				// Empty() returns true for labels.Everything().
+				if plugin.labelSelector == nil {
+					t.Errorf("Expected label selector to be initialized (matching everything), but got nil. %s", tc.description)
+				} else if !plugin.labelSelector.Empty() {
+					t.Errorf("Expected label selector to be empty (matching everything), but it was not. %s", tc.description)
 				}
 			} else {
 				if plugin.labelSelector == nil {
@@ -2368,13 +2503,33 @@ func TestCalculateCurrentUsage(t *testing.T) {
 	task5.Status = api.Allocated
 	node.Tasks[api.PodKey(task5.Pod)] = task5
 
+	// Task 6: Pipelined, CPU pod, matches selector (should be counted, it holds a reservation)
+	task6 := buildTaskInfoWithLabelsAndAnnotations(
+		types.UID("task-6"), "task-6", "default",
+		api.BuildResourceList("8", "16Gi"),
+		map[string]string{"quota-controlled": "true"},
+		nil,
+	)
+	task6.Status = api.Pipelined
+	node.Tasks[api.PodKey(task6.Pod)] = task6
+
+	// Task 7: Releasing, CPU pod, matches selector (should NOT be counted, releasing resources are reusable)
+	task7 := buildTaskInfoWithLabelsAndAnnotations(
+		types.UID("task-7"), "task-7", "default",
+		api.BuildResourceList("16", "32Gi"),
+		map[string]string{"quota-controlled": "true"},
+		nil,
+	)
+	task7.Status = api.Releasing
+	node.Tasks[api.PodKey(task7.Pod)] = task7
+
 	// Calculate current usage
 	currentUsage := plugin.calculateCurrentUsage(node)
 
-	// Only task1 and task3 should be counted
-	// Expected: 4 + 2 = 6 cores, 8Gi + 4Gi = 12Gi
-	expectedCPU := float64(6000)                       // 6 cores in millicores
-	expectedMemory := float64(12 * 1024 * 1024 * 1024) // 12Gi in bytes
+	// Only task1, task3 and task6 should be counted
+	// Expected: 4 + 2 + 8 = 14 cores, 8Gi + 4Gi + 16Gi = 28Gi
+	expectedCPU := float64(14000)                      // 14 cores in millicores
+	expectedMemory := float64(28 * 1024 * 1024 * 1024) // 28Gi in bytes
 
 	if currentUsage.MilliCPU != expectedCPU {
 		t.Errorf("Expected CPU usage %.0f, but got %.0f", expectedCPU, currentUsage.MilliCPU)
@@ -2556,6 +2711,54 @@ func TestCalculateScore(t *testing.T) {
 			},
 			expectedScore: 0,
 			description:   "Should return 0 when plugin weight is 0",
+		},
+		{
+			name: "CPU pod not matching label selector - should return 0",
+			task: buildTaskInfoWithLabelsAndAnnotations(
+				types.UID("unmatched-label-task"), "unmatched-label-task", "default",
+				api.BuildResourceList("4", "8Gi"),
+				map[string]string{"quota-controlled": "false"},
+				map[string]string{ScoringStrategyAnnotation: ScoringStrategyMostAllocated},
+			),
+			node: gpuNode,
+			setupPlugin: func(p *crossQuotaPlugin) {
+				// Configure a label selector that this task does not match
+				p.pluginArguments = framework.Arguments{
+					LabelSelector: map[string]interface{}{
+						"matchLabels": map[string]interface{}{"quota-controlled": "true"},
+					},
+				}
+				p.parseLabelSelector()
+			},
+			expectedScore: 0,
+			description:   "Should return 0 for pods that don't match the label selector",
+		},
+		{
+			name: "CPU pod matching label selector - should score normally",
+			task: buildTaskInfoWithLabelsAndAnnotations(
+				types.UID("matched-label-task"), "matched-label-task", "default",
+				api.BuildResourceList("4", "8Gi"),
+				map[string]string{"quota-controlled": "true"},
+				map[string]string{ScoringStrategyAnnotation: ScoringStrategyMostAllocated},
+			),
+			node: gpuNode,
+			setupPlugin: func(p *crossQuotaPlugin) {
+				// Configure a label selector that this task matches
+				p.pluginArguments = framework.Arguments{
+					LabelSelector: map[string]interface{}{
+						"matchLabels": map[string]interface{}{"quota-controlled": "true"},
+					},
+				}
+				p.parseLabelSelector()
+			},
+			// Existing tasks on gpuNode have no labels, so they do not match the
+			// label selector and are not counted toward usage: usage = 0.
+			// CPU: (0 + 4000) / 32000 = 0.125, weighted: 0.125 * 10 = 1.25
+			// Memory: (0 + 8Gi) / 64Gi = 0.125, weighted: 0.125 * 1 = 0.125
+			// Total: (1.25 + 0.125) / (10 + 1) = 0.125
+			// Final: 0.125 * 10 = 1.25
+			expectedScore: 1.25,
+			description:   "Should score pods that match the label selector normally",
 		},
 	}
 

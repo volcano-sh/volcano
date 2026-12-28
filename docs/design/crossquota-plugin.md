@@ -154,10 +154,11 @@ arguments:
 **GPU Node Detection**:
 ```go
 func (cq *crossQuotaPlugin) isGPUNode(node *api.NodeInfo) bool {
-    // Check if node has any GPU resources matching configured patterns
-    for resName := range node.Node.Status.Allocatable {
+    // Check if node has any GPU resources with allocatable quantity > 0
+    // matching configured patterns
+    for resName, quantity := range node.Node.Status.Allocatable {
         for _, pattern := range cq.gpuResourcePatterns {
-            if pattern.MatchString(string(resName)) {
+            if pattern.MatchString(string(resName)) && quantity.Cmp(resource.MustParse("0")) > 0 {
                 return true
             }
         }
@@ -190,15 +191,19 @@ func (cq *crossQuotaPlugin) isCPUPod(task *api.TaskInfo) bool {
 For each task T and node N:
   1. If T is not a CPU pod, skip (allow)
   2. If N is not a GPU node, skip (allow)
-  3. Get quota resource Q for node N
-  4. Calculate current usage U of CPU pods on N
-  5. For each quota resource R:
+  3. If T does not match the configured label selector, skip (allow)
+  4. Get quota resource Q for node N
+  5. Calculate current usage U of CPU pods on N
+     (pods in Allocated/Binding/Bound/Running status, plus Pipelined pods
+     which hold reservations; Releasing pods are not counted, following the
+     scheduler-wide convention that releasing resources are reusable)
+  6. For each quota resource R:
      a. Calculate: required = T.request[R]
      b. Calculate: used = U[R]
      c. Calculate: quota = Q[R]
      d. If (used + required) > quota:
         - Return error: quota exceeded
-  6. Return success (allow)
+  7. Return success (allow)
 ```
 
 **Example**:

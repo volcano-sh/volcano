@@ -204,7 +204,10 @@ Available strategies:
 
 ### Label Selector Configuration
 
-Use label selectors to control which pods are subject to quota enforcement:
+Use label selectors to control which pods are subject to quota enforcement.
+Pods that don't match the selector are ignored by both the predicate (quota
+enforcement) and the scoring (node ordering); they also don't count toward the
+current usage of matching pods:
 
 ```yaml
 - name: crossquota
@@ -909,7 +912,7 @@ quota.ephemeral-storage: "100Gi"
 | `gpu-resource-names` | string | - | Comma-separated GPU resource patterns (supports regex) |
 | `quota-resources` | string | `"cpu"` | Comma-separated list of resources to quota |
 | `quota.<resource>` | string | - | Absolute quota for resource |
-| `quota-percentage.<resource>` | string | - | Percentage quota for resource (0-100) |
+| `quota-percentage.<resource>` | string | - | Percentage quota for resource (0-100; 0 completely bans the resource for non-GPU pods) |
 | `crossQuotaWeight` | int | 10 | Plugin weight for node ordering |
 | `weight.<resource>` | int | varies | Weight for resource in scoring |
 | `label-selector` | object | - | Label selector for filtering pods (matchLabels and matchExpressions) |
@@ -919,7 +922,7 @@ quota.ephemeral-storage: "100Gi"
 | Annotation | Scope | Values | Description |
 |------------|-------|--------|-------------|
 | `volcano.sh/crossquota-<resource>` | Node | quantity | Override quota for specific node |
-| `volcano.sh/crossquota-percentage-<resource>` | Node | 0-100 | Override quota percentage for node |
+| `volcano.sh/crossquota-percentage-<resource>` | Node | 0-100 | Override quota percentage for node (0 completely bans the resource) |
 | `volcano.sh/crossquota-scoring-strategy` | Pod | `most-allocated`, `least-allocated` | Scoring strategy selection |
 
 ### Resource Weight Defaults

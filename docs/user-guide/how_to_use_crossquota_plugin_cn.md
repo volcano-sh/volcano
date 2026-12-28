@@ -204,7 +204,8 @@ spec:
 
 ### 标签选择器配置
 
-使用标签选择器来控制哪些 Pod 受配额执行约束：
+使用标签选择器来控制哪些 Pod 受配额执行约束。不匹配选择器的 Pod 会被 predicate（配额执行）和
+评分（节点排序）同时忽略，也不会计入匹配 Pod 的当前资源使用量：
 
 ```yaml
 - name: crossquota
@@ -909,7 +910,7 @@ quota.ephemeral-storage: "100Gi"
 | `gpu-resource-names` | string | - | 逗号分隔的 GPU 资源模式（支持正则表达式） |
 | `quota-resources` | string | `"cpu"` | 逗号分隔的配额资源列表 |
 | `quota.<resource>` | string | - | 资源的绝对配额 |
-| `quota-percentage.<resource>` | string | - | 资源的百分比配额 (0-100) |
+| `quota-percentage.<resource>` | string | - | 资源的百分比配额 (0-100；0 表示完全禁止非 GPU Pod 使用该资源) |
 | `crossQuotaWeight` | int | 10 | 节点排序的插件权重 |
 | `weight.<resource>` | int | 不同 | 评分中资源的权重 |
 | `label-selector` | object | - | 过滤 Pod 的标签选择器（matchLabels 和 matchExpressions） |
@@ -919,7 +920,7 @@ quota.ephemeral-storage: "100Gi"
 | 注解 | 作用域 | 值 | 描述 |
 |-----|-------|---|------|
 | `volcano.sh/crossquota-<resource>` | Node | quantity | 覆盖特定节点的配额 |
-| `volcano.sh/crossquota-percentage-<resource>` | Node | 0-100 | 覆盖节点的配额百分比 |
+| `volcano.sh/crossquota-percentage-<resource>` | Node | 0-100 | 覆盖节点的配额百分比（0 表示完全禁止该资源） |
 | `volcano.sh/crossquota-scoring-strategy` | Pod | `most-allocated`, `least-allocated` | 评分策略选择 |
 
 ### 资源权重默认值
