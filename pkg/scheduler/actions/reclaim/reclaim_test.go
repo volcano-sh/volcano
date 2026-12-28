@@ -25,6 +25,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/cmd/scheduler/app/options"
@@ -474,5 +475,101 @@ func TestReclaimRechecksPredicateAfterEviction(t *testing.T) {
 	test.Run([]framework.Action{New()})
 	if err := test.CheckAll(0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The gang plugin sits in an earlier tier than the capacity plugin, as in the capacity plugin user guide.
+func TestReclaimIgnoresVictimsWithoutNeededResource(t *testing.T) {
+	const gpu = "nvidia.com/gpu"
+	gpus := func(num string) v1.ResourceList {
+		return api.BuildResourceList("1", "1G", []api.ScalarResource{{Name: gpu, Value: num}}...)
+	}
+	queueGPUs := func(num string) v1.ResourceList {
+		return v1.ResourceList{gpu: resource.MustParse(num)}
+	}
+	preemptable := map[string]string{schedulingv1beta1.PodPreemptable: "true"}
+	trueValue := true
+
+	// The web job has one Pod more than its minAvailable, so the gang plugin offers it as a victim.
+	webPods := []*v1.Pod{
+		util.BuildPod("c1", "web-1", "n1", v1.PodRunning, api.BuildResourceList("1", "1G"), "pg-web", preemptable, nil),
+		util.BuildPod("c1", "web-2", "n1", v1.PodRunning, api.BuildResourceList("1", "1G"), "pg-web", preemptable, nil),
+	}
+
+	tests := []struct {
+		name           string
+		victimDeserved string
+		extraPods      []*v1.Pod
+		expectEvicted  []string
+	}{
+		{
+			name:           "no unrelated job, reclaims from the queue above its deserved",
+			victimDeserved: "3",
+			expectEvicted:  []string{"c1/victim"},
+		},
+		{
+			name:           "unrelated CPU-only job does not hide the GPU victim",
+			victimDeserved: "3",
+			extraPods:      webPods,
+			expectEvicted:  []string{"c1/victim"},
+		},
+		{
+			name:           "queue within its deserved is still protected",
+			victimDeserved: "4",
+			extraPods:      webPods,
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			test := uthelper.TestCommonStruct{
+				Name: tt.name,
+				Plugins: map[string]framework.PluginBuilder{
+					conformance.PluginName: conformance.New,
+					gang.PluginName:        gang.New,
+					capacity.PluginName:    capacity.New,
+				},
+				PodGroups: []*schedulingv1beta1.PodGroup{
+					util.BuildPodGroup("pg-victim", "c1", "q1", 1, nil, schedulingv1beta1.PodGroupRunning),
+					util.BuildPodGroup("pg-running", "c1", "q2", 1, nil, schedulingv1beta1.PodGroupRunning),
+					util.BuildPodGroup("pg-reclaimer", "c1", "q2", 1, nil, schedulingv1beta1.PodGroupInqueue),
+					util.BuildPodGroup("pg-web", "c1", "q3", 1, nil, schedulingv1beta1.PodGroupRunning),
+				},
+				Pods: append([]*v1.Pod{
+					util.BuildPod("c1", "victim", "n1", v1.PodRunning, gpus("4"), "pg-victim", preemptable, nil),
+					util.BuildPod("c1", "running", "n1", v1.PodRunning, gpus("1"), "pg-running", nil, nil),
+					util.BuildPod("c1", "reclaimer", "", v1.PodPending, gpus("4"), "pg-reclaimer", nil, nil),
+				}, tt.extraPods...),
+				Nodes: []*v1.Node{
+					util.BuildNode("n1", api.BuildResourceList("10", "10G", []api.ScalarResource{{Name: gpu, Value: "8"}, {Name: "pods", Value: "10"}}...), nil),
+				},
+				Queues: []*schedulingv1beta1.Queue{
+					util.BuildQueueWithResourcesQuantity("q1", queueGPUs(tt.victimDeserved), queueGPUs("8")),
+					util.BuildQueueWithResourcesQuantity("q2", queueGPUs("5"), queueGPUs("8")),
+					util.BuildQueueWithResourcesQuantity("q3", nil, nil),
+				},
+				ExpectEvicted:  tt.expectEvicted,
+				ExpectEvictNum: len(tt.expectEvicted),
+			}
+			tiers := []conf.Tier{
+				{
+					Plugins: []conf.PluginOption{
+						{Name: gang.PluginName, EnabledReclaimable: &trueValue, EnabledJobStarving: &trueValue},
+						{Name: conformance.PluginName, EnabledReclaimable: &trueValue},
+					},
+				},
+				{
+					Plugins: []conf.PluginOption{
+						{Name: capacity.PluginName, EnabledReclaimable: &trueValue, EnabledQueueOrder: &trueValue, EnablePreemptive: &trueValue},
+					},
+				},
+			}
+
+			test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(i); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

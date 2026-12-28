@@ -218,7 +218,16 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 		}
 
 		victims := ssn.Reclaimable(task, reclaimees)
-		if err := util.ValidateVictims(task, n, victims); err != nil {
+		err := util.ValidateVictims(task, n, victims)
+		if err != nil {
+			// The first tier that returns victims wins, even if those victims hold nothing the node
+			// is short of. Retry without them so that they don't hide the victims of later tiers.
+			if helpful := helpfulReclaimees(task, n, reclaimees); len(helpful) > 0 && len(helpful) < len(reclaimees) {
+				victims = ssn.Reclaimable(task, helpful)
+				err = util.ValidateVictims(task, n, victims)
+			}
+		}
+		if err != nil {
 			klog.V(3).Infof("No validated victims on Node <%s>: %v", n.Name, err)
 			continue
 		}
@@ -265,6 +274,28 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 		stmt.Merge(nodeStmt)
 		break
 	}
+}
+
+// helpfulReclaimees returns the reclaimees that hold at least one resource the node is short of for the reclaimer.
+func helpfulReclaimees(reclaimer *api.TaskInfo, node *api.NodeInfo, reclaimees []*api.TaskInfo) []*api.TaskInfo {
+	futureIdle := node.FutureIdle()
+	var short []v1.ResourceName
+	for _, name := range reclaimer.InitResreq.ResourceNames() {
+		if reclaimer.InitResreq.Get(name) > futureIdle.Get(name) {
+			short = append(short, name)
+		}
+	}
+
+	var helpful []*api.TaskInfo
+	for _, reclaimee := range reclaimees {
+		for _, name := range short {
+			if reclaimee.Resreq.Get(name) > 0 {
+				helpful = append(helpful, reclaimee)
+				break
+			}
+		}
+	}
+	return helpful
 }
 
 // reclaimerFitsOnNode verifies available resources and plugin predicates after tentative evictions.
