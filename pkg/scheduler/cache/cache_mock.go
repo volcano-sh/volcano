@@ -81,6 +81,7 @@ func NewDefaultMockSchedulerCache(schedulerName string) *SchedulerCache {
 // Session alone does not stop these queues or their background goroutines.
 func ShutdownMockSchedulerCache(sc *SchedulerCache) {
 	sc.errTasks.ShutDown()
+	sc.pendingPodAdds.ShutDown()
 	sc.nodeQueue.ShutDown()
 	sc.DeletedJobs.ShutDown()
 	sc.hyperNodesQueue.ShutDown()
@@ -135,6 +136,7 @@ func newMockSchedulerCache(schedulerName string) *SchedulerCache {
 		Queues:                 make(map[schedulingapi.QueueID]*schedulingapi.QueueInfo),
 		PriorityClasses:        make(map[string]*schedulingv1.PriorityClass),
 		errTasks:               workqueue.NewTypedRateLimitingQueue[string](workqueue.DefaultTypedControllerRateLimiter[string]()),
+		pendingPodAdds:         workqueue.NewTypedRateLimitingQueue[string](workqueue.DefaultTypedControllerRateLimiter[string]()),
 		nodeQueue:              workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[schedulercache.QueueObjectWrapper]()),
 		DeletedJobs:            workqueue.NewTypedRateLimitingQueue[string](workqueue.DefaultTypedControllerRateLimiter[string]()),
 		hyperNodesQueue:        workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[schedulercache.QueueObjectWrapper]()),
