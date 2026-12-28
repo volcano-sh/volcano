@@ -19,6 +19,7 @@ package hami
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -454,6 +455,17 @@ func TestAscendDevicesFilterNodeErrorClassification(t *testing.T) {
 			pod:    newPod("2", "4096"),
 			status: devices.Error,
 		},
+		{
+			// The unit of the memory resource is MB, so "3Gi" is far above any
+			// device. The request saturates at math.MaxInt32 and trimMemory
+			// returns 0 for it, which must not read back as no memory at all.
+			name: "single-device memory request above the device capacity is an error",
+			devices: map[string]*AscendDevice{
+				"device-1": createTestAscendAllocateDevice("device-1"),
+			},
+			pod:    newPod("1", "3Gi"),
+			status: devices.Error,
+		},
 	}
 
 	for _, test := range tests {
@@ -565,6 +577,28 @@ func Test_verifyReq(t *testing.T) {
 				Coresreq:         0,
 			},
 			true,
+		},
+		{
+			"single_device_with_memory_above_capacity_should_fail",
+			devices.ContainerDeviceRequest{
+				Nums:             1,
+				Type:             "Ascend910B2C",
+				Memreq:           24577,
+				MemPercentagereq: 100,
+				Coresreq:         0,
+			},
+			false,
+		},
+		{
+			"single_device_with_saturated_memory_should_fail",
+			devices.ContainerDeviceRequest{
+				Nums:             1,
+				Type:             "Ascend910B2C",
+				Memreq:           math.MaxInt32,
+				MemPercentagereq: 100,
+				Coresreq:         0,
+			},
+			false,
 		},
 	}
 	for _, tt := range tests {
