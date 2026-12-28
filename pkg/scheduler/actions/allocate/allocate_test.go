@@ -6155,6 +6155,74 @@ func newMinimalSession(jobID api.JobID, job *api.JobInfo, queue *api.QueueInfo, 
 	}
 }
 
+func TestNominationTTLSeconds(t *testing.T) {
+	alloc := New()
+	for _, tc := range []struct {
+		name string
+		args map[string]interface{}
+		want time.Duration
+	}{
+		{"custom", map[string]interface{}{"nominationTTLSeconds": 15}, 15 * time.Second},
+		{"disabled", map[string]interface{}{"nominationTTLSeconds": 0}, 0},
+		{"default after reload", nil, 10 * time.Minute},
+		{"negative", map[string]interface{}{"nominationTTLSeconds": -1}, 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alloc.parseArguments(&framework.Session{Configurations: []conf.Configuration{{Name: "allocate", Arguments: tc.args}}})
+			assert.Equal(t, tc.want, alloc.nominationTTL)
+		})
+	}
+}
+
+func TestExpireNominations(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name     string
+		age, ttl time.Duration
+		expired  bool
+	}{
+		{"before deadline", time.Minute - time.Nanosecond, time.Minute, false},
+		{"at deadline", time.Minute, time.Minute, true},
+		{"past deadline", time.Hour, time.Minute, true},
+		{"disabled", time.Hour, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newPendingTask("job", "pending", "n1", 1000)
+			cachedPod := task.Pod
+			pipelined := newPendingTask("job", "pipelined", "n2", 1000)
+			pipelined.Status = api.Pipelined
+			sj := &api.SubJobInfo{
+				UID:                "sub",
+				NominatedHyperNode: "hn",
+				NominatedAt:        now.Add(-tc.age),
+				TaskStatusIndex: map[api.TaskStatus]api.TasksMap{
+					api.Pending:   {task.UID: task},
+					api.Pipelined: {pipelined.UID: pipelined},
+				},
+			}
+			job := &api.JobInfo{UID: "job", SubJobs: map[api.SubJobID]*api.SubJobInfo{sj.UID: sj}}
+			job.Skip.Allocate = true
+			job.Skip.Tasks = map[api.TaskID]struct{}{task.UID: {}}
+			alloc := &Action{nominationTTL: tc.ttl}
+			assert.Equal(t, tc.expired, alloc.expireNominations(job, now))
+			assert.Equal(t, !tc.expired, hasNominatedHyperNode(job))
+			assert.Equal(t, !tc.expired, job.Skip.Allocate)
+			assert.Equal(t, !tc.expired, job.Skip.SkipTask(task.UID))
+			assert.Equal(t, tc.expired, task.ExpiredNominatedNode != "")
+			assert.Equal(t, tc.expired, sj.NominatedAt.IsZero())
+			assert.Equal(t, "n1", cachedPod.Status.NominatedNodeName)
+			assert.Equal(t, "n2", pipelined.Pod.Status.NominatedNodeName)
+			assert.Equal(t, api.Pipelined, pipelined.Status)
+			if tc.expired {
+				assert.Empty(t, task.Pod.Status.NominatedNodeName)
+			} else {
+				assert.Equal(t, "n1", task.Pod.Status.NominatedNodeName)
+			}
+			assert.False(t, alloc.expireNominations(job, now))
+		})
+	}
+}
+
 // TestInvalidateSubJobNomination covers both the nil-worksheet early return
 // and the worksheet-iteration branch.
 func TestInvalidateSubJobNomination(t *testing.T) {
@@ -6612,6 +6680,22 @@ func TestHasNominatedHyperNode(t *testing.T) {
 // two-phase loop schedules the nominated job even though the default
 // JobOrderFn would otherwise pick the regular job first.
 func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		wantPod string
+	}{
+		{"fresh nomination wins", time.Second, "c1/p2"},
+		{"expired nomination loses priority", time.Hour, "c1/p1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkNominationOrder(t, tc.age, tc.wantPod)
+		})
+	}
+}
+
+func checkNominationOrder(t *testing.T, age time.Duration, wantPod string) {
+	t.Helper()
 	plugins := map[string]framework.PluginBuilder{
 		drf.PluginName:        drf.New,
 		proportion.PluginName: proportion.New,
@@ -6627,7 +6711,7 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 	nominatedPod.Status.NominatedNodeName = "n1"
 
 	test := uthelper.TestCommonStruct{
-		Name:    "two-phase allocate: nominated job wins despite legacy ordering preferring the regular job",
+		Name:    "nomination order: " + wantPod,
 		Plugins: plugins,
 		PodGroups: []*schedulingv1.PodGroup{
 			util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
@@ -6640,7 +6724,7 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 		Queues: []*schedulingv1.Queue{
 			util.BuildQueue("c1", 1, nil),
 		},
-		ExpectBindMap:  map[string]string{"c1/p2": "n1"},
+		ExpectBindMap:  map[string]string{wantPod: "n1"},
 		ExpectBindsNum: 1,
 	}
 
@@ -6697,14 +6781,18 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 		t.Fatalf("default sub-job missing from job c1/pg2")
 	}
 	nominatedSubJob.NominatedHyperNode = framework.ClusterTopHyperNode
+	nominatedSubJob.NominatedAt = time.Now().Add(-age)
+	nominatedJob.CreationTimestamp = metav1.NewTime(time.Now())
+	ssn.Jobs[api.JobID("c1/pg1")].CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
 
 	test.Run([]framework.Action{New()})
 
 	if err := test.CheckAll(0); err != nil {
 		t.Fatal(err)
 	}
-	assert.Equal(t, "", nominatedSubJob.NominatedHyperNode,
-		"flat-path commit must clear subJob.NominatedHyperNode after binding")
+	assert.Empty(t, nominatedSubJob.NominatedHyperNode)
+	assert.True(t, nominatedSubJob.NominatedAt.IsZero())
+	assert.True(t, ssn.DirtyJobs.Has(nominatedJob.UID))
 }
 
 func TestAllocateTopologyRejections(t *testing.T) {

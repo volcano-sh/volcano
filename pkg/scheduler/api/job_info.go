@@ -170,6 +170,9 @@ type TaskInfo struct {
 
 	NumaInfo *TopologyInfo
 	Pod      *v1.Pod
+	// ExpiredNominatedNode identifies the stale hint until its status clear succeeds.
+	// A new nomination takes precedence over a pending clear.
+	ExpiredNominatedNode string
 
 	// PodAnnotations is the scheduler-owned annotation set that will be submitted
 	// with the Pod bind request.
@@ -402,6 +405,18 @@ func (ti *TaskInfo) Clone() *TaskInfo {
 		LastTransaction: ti.LastTransaction.Clone(),
 	}
 
+	// A failed status update leaves the informer Pod untouched. Hide only
+	// the expired hint from the next scheduling session and retry the clear.
+	if ti.ExpiredNominatedNode != "" && ti.Pod != nil {
+		switch ti.Pod.Status.NominatedNodeName {
+		case ti.ExpiredNominatedNode:
+			res.Pod = ti.Pod.DeepCopy()
+			res.Pod.Status.NominatedNodeName = ""
+			res.ExpiredNominatedNode = ti.ExpiredNominatedNode
+		case "":
+			res.ExpiredNominatedNode = ti.ExpiredNominatedNode
+		}
+	}
 	if ti.DRAResreq != nil {
 		res.DRAResreq = make(map[string]*DRAResource, len(ti.DRAResreq))
 		for k, v := range ti.DRAResreq {
@@ -819,7 +834,8 @@ func (ji *JobInfo) AddTaskInfo(ti *TaskInfo) {
 func (ji *JobInfo) UpdateTaskStatus(task *TaskInfo, status TaskStatus) {
 	// First remove the task (if exist) from the task list.
 	if _, found := ji.Tasks[task.UID]; found {
-		ji.DeleteTaskInfo(task)
+		// Reindexing the last task is not a scale-down to zero.
+		ji.removeTaskInfo(task)
 	}
 
 	// Update task's status to the target status once task addition is guaranteed to succeed.
@@ -839,6 +855,14 @@ func (ji *JobInfo) deleteTaskIndex(ti *TaskInfo) {
 
 // DeleteTaskInfo is used to delete a task from a job
 func (ji *JobInfo) DeleteTaskInfo(ti *TaskInfo) {
+	sj := ji.SubJobs[ji.TaskToSubJob[ti.UID]]
+	ji.removeTaskInfo(ti)
+	if sj != nil && len(sj.Tasks) == 0 {
+		sj.ClearNomination()
+	}
+}
+
+func (ji *JobInfo) removeTaskInfo(ti *TaskInfo) {
 	if task, found := ji.Tasks[ti.UID]; found {
 		ji.TotalRequest.Sub(task.Resreq)
 		if AllocatedStatus(task.Status) {

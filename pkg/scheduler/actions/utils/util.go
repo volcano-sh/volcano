@@ -17,6 +17,8 @@ limitations under the License.
 package utils
 
 import (
+	"time"
+
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
@@ -102,9 +104,14 @@ func ApplySubJobNominations(ssn *framework.Session, job *api.JobInfo, subJobHype
 	if job == nil {
 		return
 	}
+	now := time.Now()
 	applied := false
 	for sjID, hn := range subJobHyperNodes {
 		if sj, ok := job.SubJobs[sjID]; ok && hn != "" {
+			// Replaying the same nomination must not renew its lifetime.
+			if sj.NominatedHyperNode != hn || sj.NominatedAt.IsZero() {
+				sj.NominatedAt = now
+			}
 			sj.NominatedHyperNode = hn
 			applied = true
 		}

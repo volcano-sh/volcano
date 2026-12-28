@@ -116,9 +116,12 @@ type queueNodeCacheKey struct {
 	hyperNode string
 }
 
+const defaultNominationTTLSeconds = 600
+
 type Action struct {
-	session    *framework.Session
-	queueNodes map[queueNodeCacheKey][]*api.NodeInfo
+	nominationTTL time.Duration
+	session       *framework.Session
+	queueNodes    map[queueNodeCacheKey][]*api.NodeInfo
 	// configured flag for error cache
 	enablePredicateErrorCache bool
 
@@ -140,6 +143,13 @@ func (alloc *Action) Initialize() {}
 func (alloc *Action) parseArguments(ssn *framework.Session) {
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, alloc.Name())
 	arguments.GetBool(&alloc.enablePredicateErrorCache, conf.EnablePredicateErrCacheKey)
+	seconds := defaultNominationTTLSeconds
+	arguments.GetInt(&seconds, "nominationTTLSeconds")
+	if seconds < 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+		klog.Warningf("Invalid nominationTTLSeconds %d, using default %d", seconds, defaultNominationTTLSeconds)
+		seconds = defaultNominationTTLSeconds
+	}
+	alloc.nominationTTL = time.Duration(seconds) * time.Second
 }
 
 func (alloc *Action) Execute(ssn *framework.Session) {
@@ -167,6 +177,38 @@ func (alloc *Action) Execute(ssn *framework.Session) {
 	alloc.allocateResources(actx)
 }
 
+// expireNominations invalidates only pending gang placement hints. Never
+// undo committed evictions or change the resource accounting of pipelined tasks.
+func (alloc *Action) expireNominations(job *api.JobInfo, now time.Time) bool {
+	if alloc.nominationTTL == 0 {
+		return false
+	}
+	expired := false
+	for _, sj := range job.SubJobs {
+		if sj == nil || sj.NominatedHyperNode == "" || sj.NominatedAt.IsZero() {
+			continue
+		}
+		if now.Sub(sj.NominatedAt) < alloc.nominationTTL {
+			continue
+		}
+		klog.V(3).InfoS("Gang nomination expired", "job", job.UID, "subJob", sj.UID, "hyperNode", sj.NominatedHyperNode)
+		sj.ClearNomination()
+		// The placement assumption changed independently of cluster events.
+		job.Skip.Allocate = false
+		for _, task := range sj.TaskStatusIndex[api.Pending] {
+			delete(job.Skip.Tasks, task.UID)
+			if task.Pod != nil && task.Pod.Status.NominatedNodeName != "" {
+				// TaskInfo.Clone shares the informer's Pod with the scheduler cache.
+				task.ExpiredNominatedNode = task.Pod.Status.NominatedNodeName
+				task.Pod = task.Pod.DeepCopy()
+				task.Pod.Status.NominatedNodeName = ""
+			}
+		}
+		expired = true
+	}
+	return expired
+}
+
 func (alloc *Action) buildAllocateContext() *allocateContext {
 	ssn := alloc.session
 
@@ -179,7 +221,12 @@ func (alloc *Action) buildAllocateContext() *allocateContext {
 		tasksNoHardTopology:  make(map[api.JobID]*util.PriorityQueue),
 	}
 
+	now := time.Now()
 	for _, job := range ssn.Jobs {
+		// Expire before classifying jobs, so stale pins lose queue priority too.
+		if alloc.expireNominations(job, now) {
+			ssn.MarkJobDirty(job.UID)
+		}
 		// If not config enqueue action, change Pending pg into Inqueue state to avoid blocking job scheduling.
 		if job.IsPending() {
 			if conf.EnabledActionMap["enqueue"] {
@@ -431,7 +478,7 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 					if subJob.NominatedHyperNode != "" {
 						klog.V(3).InfoS("clear nominated hyperNode for committed subJob",
 							"subJob", subJob.UID, "old", subJob.NominatedHyperNode)
-						subJob.NominatedHyperNode = ""
+						subJob.ClearNomination()
 					}
 
 					// There are still left tasks that need to be allocated when min available < replicas, put the job back
@@ -918,7 +965,7 @@ func (alloc *Action) validateNomination(subJob *api.SubJobInfo, subJobWorksheet 
 }
 
 func invalidateSubJobNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobWorksheet) {
-	subJob.NominatedHyperNode = ""
+	subJob.ClearNomination()
 	if subJobWorksheet == nil {
 		return
 	}
@@ -926,6 +973,7 @@ func invalidateSubJobNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobW
 	for !preview.Empty() {
 		task := preview.Pop().(*api.TaskInfo)
 		if task.Pod != nil && task.Pod.Status.NominatedNodeName != "" {
+			task.Pod = task.Pod.DeepCopy()
 			task.Pod.Status.NominatedNodeName = ""
 		}
 	}
