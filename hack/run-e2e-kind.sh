@@ -541,7 +541,7 @@ case ${E2E_TYPE} in
     ;;
 "CSI")
     echo "Running csi e2e suite..."
-    KUBECONFIG=${KUBECONFIG} ./hack/install-csi-hostpath.sh
+    KUBECONFIG=${KUBECONFIG} ./hack/install-csi-hostpath.sh &&
     KUBECONFIG=${KUBECONFIG} GOOS=${OS} ginkgo -v -r --slow-spec-threshold='30s' --progress ./test/e2e/csi/
     ;;
 "ADMISSION_POLICY")
