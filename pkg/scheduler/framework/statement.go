@@ -27,6 +27,7 @@ import (
 	"fmt"
 
 	"k8s.io/klog/v2"
+	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
@@ -48,6 +49,9 @@ type operation struct {
 	name   Operation
 	task   *api.TaskInfo
 	reason string
+	// cycleState is the state a saved placement was computed with. Later trials
+	// replace the session's state, so replay has to put this one back.
+	cycleState *k8sframework.CycleState
 }
 
 // Statement structure
@@ -459,11 +463,22 @@ func SaveOperations(stmts ...*Statement) *Statement {
 		for _, op := range stmt.operations {
 			task := op.task.Clone()
 			task.EvictionOccurred = op.task.EvictionOccurred
-			stmtTmp.operations = append(stmtTmp.operations, operation{
+			saved := operation{
 				name:   op.name,
 				task:   task,
 				reason: op.reason,
-			})
+			}
+			if op.name == Allocate || op.name == Pipeline {
+				// A saved plan already holds the CycleState from the trial.
+				// SaveOperations returns a Statement with a nil session, so
+				// re-saving that plan must keep the stored state.
+				if op.cycleState != nil {
+					saved.cycleState = op.cycleState
+				} else if stmt.ssn != nil {
+					saved.cycleState = stmt.ssn.retainCycleState(op.task.UID)
+				}
+			}
+			stmtTmp.operations = append(stmtTmp.operations, saved)
 		}
 	}
 	return stmtTmp
@@ -475,6 +490,10 @@ func (s *Statement) RecoverOperations(stmt *Statement) error {
 	}
 	s.outputOperations("Recover operations: ", 4)
 	for _, op := range stmt.operations {
+		// Reserve and PreBind read the session's CycleState, so it must match this placement.
+		if op.cycleState != nil {
+			s.ssn.cycleStatesMap.Store(op.task.UID, op.cycleState)
+		}
 		switch op.name {
 		case Evict:
 			s.Evict(op.task, op.reason)

@@ -179,6 +179,10 @@ type Session struct {
 	// the state needs to be temporarily stored in cycleStatesMap when an extension point is executed.
 	// The key is task's UID, value is the CycleState.
 	cycleStatesMap sync.Map
+	// retainedCycleStates holds CycleStates kept by SaveOperations. PrePredicateFn
+	// must not overwrite them, or replaying the saved placement would lose its state.
+	// The key is *k8sframework.CycleState, value is struct{}.
+	retainedCycleStates sync.Map
 
 	// jobRejections records confirmed rejections and isolates rejections produced
 	// by nested Job and SubJob evaluations.
@@ -898,6 +902,14 @@ func (ssn *Session) GetCycleState(taskID api.TaskID) *k8sframework.CycleState {
 	}
 
 	return obj.(*k8sframework.CycleState)
+}
+
+// retainCycleState returns the task's current CycleState and keeps later
+// PrePredicateFn calls from overwriting it.
+func (ssn *Session) retainCycleState(taskID api.TaskID) *k8sframework.CycleState {
+	state := ssn.GetCycleState(taskID)
+	ssn.retainedCycleStates.Store(state, struct{}{})
+	return state
 }
 
 // Evict the task in the session
