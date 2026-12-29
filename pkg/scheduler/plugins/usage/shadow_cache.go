@@ -127,13 +127,14 @@ func (c *ShadowLoadCache) SubEstimateBySnapshot(taskID api.TaskID) {
 }
 
 func (c *ShadowLoadCache) subtractSnapshot(snapshot *PodEstSnapshot) {
-	c.nodeCPUEst[snapshot.NodeName] -= snapshot.CPUMillis
-	if c.nodeCPUEst[snapshot.NodeName] < 0 {
-		c.nodeCPUEst[snapshot.NodeName] = 0
+	nodeName := snapshot.NodeName
+	c.nodeCPUEst[nodeName] -= snapshot.CPUMillis
+	if c.nodeCPUEst[nodeName] <= 0 {
+		delete(c.nodeCPUEst, nodeName)
 	}
-	c.nodeMemEst[snapshot.NodeName] -= snapshot.MemBytes
-	if c.nodeMemEst[snapshot.NodeName] < 0 {
-		c.nodeMemEst[snapshot.NodeName] = 0
+	c.nodeMemEst[nodeName] -= snapshot.MemBytes
+	if c.nodeMemEst[nodeName] <= 0 {
+		delete(c.nodeMemEst, nodeName)
 	}
 }
 
