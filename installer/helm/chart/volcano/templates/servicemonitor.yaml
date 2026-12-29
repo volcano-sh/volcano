@@ -1,0 +1,124 @@
+{{/*
+Opt-in ServiceMonitors (monitoring.coreos.com/v1) for prometheus-operator
+based scraping. The component Services only carry prometheus.io/scrape
+annotations, which prometheus operator ignores by default; clusters running
+kube-prometheus-stack need these CRs to pick up volcano metrics.
+Each monitor has its own <component>_service_monitor_enable switch and
+<component>_service_monitor_labels (unset/empty falls back to the shared
+service_monitor_labels), and still requires the component and its metrics
+endpoint to be enabled, so no dead targets are created.
+*/}}
+{{- $monitor_ns := .Values.custom.service_monitor_namespace | default .Release.Namespace }}
+{{- $scheduler_labels := .Values.custom.scheduler_service_monitor_labels | default .Values.custom.service_monitor_labels }}
+{{- $controller_labels := .Values.custom.controller_service_monitor_labels | default .Values.custom.service_monitor_labels }}
+{{- $agent_scheduler_labels := .Values.custom.agent_scheduler_service_monitor_labels | default .Values.custom.service_monitor_labels }}
+{{- if and .Values.custom.scheduler_service_monitor_enable .Values.custom.scheduler_enable .Values.custom.scheduler_metrics_enable }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-scheduler
+  namespace: {{ $monitor_ns }}
+  {{- if or .Values.custom.common_labels $scheduler_labels }}
+  labels:
+    {{- if .Values.custom.common_labels }}
+    {{- toYaml .Values.custom.common_labels | nindent 4 }}
+    {{- end }}
+    {{- if $scheduler_labels }}
+    {{- toYaml $scheduler_labels | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  # The volcano Services live in the release namespace; without this the
+  # operator only looks in the ServiceMonitor's own namespace, which breaks
+  # scraping whenever service_monitor_namespace moves the monitors elsewhere.
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: volcano-scheduler
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      {{- with .Values.custom.service_monitor_interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with .Values.custom.service_monitor_scrape_timeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
+{{- if and .Values.custom.controller_service_monitor_enable .Values.custom.controller_enable .Values.custom.controller_metrics_enable }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-controllers
+  namespace: {{ $monitor_ns }}
+  {{- if or .Values.custom.common_labels $controller_labels }}
+  labels:
+    {{- if .Values.custom.common_labels }}
+    {{- toYaml .Values.custom.common_labels | nindent 4 }}
+    {{- end }}
+    {{- if $controller_labels }}
+    {{- toYaml $controller_labels | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  # The volcano Services live in the release namespace; without this the
+  # operator only looks in the ServiceMonitor's own namespace, which breaks
+  # scraping whenever service_monitor_namespace moves the monitors elsewhere.
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: volcano-controller
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      {{- with .Values.custom.service_monitor_interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with .Values.custom.service_monitor_scrape_timeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
+{{- if and .Values.custom.agent_scheduler_service_monitor_enable .Values.custom.agent_scheduler_enable .Values.custom.scheduler_metrics_enable }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-agent-scheduler
+  namespace: {{ $monitor_ns }}
+  {{- if or .Values.custom.common_labels $agent_scheduler_labels }}
+  labels:
+    {{- if .Values.custom.common_labels }}
+    {{- toYaml .Values.custom.common_labels | nindent 4 }}
+    {{- end }}
+    {{- if $agent_scheduler_labels }}
+    {{- toYaml $agent_scheduler_labels | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  # The volcano Services live in the release namespace; without this the
+  # operator only looks in the ServiceMonitor's own namespace, which breaks
+  # scraping whenever service_monitor_namespace moves the monitors elsewhere.
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: agent-scheduler
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      {{- with .Values.custom.service_monitor_interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with .Values.custom.service_monitor_scrape_timeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
