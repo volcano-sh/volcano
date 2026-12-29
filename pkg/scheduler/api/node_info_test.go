@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/mindcluster/ascend310p/vnpu"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/gpushare"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/vgpu"
@@ -108,9 +109,13 @@ func TestNodeInfo_AddPod(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		gpushare.GpuSharingEnable = true
-		vgpu.VGPUEnable = true
-		vnpu.AscendMindClusterVNPUEnable = true
+		origFlags := devices.GetDeviceFlags()
+		devices.SetDeviceFlags(devices.DeviceFlags{
+			GPUSharingEnable:            true,
+			VGPUEnable:                  true,
+			AscendMindClusterVNPUEnable: true,
+		})
+		t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 		ni := NewNodeInfo(test.node)
 		for _, pod := range test.pods {
 			pi := NewTaskInfo(pod)
@@ -174,6 +179,14 @@ func TestNodeInfo_RemovePod(t *testing.T) {
 			},
 		},
 	}
+
+	origFlags := devices.GetDeviceFlags()
+	devices.SetDeviceFlags(devices.DeviceFlags{
+		GPUSharingEnable:            true,
+		VGPUEnable:                  true,
+		AscendMindClusterVNPUEnable: true,
+	})
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 
 	for i, test := range tests {
 		ni := NewNodeInfo(test.node)
@@ -266,6 +279,14 @@ func TestNodeInfo_SetNode(t *testing.T) {
 			},
 		},
 	}
+
+	origFlags := devices.GetDeviceFlags()
+	devices.SetDeviceFlags(devices.DeviceFlags{
+		GPUSharingEnable:            true,
+		VGPUEnable:                  true,
+		AscendMindClusterVNPUEnable: true,
+	})
+	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
 
 	for i, test := range tests {
 		ni := NewNodeInfo(test.node)
