@@ -259,9 +259,14 @@ func (cc *jobcontroller) killPods(jobInfo *apis.JobInfo, podRetainPhase state.Ph
 	klog.V(3).Infof("Running duration is %s", runningDuration.ToUnstructured())
 	job.Status.RunningDuration = &runningDuration
 
-	// must be called before update job status
-	if err := cc.pluginOnJobDelete(job); err != nil {
-		return err
+	// Release plugin resources (Service, NetworkPolicy, ssh Secret, ...) only on
+	// full job kills. Targeted restarts keep them, so surviving pods keep their
+	// DNS records, network policy and ssh keys.
+	// Must be called before update job status.
+	if target == nil {
+		if err := cc.pluginOnJobDelete(job); err != nil {
+			return err
+		}
 	}
 
 	// Update Job status
