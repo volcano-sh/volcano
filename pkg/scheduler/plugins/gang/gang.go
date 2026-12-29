@@ -251,23 +251,19 @@ func (gp *gangPlugin) OnSessionClose(ssn *framework.Session) {
 				return num + job.ReadyTaskNum()
 			}
 			unreadyTaskCount = job.MinAvailable - schedulableTaskNum()
-			msg := fmt.Sprintf("%v/%v tasks in gang unschedulable: %v",
-				unreadyTaskCount, len(job.Tasks), job.FitError())
 
 			unScheduleJobCount++
 			if !ssn.IsJobTerminated(job.UID) {
 				metrics.RegisterJobRetries(job.Name)
 			}
 
-			// TODO: If the Job is gang-unschedulable due to scheduling gates
-			// we need a new message and reason to tell users
-			// More detail in design doc pod-scheduling-readiness.md
+			reason, msg := gangUnschedulableCondition(job, unreadyTaskCount)
 			jc := &scheduling.PodGroupCondition{
 				Type:               scheduling.PodGroupUnschedulableType,
 				Status:             v1.ConditionTrue,
 				LastTransitionTime: metav1.Now(),
 				TransitionID:       string(ssn.UID),
-				Reason:             v1beta1.NotEnoughResourcesReason,
+				Reason:             reason,
 				Message:            msg,
 			}
 
@@ -297,6 +293,44 @@ func (gp *gangPlugin) OnSessionClose(ssn *framework.Session) {
 	}
 
 	metrics.UpdateUnscheduleJobCount(unScheduleJobCount)
+}
+
+// SchedulingGatedReason is used when a job is gang-unschedulable only because
+// its remaining pending tasks are blocked by scheduling gates.
+const SchedulingGatedReason = string(v1.PodReasonSchedulingGated)
+
+// gangUnschedulableCondition builds the reason and message for an unschedulable
+// PodGroup. When every pending task that still needs placement is blocked by
+// scheduling gates, the job is waiting for the gates to be removed and gets the
+// SchedulingGated reason. Otherwise it gets NotEnoughResources.
+func gangUnschedulableCondition(job *api.JobInfo, unreadyTaskCount int32) (string, string) {
+	msg := fmt.Sprintf("%v/%v tasks in gang unschedulable: %v",
+		unreadyTaskCount, len(job.Tasks), job.FitError())
+	blockedByGates := false
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		if taskAllocatedInTransaction(task) {
+			continue
+		}
+		if !task.SchGated {
+			return v1beta1.NotEnoughResourcesReason, msg
+		}
+		blockedByGates = true
+	}
+	if !blockedByGates {
+		return v1beta1.NotEnoughResourcesReason, msg
+	}
+	return SchedulingGatedReason, fmt.Sprintf("%v/%v tasks in gang unschedulable: waiting for scheduling gates to be removed",
+		unreadyTaskCount, len(job.Tasks))
+}
+
+// taskAllocatedInTransaction reports whether the task was allocated during the
+// current scheduling transaction, matching the accounting in OnSessionClose.
+func taskAllocatedInTransaction(task *api.TaskInfo) bool {
+	ctx := task.GetTransactionContext()
+	if task.LastTransaction != nil {
+		ctx = *task.LastTransaction
+	}
+	return api.AllocatedStatus(ctx.Status)
 }
 
 // shouldSkipUnschedulableForReleasing reports whether an unready job has enough
