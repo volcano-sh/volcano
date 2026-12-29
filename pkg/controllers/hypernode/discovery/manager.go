@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	coreinformerv1 "k8s.io/client-go/informers/core/v1"
@@ -334,8 +335,15 @@ func (m *manager) syncHandler(key string) error {
 		return err
 	}
 
-	// TODO: Only restart changed discoverers.
 	for _, source := range newConfig.GetEnabledDiscoverySources() {
+		newDiscoveryCfg := newConfig.GetDiscoveryConfig(source)
+		oldDiscoveryCfg := m.config.GetDiscoveryConfig(source)
+		if oldDiscoveryCfg != nil && equality.Semantic.DeepEqual(oldDiscoveryCfg, newDiscoveryCfg) {
+			if _, exists := m.discoverers[source]; exists {
+				klog.V(4).InfoS("Network discovery configuration unchanged, skipping restart", "source", source)
+				continue
+			}
+		}
 		klog.InfoS("Restarting network discovery", "source", source)
 		if err = m.stopSingleDiscoverer(source); err != nil {
 			return err
