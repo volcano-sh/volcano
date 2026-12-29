@@ -2670,6 +2670,9 @@ func TestAllocateWithPVC(t *testing.T) {
 
 func TestAllocateWithDRA(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+	// Shared devices with consumable capacity need the claim tracker to see
+	// the feature, too.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, true)
 
 	plugins := map[string]framework.PluginBuilder{
 		gang.PluginName:       gang.New,
@@ -2711,6 +2714,62 @@ func TestAllocateWithDRA(t *testing.T) {
 	gangClaim2 := util.BuildResourceClaim("c1", "claim2",
 		[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
 	gangClaim2.UID = types.UID("claim2")
+
+	// A pod which is being deleted still holds the only device.
+	terminatingPod := util.BuildPodWithResourceClaim("c1", "terminating", "n1", v1.PodRunning, nil, "pg-terminating", nil, nil,
+		[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-terminating")}})
+	terminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
+	terminatingClaim := util.BuildResourceClaim("c1", "claim-terminating",
+		[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
+	terminatingClaim.UID = types.UID("claim-terminating")
+	terminatingClaim.Status.Allocation = &resourcev1.AllocationResult{
+		Devices: resourcev1.DeviceAllocationResult{Results: []resourcev1.DeviceRequestAllocationResult{
+			{Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-worker", Device: "gpu-1"},
+		}},
+	}
+	terminatingClaim.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{
+		{Resource: "pods", Name: terminatingPod.Name, UID: terminatingPod.UID},
+	}
+
+	// A shared device whose capacity is consumed by claims. The terminating
+	// pod holds one share, the pending pod needs the whole capacity.
+	sharedCapacityName := resourcev1.QualifiedName("memory")
+	sharedDevice := util.BuildDevice("gpu-1", nil, map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
+		sharedCapacityName: {Value: resource.MustParse("8Gi")},
+	})
+	sharedDevice.AllowMultipleAllocations = ptr.To(true)
+	sharedRequest := func(capacity string) []resourcev1.DeviceRequest {
+		request := util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)
+		request.Exactly.Capacity = &resourcev1.CapacityRequirements{
+			Requests: map[resourcev1.QualifiedName]resource.Quantity{sharedCapacityName: resource.MustParse(capacity)},
+		}
+		return []resourcev1.DeviceRequest{request}
+	}
+	sharedTerminatingPod := util.BuildPodWithResourceClaim("c1", "terminating", "n1", v1.PodRunning, nil, "pg-terminating", nil, nil,
+		[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-shared-terminating")}})
+	sharedTerminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
+	sharedTerminatingClaim := util.BuildResourceClaim("c1", "claim-shared-terminating", sharedRequest("4Gi"), nil, nil)
+	sharedTerminatingClaim.UID = types.UID("claim-shared-terminating")
+	sharedTerminatingClaim.Status.Allocation = &resourcev1.AllocationResult{
+		Devices: resourcev1.DeviceAllocationResult{Results: []resourcev1.DeviceRequestAllocationResult{{
+			Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-worker", Device: "gpu-1",
+			ShareID: ptr.To(types.UID("share-terminating")),
+			ConsumedCapacity: map[resourcev1.QualifiedName]resource.Quantity{
+				sharedCapacityName: resource.MustParse("4Gi"),
+			},
+		}}},
+	}
+	sharedTerminatingClaim.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{
+		{Resource: "pods", Name: sharedTerminatingPod.Name, UID: sharedTerminatingPod.UID},
+	}
+	sharedPendingClaim := util.BuildResourceClaim("c1", "claim-shared-pending", sharedRequest("8Gi"), nil, nil)
+	sharedPendingClaim.UID = types.UID("claim-shared-pending")
+
+	// A pod which is being deleted still holds the CPU, but no device. The
+	// device of the pending pod is free, so the DRA filter passes and the
+	// pipeline has to wait for the CPU only.
+	cpuTerminatingPod := util.BuildPodWithResourceClaim("c1", "cpu-terminating", "n1", v1.PodRunning, api.BuildResourceList("7", "1G"), "pg-cpu-terminating", nil, nil, nil, nil)
+	cpuTerminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
 
 	tests := []struct {
 		uthelper.TestCommonStruct
@@ -2847,6 +2906,83 @@ func TestAllocateWithDRA(t *testing.T) {
 				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Binding: 2}},
 			},
 			checkBackfill: true,
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Pipeline the pod while the holder of the only device terminates",
+				ResourceClaims: []*resourcev1.ResourceClaim{terminatingClaim, gangClaim1.DeepCopy()},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					terminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, nil, "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectPipeLined:      map[string][]string{"c1/pg1": {"n1"}},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pipelined: 1}},
+			},
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Pipeline the pod which waits for the release of a share",
+				ResourceClaims: []*resourcev1.ResourceClaim{sharedTerminatingClaim, sharedPendingClaim},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{sharedDevice}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					sharedTerminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, nil, "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-shared-pending")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectPipeLined:      map[string][]string{"c1/pg1": {"n1"}},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pipelined: 1}},
+			},
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Do not keep the claim of a pipelined pod in flight when only the CPU is still releasing",
+				ResourceClaims: []*resourcev1.ResourceClaim{gangClaim1.DeepCopy()},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-cpu-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					cpuTerminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, api.BuildResourceList("2", "1G"), "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("8", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pending: 1}},
+			},
 		},
 	}
 
