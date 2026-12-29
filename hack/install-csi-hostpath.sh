@@ -33,6 +33,11 @@ perl -pi -e "s/hostpath\.csi\.k8s\.io/${CSI_DRIVER_NAME}/g" "${DEPLOY_DIR}"/host
 perl -pi -e 's/^(\s*)- "--drivername=.*\n/$&$1- "--maxvolumespernode=1"\n/' "${DEPLOY_DIR}/hostpath/csi-hostpath-plugin.yaml"
 perl -pi -e 's/^spec:\n/spec:\n  attachRequired: false\n/' "${DEPLOY_DIR}/hostpath/csi-hostpath-driverinfo.yaml"
 
+# Upstream downloads the RBAC manifests without --fail, so an HTTP error page is saved as rbac.yaml.
+DEPLOY_SCRIPT="${WORKDIR}/repo/deploy/util/deploy-hostpath.sh"
+perl -pi -e 's/--silent --location/--silent --show-error --location --fail --retry 5 --retry-delay 5 --retry-max-time 120 --retry-all-errors/' "${DEPLOY_SCRIPT}"
+grep -q -- "--retry-all-errors" "${DEPLOY_SCRIPT}" || { echo "Failed to add download retries to ${DEPLOY_SCRIPT}" >&2; exit 1; }
+
 ${KUBECTL} apply -k "github.com/kubernetes-csi/external-snapshotter/client/config/crd?ref=v8.2.0"
 ${KUBECTL} wait --for=condition=Established crd/volumesnapshotclasses.snapshot.storage.k8s.io --timeout=60s
 
