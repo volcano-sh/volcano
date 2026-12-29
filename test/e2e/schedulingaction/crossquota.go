@@ -61,6 +61,16 @@ const (
 	// crossquotaE2ELabel is matched by the label selector configured in
 	// every case; only pods carrying it are quota-controlled.
 	crossquotaE2ELabel = "crossquota-e2e"
+
+	// shortTaskName is the explicit task name for every job below.
+	//
+	// It must stay short: the job controller names pods
+	// <job-name>-<task-name>-<index>, and an unnamed task defaults to
+	// <job-name>-task-<i>, so the job name ends up duplicated in the pod
+	// name. With descriptive job names like "crossquota-annotation-override"
+	// that default exceeds the 63-byte DNS label limit and the job
+	// validating admission rejects the whole VCJob create.
+	shortTaskName = "cq-task"
 )
 
 // crossquotaConfigTpl is the standard e2e scheduler config (same actions
@@ -236,6 +246,7 @@ var _ = ginkgo.Describe("Crossquota Plugin E2E Test", func() {
 			Name: "crossquota-absolute-quota",
 			Tasks: []e2eutil.TaskSpec{
 				{
+					Name:     shortTaskName,
 					Img:      e2eutil.DefaultNginxImage,
 					Req:      halfCPU,
 					Min:      2,
@@ -273,6 +284,7 @@ var _ = ginkgo.Describe("Crossquota Plugin E2E Test", func() {
 			Name: "crossquota-zero-percentage",
 			Tasks: []e2eutil.TaskSpec{
 				{
+					Name:     shortTaskName,
 					Img:      e2eutil.DefaultNginxImage,
 					Req:      halfCPU,
 					Min:      1,
@@ -310,6 +322,7 @@ var _ = ginkgo.Describe("Crossquota Plugin E2E Test", func() {
 			Name: "crossquota-controlled",
 			Tasks: []e2eutil.TaskSpec{
 				{
+					Name:     shortTaskName,
 					Img:      e2eutil.DefaultNginxImage,
 					Req:      halfCPU,
 					Min:      1,
@@ -324,6 +337,7 @@ var _ = ginkgo.Describe("Crossquota Plugin E2E Test", func() {
 			Name: "crossquota-exempt",
 			Tasks: []e2eutil.TaskSpec{
 				{
+					Name:     shortTaskName,
 					Img:      e2eutil.DefaultNginxImage,
 					Req:      halfCPU,
 					Min:      1,
@@ -368,6 +382,7 @@ var _ = ginkgo.Describe("Crossquota Plugin E2E Test", func() {
 			Name: "crossquota-annotation-override",
 			Tasks: []e2eutil.TaskSpec{
 				{
+					Name:     shortTaskName,
 					Img:      e2eutil.DefaultNginxImage,
 					Req:      halfCPU,
 					Min:      2,

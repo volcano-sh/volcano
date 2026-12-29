@@ -141,6 +141,12 @@ func DeleteQueue(ctx *TestContext, q string) {
 	retryErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		queue, err = ctx.Vcclient.SchedulingV1beta1().Queues().Get(context.TODO(), q, metav1.GetOptions{})
 		if err != nil {
+			if errors.IsNotFound(err) {
+				// The queue is already gone (e.g. this context was cleaned up
+				// once already). Queue deletion is idempotent: nothing to do.
+				queue = nil
+				return nil
+			}
 			Expect(err).NotTo(HaveOccurred(), "failed to get queue %s", q)
 			return err
 		}
@@ -151,6 +157,11 @@ func DeleteQueue(ctx *TestContext, q string) {
 		return nil
 	})
 	Expect(retryErr).NotTo(HaveOccurred(), "failed to update status of queue %s", q)
+
+	if queue == nil {
+		// The queue no longer exists; nothing left to delete or wait for.
+		return
+	}
 
 	err = ctx.Vcclient.SchedulingV1beta1().Queues().Delete(context.TODO(), q,
 		metav1.DeleteOptions{

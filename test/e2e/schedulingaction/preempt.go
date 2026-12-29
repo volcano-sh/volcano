@@ -335,7 +335,9 @@ var _ = Describe("Job E2E Test", func() {
 	})
 
 	It("multi-preemptor-jobs who are in different priority", func() {
-		Skip("https://github.com/volcano-sh/volcano/issues/911")
+		// InitTestContext runs before Skip: Skip panics, and a spec that
+		// panics before assigning ctx would leave AfterEach cleaning up the
+		// *previous* spec's context a second time.
 		ctx = e2eutil.InitTestContext(e2eutil.Options{
 			Queues: []string{"q1-preemption"},
 			PriorityClasses: map[string]int32{
@@ -344,6 +346,7 @@ var _ = Describe("Job E2E Test", func() {
 				lowPriority:    lowPriorityValue,
 			},
 		})
+		Skip("https://github.com/volcano-sh/volcano/issues/911")
 
 		slot := e2eutil.OneCPU
 		rep := e2eutil.ClusterSize(ctx, slot)
