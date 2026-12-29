@@ -2109,6 +2109,95 @@ func addDRAResource(dst map[string]*schedulingapi.DRAResource, deviceClass strin
 	}
 }
 
+// buildDRACapacity builds a map of DRA consumable capacity dimensions from CapacityRequirements.
+// It returns nil when consumableCapacityEnabled is false or there is no request. Shared by the
+// Exactly and FirstAvailable paths.
+func buildDRACapacity(req *resourcev1.CapacityRequirements, consumableCapacityEnabled bool) map[string]resource.Quantity {
+	if !consumableCapacityEnabled || req == nil || len(req.Requests) == 0 {
+		return nil
+	}
+	capacity := make(map[string]resource.Quantity, len(req.Requests))
+	for dim, reqQty := range req.Requests {
+		capacity[string(dim)] = reqQty.DeepCopy()
+	}
+	return capacity
+}
+
+// draCapacityEqual reports whether two DRA consumable capacity dimension maps are fully identical:
+// the dimension name sets are the same and every dimension has an equal quantity. Used to validate
+// consistency across FirstAvailable subrequests.
+func draCapacityEqual(a, b map[string]resource.Quantity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for dim, qa := range a {
+		qb, ok := b[dim]
+		if !ok || qa.Cmp(qb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveFirstAvailableDRA resolves a DRA quota request over the FirstAvailable priority list.
+// FirstAvailable is a prioritized list, so the scheduling phase cannot predict which subrequest
+// will eventually be selected. This imposes an artificial constraint: all subrequests must have
+// the same non-empty DeviceClassName and the same Count (0 is treated as the default 1), and must
+// not use AllocationMode=All (whose count is indeterminate). When DRAConsumableCapacity is enabled,
+// the Capacity dimensions of all subrequests must also be fully identical.
+// When the constraints hold, it returns the normalized deviceClass, count and capacity;
+// skip=true means the constraints are not satisfied and the caller should skip quota tracking
+// for this request.
+func resolveFirstAvailableDRA(claimKey, reqName string, subRequests []resourcev1.DeviceSubRequest, consumableCapacityEnabled bool) (deviceClass string, count int64, capacity map[string]resource.Quantity, skip bool) {
+	if len(subRequests) == 0 {
+		return "", 0, nil, true
+	}
+
+	// Use the first subrequest as the baseline
+	base := subRequests[0]
+	if base.AllocationMode == resourcev1.DeviceAllocationModeAll {
+		klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with AllocationMode=All; DRA quota tracking is skipped", claimKey, reqName)
+		return "", 0, nil, true
+	}
+	baseDeviceClass := base.DeviceClassName
+	if baseDeviceClass == "" {
+		klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with empty DeviceClassName; DRA quota tracking is skipped", claimKey, reqName)
+		return "", 0, nil, true
+	}
+	baseCount := base.Count
+	if baseCount == 0 {
+		baseCount = 1
+	}
+	baseCapacity := buildDRACapacity(base.Capacity, consumableCapacityEnabled)
+
+	// Verify that the remaining subrequests match the baseline
+	for i := 1; i < len(subRequests); i++ {
+		sub := subRequests[i]
+		if sub.AllocationMode == resourcev1.DeviceAllocationModeAll {
+			klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with AllocationMode=All in subrequest %d; DRA quota tracking is skipped", claimKey, reqName, i)
+			return "", 0, nil, true
+		}
+		if sub.DeviceClassName != baseDeviceClass {
+			klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with inconsistent DeviceClassName (%s vs %s); DRA quota tracking is skipped", claimKey, reqName, sub.DeviceClassName, baseDeviceClass)
+			return "", 0, nil, true
+		}
+		subCount := sub.Count
+		if subCount == 0 {
+			subCount = 1
+		}
+		if subCount != baseCount {
+			klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with inconsistent Count (%d vs %d); DRA quota tracking is skipped", claimKey, reqName, subCount, baseCount)
+			return "", 0, nil, true
+		}
+		if consumableCapacityEnabled && !draCapacityEqual(baseCapacity, buildDRACapacity(sub.Capacity, consumableCapacityEnabled)) {
+			klog.Warningf("ResourceClaim %s request %s uses FirstAvailable with inconsistent Capacity; DRA quota tracking is skipped", claimKey, reqName)
+			return "", 0, nil, true
+		}
+	}
+
+	return baseDeviceClass, baseCount, baseCapacity, false
+}
+
 // buildTaskDRAInfo builds aggregated and per-claim DRA resource requests from Pod ResourceClaims.
 func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulingapi.DRAResource, map[string]map[string]*schedulingapi.DRAResource, []string, error) {
 	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) || len(pod.Spec.ResourceClaims) == 0 || sc.resourceClaimCache == nil {
@@ -2159,35 +2248,36 @@ func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulinga
 
 		perClaim := make(map[string]*schedulingapi.DRAResource)
 		for _, req := range claim.Spec.Devices.Requests {
-			if req.FirstAvailable != nil {
-				klog.Warningf("ResourceClaim %s uses FirstAvailable; DRA quota tracking is skipped for request %s", claimKey, req.Name)
-				continue
-			}
-			// Check Exactly field
-			if req.Exactly == nil {
-				continue
-			}
-			if req.Exactly.AllocationMode == resourcev1.DeviceAllocationModeAll {
-				klog.Warningf("ResourceClaim %s uses allocationMode=All; DRA quota tracking is skipped for request %s", claimKey, req.Name)
-				continue
-			}
-			deviceClass := req.Exactly.DeviceClassName
-			if deviceClass == "" {
-				continue
-			}
-
-			count := req.Exactly.Count
-			// If AllocationMode is ExactCount and this field is not specified, the default is one.
-			if count == 0 {
-				count = 1
-			}
-
+			var deviceClass string
+			var count int64
 			var capacity map[string]resource.Quantity
-			if consumableCapacityEnabled && req.Exactly.Capacity != nil && len(req.Exactly.Capacity.Requests) > 0 {
-				capacity = make(map[string]resource.Quantity, len(req.Exactly.Capacity.Requests))
-				for dim, reqQty := range req.Exactly.Capacity.Requests {
-					capacity[string(dim)] = reqQty.DeepCopy()
+			if req.FirstAvailable != nil {
+				var skip bool
+				deviceClass, count, capacity, skip = resolveFirstAvailableDRA(claimKey, req.Name, req.FirstAvailable, consumableCapacityEnabled)
+				if skip {
+					continue
 				}
+			} else {
+				// Check Exactly field
+				if req.Exactly == nil {
+					continue
+				}
+				if req.Exactly.AllocationMode == resourcev1.DeviceAllocationModeAll {
+					klog.Warningf("ResourceClaim %s uses allocationMode=All; DRA quota tracking is skipped for request %s", claimKey, req.Name)
+					continue
+				}
+				deviceClass = req.Exactly.DeviceClassName
+				if deviceClass == "" {
+					continue
+				}
+
+				count = req.Exactly.Count
+				// If AllocationMode is ExactCount and this field is not specified, the default is one.
+				if count == 0 {
+					count = 1
+				}
+
+				capacity = buildDRACapacity(req.Exactly.Capacity, consumableCapacityEnabled)
 			}
 			addDRAResource(perClaim, deviceClass, count, capacity)
 			addDRAResource(result, deviceClass, count, capacity)

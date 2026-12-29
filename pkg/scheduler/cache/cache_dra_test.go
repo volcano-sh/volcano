@@ -338,6 +338,198 @@ func TestAddPodWithUnresolvedResourceClaimTemplateCachesTaskForResync(t *testing
 	assert.Equal(t, 1, sc.errTasks.Len())
 }
 
+// TestResolveFirstAvailableDRA covers the quota resolution logic of resolveFirstAvailableDRA:
+// a chargeable quota is returned only when DeviceClassName, Count and Capacity of all subrequests
+// are identical; otherwise skip=true. When consumableCapacityEnabled is false, Capacity dimensions
+// are ignored.
+func TestResolveFirstAvailableDRA(t *testing.T) {
+	capacity := func(dims map[string]string) *resourcev1.CapacityRequirements {
+		if dims == nil {
+			return nil
+		}
+		reqs := make(map[resourcev1.QualifiedName]resource.Quantity, len(dims))
+		for dim, q := range dims {
+			reqs[resourcev1.QualifiedName(dim)] = resource.MustParse(q)
+		}
+		return &resourcev1.CapacityRequirements{Requests: reqs}
+	}
+	expectedCapacity := func(dims map[string]string) map[string]resource.Quantity {
+		if dims == nil {
+			return nil
+		}
+		out := make(map[string]resource.Quantity, len(dims))
+		for dim, q := range dims {
+			out[dim] = resource.MustParse(q)
+		}
+		return out
+	}
+
+	tests := []struct {
+		name                     string
+		subRequests              []resourcev1.DeviceSubRequest
+		consumableCapacityEnable bool
+		expectedDeviceClass      string
+		expectedCount            int64
+		expectedCapacity         map[string]resource.Quantity
+		expectedSkip             bool
+	}{
+		{
+			name: "single subrequest (count=2)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "sub", DeviceClassName: "gpu.com", Count: 2},
+			},
+			expectedDeviceClass: "gpu.com",
+			expectedCount:       2,
+		},
+		{
+			name: "multiple subrequests with consistent class and count",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 2},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 2},
+			},
+			expectedDeviceClass: "gpu.com",
+			expectedCount:       2,
+		},
+		{
+			name: "zero count defaults to 1",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", AllocationMode: resourcev1.DeviceAllocationModeExactCount, Count: 0},
+			},
+			expectedDeviceClass: "gpu.com",
+			expectedCount:       1,
+		},
+		{
+			name: "multiple subrequests with consistent capacity (gate enabled)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+			},
+			consumableCapacityEnable: true,
+			expectedDeviceClass:      "gpu.com",
+			expectedCount:            1,
+			expectedCapacity:         expectedCapacity(map[string]string{"memory": "8Gi"}),
+		},
+		{
+			name: "capacity quantities semantically equal (1 vs 1000m)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "1"})},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "1000m"})},
+			},
+			consumableCapacityEnable: true,
+			expectedDeviceClass:      "gpu.com",
+			expectedCount:            1,
+			expectedCapacity:         expectedCapacity(map[string]string{"memory": "1"}),
+		},
+		{
+			name:         "empty list",
+			subRequests:  []resourcev1.DeviceSubRequest{},
+			expectedSkip: true,
+		},
+		{
+			name: "base subrequest with AllocationMode=All",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", AllocationMode: resourcev1.DeviceAllocationModeAll},
+			},
+			expectedSkip: true,
+		},
+		{
+			name: "later subrequest with AllocationMode=All",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1},
+				{Name: "b", DeviceClassName: "gpu.com", AllocationMode: resourcev1.DeviceAllocationModeAll},
+			},
+			expectedSkip: true,
+		},
+		{
+			name: "empty DeviceClassName",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "", Count: 1},
+			},
+			expectedSkip: true,
+		},
+		{
+			name: "inconsistent DeviceClassName",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1},
+				{Name: "b", DeviceClassName: "nic.com", Count: 1},
+			},
+			expectedSkip: true,
+		},
+		{
+			// matches the common upstream e2e pattern preferred=2 / fallback=1; current policy is to skip tracking
+			name: "inconsistent Count (preferred=2 fallback=1)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "preferred", DeviceClassName: "gpu.com", AllocationMode: resourcev1.DeviceAllocationModeExactCount, Count: 2},
+				{Name: "fallback", DeviceClassName: "gpu.com", AllocationMode: resourcev1.DeviceAllocationModeExactCount, Count: 1},
+			},
+			expectedSkip: true,
+		},
+		{
+			name: "inconsistent capacity (gate enabled)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "16Gi"})},
+			},
+			consumableCapacityEnable: true,
+			expectedSkip:             true,
+		},
+		{
+			name: "inconsistent capacity dimension set (gate enabled)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi", "cores": "4"})},
+			},
+			consumableCapacityEnable: true,
+			expectedSkip:             true,
+		},
+		{
+			name: "capacity missing on one side (gate enabled)",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 1},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 1, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+			},
+			consumableCapacityEnable: true,
+			expectedSkip:             true,
+		},
+		{
+			name: "inconsistent capacity ignored when gate disabled",
+			subRequests: []resourcev1.DeviceSubRequest{
+				{Name: "a", DeviceClassName: "gpu.com", Count: 2, Capacity: capacity(map[string]string{"memory": "8Gi"})},
+				{Name: "b", DeviceClassName: "gpu.com", Count: 2, Capacity: capacity(map[string]string{"memory": "16Gi"})},
+			},
+			consumableCapacityEnable: false,
+			expectedDeviceClass:      "gpu.com",
+			expectedCount:            2,
+		},
+	}
+
+	// assertCapacity compares via Quantity.Cmp to avoid false negatives from DeepEqual
+	// on differences in internal representation
+	assertCapacity := func(t *testing.T, expected, actual map[string]resource.Quantity) {
+		t.Helper()
+		if !assert.Equal(t, len(expected), len(actual), "capacity dimension count mismatch: want %v, got %v", expected, actual) {
+			return
+		}
+		for dim, want := range expected {
+			got, ok := actual[dim]
+			if !assert.True(t, ok, "missing capacity dimension %q", dim) {
+				continue
+			}
+			assert.Zero(t, want.Cmp(got), "capacity dimension %q quantity mismatch: want %s, got %s", dim, want.String(), got.String())
+		}
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deviceClass, count, gotCapacity, skip := resolveFirstAvailableDRA("default/claim", "req", tt.subRequests, tt.consumableCapacityEnable)
+			assert.Equal(t, tt.expectedSkip, skip, "unexpected skip")
+			assert.Equal(t, tt.expectedDeviceClass, deviceClass, "unexpected deviceClass")
+			assert.Equal(t, tt.expectedCount, count, "unexpected count")
+			assertCapacity(t, tt.expectedCapacity, gotCapacity)
+		})
+	}
+}
+
 func pointerString(s string) *string {
 	return &s
 }
