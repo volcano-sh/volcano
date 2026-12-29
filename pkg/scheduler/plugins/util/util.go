@@ -23,15 +23,25 @@ limitations under the License.
 package util
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
 	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	corev1nodeaffinity "k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/structured"
 	fwk "k8s.io/kube-scheduler/framework"
 	v1helper "k8s.io/kubernetes/pkg/scheduler/util"
+	"k8s.io/utils/ptr"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
@@ -268,4 +278,131 @@ func DRAFutureIdleDevices(cs fwk.CycleState, nodeName string) (*structured.Alloc
 	defer n.mu.Unlock()
 	devices, marked := n.allocated[nodeName]
 	return devices, marked
+}
+
+// DRAClaimsWithoutDevices returns the claims of the pod which still need
+// devices. It returns false if a claim is missing, or is allocated for
+// another node.
+func DRAClaimsWithoutDevices(mgr fwk.SharedDRAManager, pod *v1.Pod, node *v1.Node) ([]*resourceapi.ResourceClaim, bool) {
+	if pod == nil || node == nil {
+		return nil, false
+	}
+	var claims []*resourceapi.ResourceClaim
+	for i := range pod.Spec.ResourceClaims {
+		name, _, err := resourceclaim.Name(pod, &pod.Spec.ResourceClaims[i])
+		if err != nil {
+			return nil, false
+		}
+		if name == nil {
+			continue
+		}
+		claim, err := mgr.ResourceClaims().Get(pod.Namespace, *name)
+		if err != nil {
+			return nil, false
+		}
+		allocation := DRAAllocation(mgr, claim)
+		if allocation == nil {
+			claims = append(claims, claim)
+			continue
+		}
+		if allocation.NodeSelector != nil {
+			selector, err := corev1nodeaffinity.NewNodeSelector(allocation.NodeSelector)
+			if err != nil || !selector.Match(node) {
+				return nil, false
+			}
+		}
+	}
+	return claims, true
+}
+
+// DRAAllocatedNow returns the devices which are allocated or in flight now.
+func DRAAllocatedNow(mgr fwk.SharedDRAManager) (*structured.AllocatedState, error) {
+	var state *structured.AllocatedState
+	var err error
+	// The claim tracker fails while it is modified concurrently. The upstream
+	// plugin retries then, too.
+	err = wait.PollUntilContextTimeout(context.TODO(), time.Microsecond, 5*time.Second, true /* immediate */, func(context.Context) (bool, error) {
+		state, err = mgr.ResourceClaims().GatherAllocatedState()
+		if err != nil {
+			if strings.Contains(err.Error(), "conflicting concurrent modification") {
+				return false, nil
+			}
+			return false, err
+		}
+		if state == nil {
+			return false, errors.New("nil allocated state")
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("gather allocation state: %w", err)
+	}
+	return state, nil
+}
+
+// DRAAllocation returns the allocation of the claim, committed or in flight.
+func DRAAllocation(mgr fwk.SharedDRAManager, claim *resourceapi.ResourceClaim) *resourceapi.AllocationResult {
+	if claim.Status.Allocation != nil {
+		return claim.Status.Allocation
+	}
+	return mgr.ResourceClaims().GetPendingAllocation(claim.UID)
+}
+
+// ParseDRAAllocation returns the exclusively allocated devices of an
+// allocation. Devices with admin access or shares are skipped.
+func ParseDRAAllocation(allocation *resourceapi.AllocationResult, enableConsumableCapacity bool) *structured.AllocatedState {
+	taken := NewAllocatedState()
+	for _, result := range allocation.Devices.Results {
+		if ptr.Deref(result.AdminAccess, false) {
+			continue
+		}
+		deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
+		if enableConsumableCapacity && result.ShareID != nil {
+			// Shared device: record the SharedDeviceID and its consumed capacity
+			taken.AllocatedSharedDeviceIDs.Insert(structured.MakeSharedDeviceID(deviceID, result.ShareID))
+			if result.ConsumedCapacity != nil {
+				taken.AggregatedCapacity.Insert(structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
+			}
+			continue
+		}
+		taken.AllocatedDevices.Insert(deviceID)
+	}
+	return taken
+}
+
+// DRAClaimNames returns the names of the ResourceClaims of the pod.
+func DRAClaimNames(pod *v1.Pod) []types.NamespacedName {
+	var names []types.NamespacedName
+	for i := range pod.Spec.ResourceClaims {
+		name, _, err := resourceclaim.Name(pod, &pod.Spec.ResourceClaims[i])
+		if err != nil || name == nil {
+			continue
+		}
+		names = append(names, types.NamespacedName{Namespace: pod.Namespace, Name: *name})
+	}
+	return names
+}
+
+func MergeAllocatedState(dst, src *structured.AllocatedState) {
+	dst.AllocatedDevices = dst.AllocatedDevices.Union(src.AllocatedDevices)
+	dst.AllocatedSharedDeviceIDs = dst.AllocatedSharedDeviceIDs.Union(src.AllocatedSharedDeviceIDs)
+	for deviceID, capacity := range src.AggregatedCapacity {
+		dst.AggregatedCapacity.Insert(structured.DeviceConsumedCapacity{DeviceID: deviceID, ConsumedCapacity: capacity})
+	}
+}
+
+func SubtractAllocatedState(dst, src *structured.AllocatedState) {
+	dst.AllocatedDevices = dst.AllocatedDevices.Difference(src.AllocatedDevices)
+	dst.AllocatedSharedDeviceIDs = dst.AllocatedSharedDeviceIDs.Difference(src.AllocatedSharedDeviceIDs)
+	for deviceID, capacity := range src.AggregatedCapacity {
+		dst.AggregatedCapacity.Remove(structured.DeviceConsumedCapacity{DeviceID: deviceID, ConsumedCapacity: capacity})
+	}
+}
+
+func NewAllocatedState() *structured.AllocatedState {
+	return &structured.AllocatedState{
+		AllocatedDevices:         sets.New[structured.DeviceID](),
+		AllocatedSharedDeviceIDs: sets.New[structured.SharedDeviceID](),
+		AggregatedCapacity:       structured.NewConsumedCapacityCollection(),
+	}
 }

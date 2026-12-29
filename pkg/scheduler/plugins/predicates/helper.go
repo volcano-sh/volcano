@@ -18,10 +18,7 @@ package predicates
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"maps"
-	"strings"
 	"sync"
 	"time"
 
@@ -30,18 +27,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	corev1nodeaffinity "k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/dynamic-resource-allocation/cel"
-	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	kubeschedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
-	"k8s.io/utils/ptr"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
@@ -216,7 +209,7 @@ func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.T
 		return nil, false
 	}
 
-	taken, err := draAllocatedNow(mgr)
+	taken, err := util.DRAAllocatedNow(mgr)
 	if err != nil {
 		klog.V(4).InfoS("Failed to list the allocated DRA devices", "err", err)
 		return nil, false
@@ -227,14 +220,14 @@ func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.T
 		// Nobody leaves the node with devices, so waiting does not help.
 		return nil, false
 	}
-	claims, usable := draClaimsWithoutDevices(mgr, task.Pod, node.Node)
+	claims, usable := util.DRAClaimsWithoutDevices(mgr, task.Pod, node.Node)
 	if !usable || len(claims) == 0 {
 		return nil, false
 	}
 
 	// Subtract first: a promised device is usually one which is being released.
-	subtractAllocatedState(taken, beingReleased)
-	mergeAllocatedState(taken, pp.draPipelined.onNode(node.Name, task.UID))
+	util.SubtractAllocatedState(taken, beingReleased)
+	util.MergeAllocatedState(taken, pp.draPipelined.onNode(node.Name, task.UID))
 
 	slices, err := mgr.ResourceSlices().ListWithDeviceTaintRules()
 	if err != nil {
@@ -249,9 +242,9 @@ func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.T
 		return nil, false
 	}
 
-	picked := newAllocatedState()
+	picked := util.NewAllocatedState()
 	for i := range results {
-		mergeAllocatedState(picked, parseDraAllocation(&results[i], pp.features.EnableDRAConsumableCapacity))
+		util.MergeAllocatedState(picked, util.ParseDRAAllocation(&results[i], pp.features.EnableDRAConsumableCapacity))
 	}
 	klog.V(4).InfoS("ResourceClaims fit once devices are released", "task", klog.KObj(task.Pod), "node", node.Name)
 	return picked, true
@@ -264,7 +257,7 @@ func (pp *PredicatesPlugin) draPreemptionMightHelp(task *api.TaskInfo, node *api
 	if mgr == nil {
 		return false
 	}
-	if claims, usable := draClaimsWithoutDevices(mgr, task.Pod, node.Node); !usable || len(claims) == 0 {
+	if claims, usable := util.DRAClaimsWithoutDevices(mgr, task.Pod, node.Node); !usable || len(claims) == 0 {
 		return false
 	}
 	for _, other := range node.Tasks {
@@ -281,16 +274,16 @@ func draDevicesBeingReleased(mgr fwk.SharedDRAManager, node *api.NodeInfo, cs fw
 	if len(leaving) == 0 {
 		return nil
 	}
-	beingReleased := newAllocatedState()
+	beingReleased := util.NewAllocatedState()
 	usedByStayingPods := sets.New[types.NamespacedName]()
 	for _, task := range node.Tasks {
 		if task.Pod != nil && leaving[task.Pod.UID] == nil {
-			usedByStayingPods.Insert(draClaimNames(task.Pod)...)
+			usedByStayingPods.Insert(util.DRAClaimNames(task.Pod)...)
 		}
 	}
 	countedClaims := make(map[types.NamespacedName]bool)
 	for _, pod := range leaving {
-		for _, name := range draClaimNames(pod) {
+		for _, name := range util.DRAClaimNames(pod) {
 			if usedByStayingPods.Has(name) {
 				continue
 			}
@@ -298,13 +291,13 @@ func draDevicesBeingReleased(mgr fwk.SharedDRAManager, node *api.NodeInfo, cs fw
 			if err != nil {
 				continue
 			}
-			allocation := draAllocation(mgr, claim)
+			allocation := util.DRAAllocation(mgr, claim)
 			if allocation == nil || draReservedForOthers(claim, leaving) {
 				continue
 			}
 			if _, ok := countedClaims[name]; !ok {
 				countedClaims[name] = true
-				mergeAllocatedState(beingReleased, parseDraAllocation(allocation, enableConsumableCapacity))
+				util.MergeAllocatedState(beingReleased, util.ParseDRAAllocation(allocation, enableConsumableCapacity))
 			}
 		}
 	}
@@ -326,74 +319,6 @@ func draLeavingPods(node *api.NodeInfo, cs fwk.CycleState) map[types.UID]*v1.Pod
 	return leaving
 }
 
-// draClaimsWithoutDevices returns the claims of the pod which still need
-// devices. It returns false if a claim is missing, or is allocated for
-// another node.
-func draClaimsWithoutDevices(mgr fwk.SharedDRAManager, pod *v1.Pod, node *v1.Node) ([]*resourceapi.ResourceClaim, bool) {
-	if pod == nil || node == nil {
-		return nil, false
-	}
-	var claims []*resourceapi.ResourceClaim
-	for i := range pod.Spec.ResourceClaims {
-		name, _, err := resourceclaim.Name(pod, &pod.Spec.ResourceClaims[i])
-		if err != nil {
-			return nil, false
-		}
-		if name == nil {
-			continue
-		}
-		claim, err := mgr.ResourceClaims().Get(pod.Namespace, *name)
-		if err != nil {
-			return nil, false
-		}
-		allocation := draAllocation(mgr, claim)
-		if allocation == nil {
-			claims = append(claims, claim)
-			continue
-		}
-		if allocation.NodeSelector != nil {
-			selector, err := corev1nodeaffinity.NewNodeSelector(allocation.NodeSelector)
-			if err != nil || !selector.Match(node) {
-				return nil, false
-			}
-		}
-	}
-	return claims, true
-}
-
-// draAllocatedNow returns the devices which are allocated or in flight now.
-func draAllocatedNow(mgr fwk.SharedDRAManager) (*structured.AllocatedState, error) {
-	var state *structured.AllocatedState
-	var err error
-	// The claim tracker fails while it is modified concurrently. The upstream
-	// plugin retries then, too.
-	err = wait.PollUntilContextTimeout(context.TODO(), time.Microsecond, 5*time.Second, true /* immediate */, func(context.Context) (bool, error) {
-		state, err = mgr.ResourceClaims().GatherAllocatedState()
-		if err != nil {
-			if strings.Contains(err.Error(), "conflicting concurrent modification") {
-				return false, nil
-			}
-			return false, err
-		}
-		if state == nil {
-			return false, errors.New("nil allocated state")
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("gather allocation state: %w", err)
-	}
-	return state, nil
-}
-
-// draAllocation returns the allocation of the claim, committed or in flight.
-func draAllocation(mgr fwk.SharedDRAManager, claim *resourceapi.ResourceClaim) *resourceapi.AllocationResult {
-	if claim.Status.Allocation != nil {
-		return claim.Status.Allocation
-	}
-	return mgr.ResourceClaims().GetPendingAllocation(claim.UID)
-}
-
 // draReservedForOthers reports whether the claim is reserved for a consumer
 // which is not a leaving pod.
 func draReservedForOthers(claim *resourceapi.ResourceClaim, leaving map[types.UID]*v1.Pod) bool {
@@ -403,41 +328,6 @@ func draReservedForOthers(claim *resourceapi.ResourceClaim, leaving map[types.UI
 		}
 	}
 	return false
-}
-
-// parseDraAllocation returns the exclusively allocated devices of an
-// allocation. Devices with admin access or shares are skipped.
-func parseDraAllocation(allocation *resourceapi.AllocationResult, enableConsumableCapacity bool) *structured.AllocatedState {
-	taken := newAllocatedState()
-	for _, result := range allocation.Devices.Results {
-		if ptr.Deref(result.AdminAccess, false) {
-			continue
-		}
-		deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
-		if enableConsumableCapacity && result.ShareID != nil {
-			// Shared device: record the SharedDeviceID and its consumed capacity
-			taken.AllocatedSharedDeviceIDs.Insert(structured.MakeSharedDeviceID(deviceID, result.ShareID))
-			if result.ConsumedCapacity != nil {
-				taken.AggregatedCapacity.Insert(structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
-			}
-			continue
-		}
-		taken.AllocatedDevices.Insert(deviceID)
-	}
-	return taken
-}
-
-// draClaimNames returns the names of the ResourceClaims of the pod.
-func draClaimNames(pod *v1.Pod) []types.NamespacedName {
-	var names []types.NamespacedName
-	for i := range pod.Spec.ResourceClaims {
-		name, _, err := resourceclaim.Name(pod, &pod.Spec.ResourceClaims[i])
-		if err != nil || name == nil {
-			continue
-		}
-		names = append(names, types.NamespacedName{Namespace: pod.Namespace, Name: *name})
-	}
-	return names
 }
 
 // draPipelinedDevices are the devices promised to the tasks pipelined in this
@@ -471,10 +361,10 @@ func (p *draPipelinedDevices) drop(task api.TaskID) {
 func (p *draPipelinedDevices) onNode(node string, except api.TaskID) *structured.AllocatedState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	allocated := newAllocatedState()
+	allocated := util.NewAllocatedState()
 	for task, promised := range p.byTask {
 		if promised.node == node && task != except {
-			mergeAllocatedState(allocated, promised.allocated)
+			util.MergeAllocatedState(allocated, promised.allocated)
 		}
 	}
 	return allocated
@@ -500,30 +390,6 @@ func (p *draPipelinedDevices) promisedToOthers(node string, except api.TaskID, d
 		pickedDevices.Insert(deviceID)
 	}
 	return pickedDevices.Intersection(promisedDevices).Len() > 0
-}
-
-func mergeAllocatedState(dst, src *structured.AllocatedState) {
-	dst.AllocatedDevices = dst.AllocatedDevices.Union(src.AllocatedDevices)
-	dst.AllocatedSharedDeviceIDs = dst.AllocatedSharedDeviceIDs.Union(src.AllocatedSharedDeviceIDs)
-	for deviceID, capacity := range src.AggregatedCapacity {
-		dst.AggregatedCapacity.Insert(structured.DeviceConsumedCapacity{DeviceID: deviceID, ConsumedCapacity: capacity})
-	}
-}
-
-func subtractAllocatedState(dst, src *structured.AllocatedState) {
-	dst.AllocatedDevices = dst.AllocatedDevices.Difference(src.AllocatedDevices)
-	dst.AllocatedSharedDeviceIDs = dst.AllocatedSharedDeviceIDs.Difference(src.AllocatedSharedDeviceIDs)
-	for deviceID, capacity := range src.AggregatedCapacity {
-		dst.AggregatedCapacity.Remove(structured.DeviceConsumedCapacity{DeviceID: deviceID, ConsumedCapacity: capacity})
-	}
-}
-
-func newAllocatedState() *structured.AllocatedState {
-	return &structured.AllocatedState{
-		AllocatedDevices:         sets.New[structured.DeviceID](),
-		AllocatedSharedDeviceIDs: sets.New[structured.SharedDeviceID](),
-		AggregatedCapacity:       structured.NewConsumedCapacityCollection(),
-	}
 }
 
 const draSimulationKey fwk.StateKey = "volcano.sh/dra-simulation"
