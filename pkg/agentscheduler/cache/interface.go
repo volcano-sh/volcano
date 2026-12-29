@@ -128,6 +128,7 @@ type StatusUpdater interface {
 type PreBinder interface {
 	PreBind(ctx context.Context, bindCtx *agentapi.BindContext) error
 
-	// PreBindRollBack is called when the pre-bind or bind fails.
+	// PreBindRollBack is called when the pre-bind or bind fails. It is also called on the PreBinder
+	// whose own PreBind failed, so it must tolerate a partially executed PreBind.
 	PreBindRollBack(ctx context.Context, bindCtx *agentapi.BindContext)
 }

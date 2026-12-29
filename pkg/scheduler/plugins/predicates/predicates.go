@@ -991,7 +991,23 @@ func handleSkipPrePredicatePlugin(status *fwk.Status, state *k8sframework.CycleS
 	return fmt.Errorf("plugin %s pre-predicates failed %s", pluginName, status.Message())
 }
 
-func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {}
+// OnSessionClose releases the reservations of tasks that were placed but not dispatched for binding,
+// e.g. when the gang is only pipelined. The placement is dropped with the session, while reservations
+// live in caches shared across sessions. Dispatched tasks are in Binding status and are left alone:
+// their reservations are released by PreBind or PreBindRollBack.
+func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {
+	if len(pp.ReservePlugins) == 0 {
+		return
+	}
+
+	for _, job := range ssn.Jobs {
+		for _, status := range []api.TaskStatus{api.Allocated, api.Pipelined} {
+			for _, task := range job.TaskStatusIndex[status] {
+				pp.runUnReservePlugins(ssn, &framework.Event{Task: task})
+			}
+		}
+	}
+}
 
 // ResetVolumeBindingPluginForTest resets the volumeBindingPluginInstance and volumeBindingPluginOnce for testing purposes only.
 // This function is necessary because volumeBindingPluginInstance is a global variable initialized with sync.Once,
