@@ -197,12 +197,7 @@ func (alloc *Action) expireNominations(job *api.JobInfo, now time.Time) bool {
 		job.Skip.Allocate = false
 		for _, task := range sj.TaskStatusIndex[api.Pending] {
 			delete(job.Skip.Tasks, task.UID)
-			if task.Pod != nil && task.Pod.Status.NominatedNodeName != "" {
-				// TaskInfo.Clone shares the informer's Pod with the scheduler cache.
-				task.ExpiredNominatedNode = task.Pod.Status.NominatedNodeName
-				task.Pod = task.Pod.DeepCopy()
-				task.Pod.Status.NominatedNodeName = ""
-			}
+			clearTaskNomination(task)
 		}
 		expired = true
 	}
@@ -964,6 +959,17 @@ func (alloc *Action) validateNomination(subJob *api.SubJobInfo, subJobWorksheet 
 	return plan, true
 }
 
+func clearTaskNomination(task *api.TaskInfo) {
+	if task.Pod == nil || task.Pod.Status.NominatedNodeName == "" {
+		return
+	}
+	// Remember the old hint so the cache can write back an explicit clear.
+	task.ExpiredNominatedNode = task.Pod.Status.NominatedNodeName
+	// TaskInfo.Clone shares the informer's Pod with the scheduler cache.
+	task.Pod = task.Pod.DeepCopy()
+	task.Pod.Status.NominatedNodeName = ""
+}
+
 func invalidateSubJobNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobWorksheet) {
 	subJob.ClearNomination()
 	if subJobWorksheet == nil {
@@ -971,11 +977,7 @@ func invalidateSubJobNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobW
 	}
 	preview := subJobWorksheet.tasks.Clone()
 	for !preview.Empty() {
-		task := preview.Pop().(*api.TaskInfo)
-		if task.Pod != nil && task.Pod.Status.NominatedNodeName != "" {
-			task.Pod = task.Pod.DeepCopy()
-			task.Pod.Status.NominatedNodeName = ""
-		}
+		clearTaskNomination(preview.Pop().(*api.TaskInfo))
 	}
 }
 

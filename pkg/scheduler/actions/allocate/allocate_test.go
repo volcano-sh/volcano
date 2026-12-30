@@ -6258,6 +6258,7 @@ func TestInvalidateSubJobNomination(t *testing.T) {
 func TestAllocateFromNomination_FallsBackWhenHyperNodeMissing(t *testing.T) {
 	jobID := api.JobID("ns/job-missing-hn")
 	task := newPendingTask(jobID, "t1", "n1", 1000)
+	originalPod := task.Pod
 	job := api.NewJobInfo(jobID, task)
 	job.Queue = "q1"
 	queue := &api.QueueInfo{UID: "q1", Name: "q1"}
@@ -6282,6 +6283,8 @@ func TestAllocateFromNomination_FallsBackWhenHyperNodeMissing(t *testing.T) {
 	// defer invalidate cleared both the subJob-level and per-task nominations.
 	assert.Equal(t, "", subJob.NominatedHyperNode)
 	assert.Equal(t, "", task.Pod.Status.NominatedNodeName)
+	assert.Equal(t, "n1", task.ExpiredNominatedNode, "request a status clear for the invalid nomination")
+	assert.Equal(t, "n1", originalPod.Status.NominatedNodeName, "leave the shared Pod untouched")
 }
 
 // TestValidateNomination_MissBranches covers negative cases of validateNomination.
