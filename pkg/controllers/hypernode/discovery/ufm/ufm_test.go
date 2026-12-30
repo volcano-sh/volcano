@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -262,6 +263,86 @@ func TestUfmDiscoverer_Start(t *testing.T) {
 
 			u.Stop()
 		})
+	}
+}
+
+func TestUfmDiscoverer_Stop(t *testing.T) {
+	reqStarted := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(reqStarted)
+		select {
+		case <-r.Context().Done():
+			close(reqCanceled)
+		case <-time.After(5 * time.Second):
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	fakeClient := fake.NewSimpleClientset()
+	fakeVcClient := vcclientset.NewSimpleClientset()
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ufm-creds",
+			Namespace: "default",
+		},
+		Data: map[string][]byte{
+			"username": []byte("user"),
+			"password": []byte("pass"),
+		},
+	}
+	_, err := fakeClient.CoreV1().Secrets("default").Create(context.TODO(), secret, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	cfg := api.DiscoveryConfig{
+		Source:   "ufm",
+		Interval: time.Minute,
+		Config: map[string]interface{}{
+			"endpoint": server.URL,
+		},
+		Credentials: &api.Credentials{
+			SecretRef: &api.SecretRef{
+				Name:      "ufm-creds",
+				Namespace: "default",
+			},
+		},
+	}
+
+	u := NewUFMDiscoverer(cfg, fakeClient, fakeVcClient)
+	outputCh, err := u.Start()
+	require.NoError(t, err)
+
+	select {
+	case <-reqStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Timeout waiting for discovery request to start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		assert.NoError(t, u.Stop())
+		assert.NoError(t, u.Stop())
+	}()
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("Timeout waiting for in-flight request to be canceled")
+	}
+
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Timeout waiting for Stop to return")
+	}
+
+	select {
+	case _, ok := <-outputCh:
+		assert.False(t, ok, "outputCh should be closed after Stop returns")
+	default:
+		t.Fatal("outputCh was not closed before Stop returned")
 	}
 }
 
