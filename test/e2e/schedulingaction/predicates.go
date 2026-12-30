@@ -17,6 +17,10 @@ limitations under the License.
 package schedulingaction
 
 import (
+	"context"
+	"strings"
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -201,6 +205,78 @@ var _ = Describe("Predicates E2E Test", func() {
 			if index != 0 {
 				Expect(pod.Spec.NodeName).NotTo(Equal(nodeName))
 			}
+		}
+	})
+
+	It("Existing pod required anti-affinity blocks tentative gang placement", func() {
+		ctx := e2eutil.InitTestContext(e2eutil.Options{PriorityClasses: map[string]int32{
+			"affinity-owner-high": 100,
+			"affinity-target-low": 10,
+		}})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		request := e2eutil.CPUResource("10m")
+		nodeName, slots := e2eutil.ComputeNode(ctx, request)
+		Expect(slots).To(BeNumerically(">=", 2))
+		nodeAffinity := &v1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{
+			NodeSelectorTerms: []v1.NodeSelectorTerm{{MatchFields: []v1.NodeSelectorRequirement{{
+				Key: e2eutil.NodeFieldSelectorKeyNodeName, Operator: v1.NodeSelectorOpIn, Values: []string{nodeName},
+			}}}},
+		}}
+		ownerAffinity := &v1.Affinity{
+			NodeAffinity: nodeAffinity,
+			PodAntiAffinity: &v1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "target"}},
+				TopologyKey:   v1.LabelHostname,
+			}}},
+		}
+		job := e2eutil.CreateJob(ctx, &e2eutil.JobSpec{
+			Name: "owner-required-anti-affinity",
+			Min:  2,
+			Tasks: []e2eutil.TaskSpec{
+				{Name: "owner", Img: e2eutil.DefaultNginxImage, Min: 1, Rep: 1, Req: request,
+					Affinity: ownerAffinity, Taskpriority: "affinity-owner-high"},
+				{Name: "target", Img: e2eutil.DefaultNginxImage, Min: 1, Rep: 1, Req: request,
+					Affinity: &v1.Affinity{NodeAffinity: nodeAffinity}, Labels: map[string]string{"role": "target"},
+					Taskpriority: "affinity-target-low"},
+			},
+		})
+
+		// The PodGroup event carries the predicate failure from the second tentative placement.
+		pgName := job.Name + "-" + string(job.UID)
+		Eventually(func() (bool, error) {
+			events, err := ctx.Kubeclient.CoreV1().Events(job.Namespace).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				return false, err
+			}
+			for _, event := range events.Items {
+				if event.InvolvedObject.Name == pgName && strings.Contains(strings.ToLower(event.Message), "anti-affinity") {
+					return true, nil
+				}
+			}
+			return false, nil
+		}, 2*time.Minute, time.Second).Should(BeTrue())
+
+		pods := e2eutil.GetTasksOfJob(ctx, job)
+		Expect(pods).To(HaveLen(2))
+		for _, pod := range pods {
+			Expect(pod.Spec.NodeName).To(BeEmpty(), "the gang must discard its tentative placement")
+		}
+
+		// Change only the target label. Both pods must now fit on the same node.
+		var target *v1.Pod
+		for _, pod := range pods {
+			if pod.Labels["role"] == "target" {
+				target = pod
+			}
+		}
+		Expect(target).NotTo(BeNil())
+		target.Labels["role"] = "other"
+		_, err := ctx.Kubeclient.CoreV1().Pods(job.Namespace).Update(context.Background(), target, metav1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(e2eutil.WaitTasksReady(ctx, job, 2)).To(Succeed())
+		for _, pod := range e2eutil.GetTasksOfJob(ctx, job) {
+			Expect(pod.Spec.NodeName).To(Equal(nodeName))
 		}
 	})
 
