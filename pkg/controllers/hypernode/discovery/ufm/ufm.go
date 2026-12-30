@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -79,7 +80,11 @@ type ufmDiscoverer struct {
 	kubeClient        clientset.Interface
 	discoveryInterval time.Duration
 	client            *http.Client
-	stopCh            chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	stopOnce          sync.Once
+	workerDone        chan struct{}
+	started           bool
 }
 
 // NewUFMDiscoverer creates a new UFM topology discoverer
@@ -95,12 +100,15 @@ func NewUFMDiscoverer(cfg api.DiscoveryConfig, kubeClient clientset.Interface, v
 	}
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	u := &ufmDiscoverer{
 		endpoint:          endpoint,
 		discoveryInterval: cfg.Interval,
 		client:            client,
 		kubeClient:        kubeClient,
-		stopCh:            make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
+		workerDone:        make(chan struct{}),
 	}
 
 	var username, password string
@@ -137,15 +145,23 @@ func (u *ufmDiscoverer) Start() (chan []*topologyv1alpha1.HyperNode, error) {
 	// Create the output channel that this discoverer will manage
 	outputCh := make(chan []*topologyv1alpha1.HyperNode, 10)
 
-	// Start periodic discovery in a separate goroutine
-	go u.periodicDiscovery(outputCh)
+	u.started = true
+	go func() {
+		defer close(u.workerDone)
+		u.periodicDiscovery(outputCh)
+	}()
 
 	return outputCh, nil
 }
 
 // Stop halts the discovery process
 func (u *ufmDiscoverer) Stop() error {
-	close(u.stopCh)
+	u.stopOnce.Do(func() {
+		u.cancel()
+	})
+	if u.started {
+		<-u.workerDone
+	}
 	return nil
 }
 
@@ -181,10 +197,13 @@ func (u *ufmDiscoverer) getCredentialsFromSecret(name, namespace string) (string
 
 // periodicDiscovery periodically discovers network topology
 func (u *ufmDiscoverer) periodicDiscovery(outputCh chan []*topologyv1alpha1.HyperNode) {
-	// Perform immediate discovery first
-	u.discoverAndSend(outputCh)
+	defer close(outputCh)
 
-	// Set up ticker for periodic discovery
+	u.discoverAndSend(outputCh)
+	if u.ctx.Err() != nil {
+		return
+	}
+
 	ticker := time.NewTicker(u.discoveryInterval)
 	defer ticker.Stop()
 
@@ -192,9 +211,8 @@ func (u *ufmDiscoverer) periodicDiscovery(outputCh chan []*topologyv1alpha1.Hype
 		select {
 		case <-ticker.C:
 			u.discoverAndSend(outputCh)
-		case <-u.stopCh:
+		case <-u.ctx.Done():
 			klog.InfoS("UFM network topology discovery stopped, closing output channel")
-			close(outputCh)
 			return
 		}
 	}
@@ -216,8 +234,7 @@ func (u *ufmDiscoverer) discoverAndSend(outputCh chan []*topologyv1alpha1.HyperN
 	select {
 	case outputCh <- hyperNodes:
 		klog.InfoS("Sent network topology data", "hyperNodeCount", len(hyperNodes))
-	case <-u.stopCh:
-		// Discovery stopped, don't attempt to send
+	case <-u.ctx.Done():
 		return
 	default:
 		klog.InfoS("Failed to send network topology data, channel might be full")
@@ -233,7 +250,7 @@ func (u *ufmDiscoverer) fetchUFMData() ([]UFMInterface, error) {
 		requestURL = "https://" + strings.TrimRight(u.endpoint, "/") + ufmPortsPath
 	}
 
-	req, err := http.NewRequest("GET", requestURL, nil)
+	req, err := http.NewRequestWithContext(u.ctx, "GET", requestURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
 	}
