@@ -199,3 +199,89 @@ func TestRayPlugin(t *testing.T) {
 		})
 	}
 }
+
+func TestRayPluginWithExistingHeadPorts(t *testing.T) {
+	tests := []struct {
+		name  string
+		ports []v1.ContainerPort
+	}{
+		{
+			name: "same port numbers with custom names",
+			ports: []v1.ContainerPort{
+				{Name: "redis", ContainerPort: DefaultPort},
+				{Name: "metrics", ContainerPort: DefaultDashboardPort},
+				{Name: "client", ContainerPort: DefaultClientPort},
+			},
+		},
+		{
+			name: "configured port names on other numbers",
+			ports: []v1.ContainerPort{
+				{Name: GcsPortName, ContainerPort: 6380},
+				{Name: DashboardPortName, ContainerPort: 8266},
+				{Name: ClientServerPortName, ContainerPort: 10002},
+			},
+		},
+	}
+	wantTargets := map[string]int32{
+		GcsPortName:          int32(DefaultPort),
+		DashboardPortName:    int32(DefaultDashboardPort),
+		ClientServerPortName: int32(DefaultClientPort),
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			job := &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "ray-job", Namespace: "default"},
+				Status: v1alpha1.JobStatus{
+					ControlledResources: map[string]string{},
+				},
+				Spec: v1alpha1.JobSpec{
+					Tasks: []v1alpha1.TaskSpec{
+						{
+							Name:     DefaultHead,
+							Replicas: 1,
+							Template: v1.PodTemplateSpec{},
+						},
+					},
+				},
+			}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "ray-job-head-0",
+					Annotations: map[string]string{v1alpha1.TaskSpecKey: DefaultHead},
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name:  DefaultHeadContainer,
+							Ports: append([]v1.ContainerPort(nil), tt.ports...),
+						},
+					},
+				},
+			}
+			fakeClient := fake.NewSimpleClientset()
+			rp := New(pluginsinterface.PluginClientset{KubeClients: fakeClient}, nil)
+
+			if err := rp.OnPodCreate(pod, job); err != nil {
+				t.Fatalf("OnPodCreate() error = %v", err)
+			}
+			if got := pod.Spec.Containers[0].Ports; !slices.Equal(got, tt.ports) {
+				t.Fatalf("OnPodCreate() changed existing container ports: got %v, want %v", got, tt.ports)
+			}
+
+			if err := rp.OnJobAdd(job); err != nil {
+				t.Fatalf("OnJobAdd() error = %v", err)
+			}
+			svc, err := fakeClient.CoreV1().Services(job.Namespace).Get(
+				context.Background(), job.Name+"-head-svc", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to get Ray head service: %v", err)
+			}
+			for _, port := range svc.Spec.Ports {
+				if got := port.TargetPort.IntValue(); got != int(wantTargets[port.Name]) {
+					t.Errorf("service port %q targets port %d, want %d", port.Name, got, wantTargets[port.Name])
+				}
+			}
+		})
+	}
+}
