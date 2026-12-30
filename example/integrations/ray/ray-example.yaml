@@ -7,6 +7,7 @@ spec:
   schedulerName: volcano
   plugins:
     ray: []
+    svc: []
   policies:
     - event: PodEvicted
       action: RestartJob
