@@ -40,10 +40,49 @@ func TestValidateNamespaceQueueParentChange(t *testing.T) {
 			newParent: "cluster/default",
 		},
 		{
-			name:      "active queue cannot change parent",
+			name:      "open drained queue can change parent",
 			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen}},
 			newParent: "cluster/production",
+		},
+		{
+			name:      "open drained queue can move to a local parent",
+			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen}},
+			newParent: "platform",
+		},
+		{
+			name:      "open queue with a running PodGroup cannot change parent",
+			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen, Running: 1}},
+			newParent: "cluster/production",
 			wantErr:   true,
+		},
+		{
+			name:      "open queue with a pending PodGroup cannot change parent",
+			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen, Pending: 1}},
+			newParent: "cluster/production",
+			wantErr:   true,
+		},
+		{
+			name: "open queue with allocated resources cannot change parent",
+			oldQueue: &schedulingv1beta1.NamespaceQueue{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"},
+				Spec:       schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"},
+				Status: schedulingv1beta1.NamespaceQueueStatus{
+					State:     schedulingv1beta1.QueueStateOpen,
+					Allocated: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+				},
+			},
+			newParent: "cluster/production",
+			wantErr:   true,
+		},
+		{
+			name:      "open queue with only completed PodGroups can change parent",
+			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen, Completed: 2}},
+			newParent: "cluster/production",
+		},
+		{
+			name:      "active queue can keep its parent",
+			oldQueue:  &schedulingv1beta1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}, Spec: schedulingv1beta1.NamespaceQueueSpec{Parent: "cluster/research"}, Status: schedulingv1beta1.NamespaceQueueStatus{State: schedulingv1beta1.QueueStateOpen, Running: 1}},
+			newParent: "cluster/research",
 		},
 		{
 			name:      "new empty parent is invalid",

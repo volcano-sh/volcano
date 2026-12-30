@@ -210,9 +210,12 @@ func IsNamespaceQueueClosedAndDrained(namespaceQueue *schedulingv1beta1.Namespac
 }
 
 // ValidateNamespaceQueueParentChange rejects parent changes while a queue can
-// still own workloads or scheduler runtime resources. Objects created before
-// the current parent-reference grammar was enforced may be repaired by
-// updating them to a valid parent reference.
+// still own workloads or scheduler runtime resources. The check uses the same
+// drain condition as deletion and does not require a Closed state: the
+// controller reports Closing/Closed only while a NamespaceQueue is being
+// deleted, so requiring Closed would make every live queue's parent immutable.
+// Objects created before the current parent-reference grammar was enforced
+// may be repaired by updating them to a valid parent reference.
 func ValidateNamespaceQueueParentChange(
 	oldQueue, newQueue *schedulingv1beta1.NamespaceQueue,
 ) error {
@@ -230,13 +233,13 @@ func ValidateNamespaceQueueParentChange(
 	if err != nil {
 		return fmt.Errorf("resolve new NamespaceQueue parent: %w", err)
 	}
-	if oldParent == newParent || IsNamespaceQueueClosedAndDrained(oldQueue) {
+	if oldParent == newParent || IsNamespaceQueueDrained(oldQueue.Status) {
 		return nil
 	}
 
 	return fmt.Errorf(
-		"%s: NamespaceQueue parent cannot be changed until the queue is Closed and drained; current state is %q",
+		"%s: NamespaceQueue parent cannot be changed until the queue has no active PodGroups "+
+			"and no allocated or reserved resources",
 		NamespaceQueueReasonParentChangeRequiresDrain,
-		oldQueue.Status.State,
 	)
 }
