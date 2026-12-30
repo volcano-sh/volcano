@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
@@ -160,6 +161,7 @@ func TestSyncHyperNodeStatus(t *testing.T) {
 		hyperNodeKey  string
 		setupFunc     func(controller *hyperNodeController, vcClient *vcclientsetfake.Clientset) *topologyv1alpha1.HyperNode
 		nodes         []*v1.Node
+		hyperNodes    []*topologyv1alpha1.HyperNode
 		expectedError bool
 		expectedCount int64
 	}{
@@ -282,7 +284,81 @@ func TestSyncHyperNodeStatus(t *testing.T) {
 			},
 			nodes:         getNodes(),
 			expectedError: false,
+			// HyperNode members only support exactMatch, so the regex member
+			// does not select Nodes and only "master" is counted.
+			expectedCount: 1,
+		},
+		{
+			name:         "HyperNode member counts the Nodes it contains",
+			hyperNodeKey: "spine",
+			setupFunc: func(controller *hyperNodeController, vcClient *vcclientsetfake.Clientset) *topologyv1alpha1.HyperNode {
+				hyperNode := api.BuildHyperNode("spine", 2, []api.MemberConfig{
+					{Name: "rack-a", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				})
+				_, err := vcClient.TopologyV1alpha1().HyperNodes().Create(context.Background(), hyperNode, metav1.CreateOptions{})
+				assert.NoError(t, err)
+				return hyperNode
+			},
+			nodes: getNodes(),
+			hyperNodes: []*topologyv1alpha1.HyperNode{
+				api.BuildHyperNode("rack-a", 1, []api.MemberConfig{
+					{Name: "node1", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+					{Name: "node2", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+				}),
+			},
+			expectedError: false,
+			expectedCount: 2,
+		},
+		{
+			name:         "Nested HyperNode and Node members",
+			hyperNodeKey: "spine",
+			setupFunc: func(controller *hyperNodeController, vcClient *vcclientsetfake.Clientset) *topologyv1alpha1.HyperNode {
+				hyperNode := api.BuildHyperNode("spine", 3, []api.MemberConfig{
+					{Name: "pod", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+					{Name: "master", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+				})
+				_, err := vcClient.TopologyV1alpha1().HyperNodes().Create(context.Background(), hyperNode, metav1.CreateOptions{})
+				assert.NoError(t, err)
+				return hyperNode
+			},
+			nodes: getNodes(),
+			hyperNodes: []*topologyv1alpha1.HyperNode{
+				api.BuildHyperNode("pod", 2, []api.MemberConfig{
+					{Name: "rack-a", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+					{Name: "rack-b", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				}),
+				api.BuildHyperNode("rack-a", 1, []api.MemberConfig{
+					{Name: "", Type: topologyv1alpha1.MemberTypeNode, Selector: "label", LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
+				}),
+				api.BuildHyperNode("rack-b", 1, []api.MemberConfig{
+					{Name: "node[3-4]", Type: topologyv1alpha1.MemberTypeNode, Selector: "regex"},
+				}),
+			},
+			expectedError: false,
 			expectedCount: 4,
+		},
+		{
+			name:         "HyperNode member cycle is skipped",
+			hyperNodeKey: "a",
+			setupFunc: func(controller *hyperNodeController, vcClient *vcclientsetfake.Clientset) *topologyv1alpha1.HyperNode {
+				hyperNode := api.BuildHyperNode("a", 2, []api.MemberConfig{
+					{Name: "b", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+					{Name: "node1", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+				})
+				_, err := vcClient.TopologyV1alpha1().HyperNodes().Create(context.Background(), hyperNode, metav1.CreateOptions{})
+				assert.NoError(t, err)
+				return hyperNode
+			},
+			nodes: getNodes(),
+			hyperNodes: []*topologyv1alpha1.HyperNode{
+				api.BuildHyperNode("b", 2, []api.MemberConfig{
+					{Name: "a", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+					{Name: "node2", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+					{Name: "node3", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+				}),
+			},
+			expectedError: false,
+			expectedCount: 3,
 		},
 	}
 
@@ -299,6 +375,11 @@ func TestSyncHyperNodeStatus(t *testing.T) {
 			if hyperNode != nil {
 				// Wait for informer to update
 				controller.vcInformerFactory.Topology().V1alpha1().HyperNodes().Informer().GetIndexer().Add(hyperNode)
+			}
+
+			for _, member := range tc.hyperNodes {
+				err := controller.hyperNodeInformer.Informer().GetIndexer().Add(member)
+				assert.NoError(t, err)
 			}
 
 			for _, node := range tc.nodes {
@@ -359,4 +440,105 @@ func getNodes() []*v1.Node {
 		},
 	}
 	return nodes
+}
+
+func TestHyperNodeEventsEnqueueAncestors(t *testing.T) {
+	hyperNodeMember := func(name string) api.MemberConfig {
+		return api.MemberConfig{Name: name, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}
+	}
+	rackA := api.BuildHyperNode("rack-a", 1, []api.MemberConfig{
+		{Name: "node1", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+	})
+	rackAWithNewMember := rackA.DeepCopy()
+	rackAWithNewMember.Spec.Members = append(rackAWithNewMember.Spec.Members, topologyv1alpha1.MemberSpec{
+		Type:     topologyv1alpha1.MemberTypeNode,
+		Selector: topologyv1alpha1.MemberSelector{ExactMatch: &topologyv1alpha1.ExactMatch{Name: "node2"}},
+	})
+	rackAWithNewStatus := rackA.DeepCopy()
+	rackAWithNewStatus.Status.NodeCount = 1
+
+	existing := []*topologyv1alpha1.HyperNode{
+		rackA,
+		api.BuildHyperNode("rack-b", 1, []api.MemberConfig{
+			{Name: "node2", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+		}),
+		api.BuildHyperNode("pod", 2, []api.MemberConfig{hyperNodeMember("rack-a")}),
+		api.BuildHyperNode("spine", 3, []api.MemberConfig{hyperNodeMember("pod"), hyperNodeMember("rack-b")}),
+		api.BuildHyperNode("other", 2, []api.MemberConfig{hyperNodeMember("rack-b")}),
+		api.BuildHyperNode("cycle-a", 2, []api.MemberConfig{hyperNodeMember("cycle-b")}),
+		api.BuildHyperNode("cycle-b", 2, []api.MemberConfig{hyperNodeMember("cycle-a")}),
+	}
+
+	tests := []struct {
+		name     string
+		trigger  func(controller *hyperNodeController)
+		expected []string
+	}{
+		{
+			name:     "add enqueues the HyperNode and all its ancestors",
+			trigger:  func(controller *hyperNodeController) { controller.addHyperNode(rackA) },
+			expected: []string{"pod", "rack-a", "spine"},
+		},
+		{
+			name: "spec update enqueues the HyperNode and all its ancestors",
+			trigger: func(controller *hyperNodeController) {
+				controller.updateHyperNode(rackA, rackAWithNewMember)
+			},
+			expected: []string{"pod", "rack-a", "spine"},
+		},
+		{
+			name: "status-only update enqueues only the HyperNode",
+			trigger: func(controller *hyperNodeController) {
+				controller.updateHyperNode(rackA, rackAWithNewStatus)
+			},
+			expected: []string{"rack-a"},
+		},
+		{
+			name:     "delete enqueues all ancestors",
+			trigger:  func(controller *hyperNodeController) { controller.deleteHyperNode(rackA) },
+			expected: []string{"pod", "spine"},
+		},
+		{
+			name: "delete with tombstone enqueues all ancestors",
+			trigger: func(controller *hyperNodeController) {
+				controller.deleteHyperNode(cache.DeletedFinalStateUnknown{Key: "rack-a", Obj: rackA})
+			},
+			expected: []string{"pod", "spine"},
+		},
+		{
+			name:     "delete of a HyperNode without ancestors enqueues nothing",
+			trigger:  func(controller *hyperNodeController) { controller.deleteHyperNode(existing[3]) },
+			expected: []string{},
+		},
+		{
+			name:     "cycle terminates",
+			trigger:  func(controller *hyperNodeController) { controller.deleteHyperNode(existing[5]) },
+			expected: []string{"cycle-b"},
+		},
+		{
+			name:     "invalid object enqueues nothing",
+			trigger:  func(controller *hyperNodeController) { controller.deleteHyperNode(&v1.Pod{}) },
+			expected: []string{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			controller, _, _ := newFakeHyperNodeController()
+			for _, hyperNode := range existing {
+				err := controller.hyperNodeInformer.Informer().GetIndexer().Add(hyperNode)
+				assert.NoError(t, err)
+			}
+
+			tc.trigger(controller)
+
+			queued := []string{}
+			for controller.hyperNodeQueue.Len() > 0 {
+				key, _ := controller.hyperNodeQueue.Get()
+				queued = append(queued, key)
+				controller.hyperNodeQueue.Done(key)
+			}
+			assert.ElementsMatch(t, tc.expected, queued)
+		})
+	}
 }
