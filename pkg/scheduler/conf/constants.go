@@ -19,4 +19,7 @@ package conf
 const (
 	// EnablePredicateErrCacheKey is the key whether predicate error cache is enabled
 	EnablePredicateErrCacheKey = "predicateErrorCacheEnable"
+	// EnableSubJobPlacementCacheKey is an allocate action argument for reusing
+	// HyperNode placement results within one Job candidate root. It defaults to true.
+	EnableSubJobPlacementCacheKey = "subjobPlacementCacheEnable"
 )

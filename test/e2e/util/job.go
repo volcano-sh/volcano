@@ -38,26 +38,27 @@ import (
 )
 
 type TaskSpec struct {
-	Name                  string
-	Min, Rep              int32
-	Img                   string
-	Command               string
-	WorkingDir            string
-	Hostport              int32
-	Req                   v1.ResourceList
-	Limit                 v1.ResourceList
-	Affinity              *v1.Affinity
-	Labels                map[string]string
-	Annotations           map[string]string
-	Policies              []batchv1alpha1.LifecyclePolicy
-	RestartPolicy         v1.RestartPolicy
-	Tolerations           []v1.Toleration
-	DefaultGracefulPeriod *int64
-	Taskpriority          string
-	MaxRetry              int32
-	SchGates              []v1.PodSchedulingGate
-	PartitionPolicy       *batchv1alpha1.PartitionPolicySpec
-	ResourceClaims        []v1.PodResourceClaim
+	Name                      string
+	Min, Rep                  int32
+	Img                       string
+	Command                   string
+	WorkingDir                string
+	Hostport                  int32
+	Req                       v1.ResourceList
+	Limit                     v1.ResourceList
+	Affinity                  *v1.Affinity
+	TopologySpreadConstraints []v1.TopologySpreadConstraint
+	Labels                    map[string]string
+	Annotations               map[string]string
+	Policies                  []batchv1alpha1.LifecyclePolicy
+	RestartPolicy             v1.RestartPolicy
+	Tolerations               []v1.Toleration
+	DefaultGracefulPeriod     *int64
+	Taskpriority              string
+	MaxRetry                  int32
+	SchGates                  []v1.PodSchedulingGate
+	PartitionPolicy           *batchv1alpha1.PartitionPolicySpec
+	ResourceClaims            []v1.PodResourceClaim
 	// MinAvailable overrides the per-role minimum that the volcano-job controller
 	// would otherwise default to task.Replicas. Use this to construct jobs that
 	// exercise per-role surplus (TaskMinAvailable < Replicas).
@@ -141,13 +142,14 @@ func CreateJobWithPodGroup(ctx *TestContext, jobSpec *JobSpec,
 					Labels: task.Labels,
 				},
 				Spec: v1.PodSpec{
-					SchedulerName:     "volcano",
-					RestartPolicy:     restartPolicy,
-					Containers:        CreateContainers(task.Img, task.Command, task.WorkingDir, task.Req, task.Limit, task.Hostport),
-					Affinity:          task.Affinity,
-					Tolerations:       task.Tolerations,
-					PriorityClassName: task.Taskpriority,
-					ResourceClaims:    task.ResourceClaims,
+					SchedulerName:             "volcano",
+					RestartPolicy:             restartPolicy,
+					Containers:                CreateContainers(task.Img, task.Command, task.WorkingDir, task.Req, task.Limit, task.Hostport),
+					Affinity:                  task.Affinity,
+					TopologySpreadConstraints: task.TopologySpreadConstraints,
+					Tolerations:               task.Tolerations,
+					PriorityClassName:         task.Taskpriority,
+					ResourceClaims:            task.ResourceClaims,
 				},
 			},
 		}
@@ -252,13 +254,14 @@ func CreateJobInner(ctx *TestContext, jobSpec *JobSpec) (*batchv1alpha1.Job, err
 					Annotations: task.Annotations,
 				},
 				Spec: v1.PodSpec{
-					RestartPolicy:     restartPolicy,
-					Containers:        CreateContainers(task.Img, task.Command, task.WorkingDir, task.Req, task.Limit, task.Hostport),
-					Affinity:          task.Affinity,
-					Tolerations:       task.Tolerations,
-					PriorityClassName: task.Taskpriority,
-					SchedulingGates:   task.SchGates,
-					ResourceClaims:    task.ResourceClaims,
+					RestartPolicy:             restartPolicy,
+					Containers:                CreateContainers(task.Img, task.Command, task.WorkingDir, task.Req, task.Limit, task.Hostport),
+					Affinity:                  task.Affinity,
+					TopologySpreadConstraints: task.TopologySpreadConstraints,
+					Tolerations:               task.Tolerations,
+					PriorityClassName:         task.Taskpriority,
+					SchedulingGates:           task.SchGates,
+					ResourceClaims:            task.ResourceClaims,
 				},
 			},
 		}

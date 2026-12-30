@@ -31,6 +31,25 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
 
+func TestPrioritizeHyperNodesStablePluginSum(t *testing.T) {
+	fn := func(_ *api.SubJobInfo, _ map[string][]*api.NodeInfo) (map[string]map[string]float64, error) {
+		return map[string]map[string]float64{
+			"a": {"domain": 1e16},
+			"b": {"domain": -1e16},
+			"c": {"domain": 1},
+		}, nil
+	}
+	for i := 0; i < 100; i++ {
+		scores, err := PrioritizeHyperNodes(map[string][]*api.NodeInfo{"domain": nil}, &api.SubJobInfo{}, fn)
+		if err != nil {
+			t.Fatalf("PrioritizeHyperNodes failed: %v", err)
+		}
+		if got := scores[1]; len(got) != 1 || got[0] != "domain" {
+			t.Fatalf("iteration %d: score buckets = %v, want domain at score 1", i, scores)
+		}
+	}
+}
+
 func TestSelectBestNode(t *testing.T) {
 	cases := []struct {
 		NodeScores map[float64][]*api.NodeInfo

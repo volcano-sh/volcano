@@ -6207,7 +6207,8 @@ func TestAllocateFromNomination_FallsBackWhenHyperNodeMissing(t *testing.T) {
 	alloc.session = ssn
 	alloc.recorder = NewRecorder()
 
-	stmt, score, ok := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+	stmt, score, ok, err := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+	assert.NoError(t, err)
 	assert.False(t, ok)
 	assert.Nil(t, stmt)
 	assert.Equal(t, float64(0), score)
@@ -6304,7 +6305,8 @@ func TestValidateNomination_MissBranches(t *testing.T) {
 			alloc.session = ssn
 			alloc.recorder = NewRecorder()
 
-			stmt, score, ok := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+			stmt, score, ok, err := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+			assert.NoError(t, err)
 			assert.False(t, ok, "expected fallback")
 			assert.Nil(t, stmt)
 			assert.Equal(t, float64(0), score)
@@ -6346,7 +6348,8 @@ func TestAllocateFromNomination_ResourceAvailability(t *testing.T) {
 			subJob.NominatedHyperNode = domain
 			alloc := New()
 			alloc.session, alloc.recorder = ssn, NewRecorder()
-			stmt, _, ok := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
+			stmt, _, ok, err := alloc.allocateFromNomination(subJob, newSubJobWorksheet(task), ssn.HyperNodes[domain])
+			assert.NoError(t, err)
 			if !ok {
 				t.Fatal("allocation from nomination failed")
 			}
@@ -6378,7 +6381,8 @@ func TestAllocateFromNomination_HappyPath(t *testing.T) {
 	alloc.recorder = NewRecorder()
 
 	hyperNodeForJob := &api.HyperNodeInfo{Name: "hn-job"}
-	stmt, score, ok := alloc.allocateFromNomination(subJob, ws, hyperNodeForJob)
+	stmt, score, ok, err := alloc.allocateFromNomination(subJob, ws, hyperNodeForJob)
+	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.NotNil(t, stmt)
 	assert.Equal(t, float64(0), score)
@@ -6420,7 +6424,8 @@ func TestAllocateFromNomination_HardPodGroupAntiAffinityRejectsStaleDomain(t *te
 	env.subJob.NominatedHyperNode = "sn-a"
 	ws := newSubJobWorksheet(task)
 
-	stmt, score, ok := env.action().allocateFromNomination(env.subJob, ws, env.ssn.HyperNodes["root"])
+	stmt, score, ok, err := env.action().allocateFromNomination(env.subJob, ws, env.ssn.HyperNodes["root"])
+	assert.NoError(t, err)
 	assert.False(t, ok)
 	assert.Nil(t, stmt)
 	assert.Equal(t, float64(0), score)
@@ -6455,7 +6460,8 @@ func TestAllocateFromNomination_AllocateErrorFallsBack(t *testing.T) {
 	alloc.session = ssn
 	alloc.recorder = NewRecorder()
 
-	stmt, score, ok := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+	stmt, score, ok, err := alloc.allocateFromNomination(subJob, ws, &api.HyperNodeInfo{Name: "hn-job"})
+	assert.NoError(t, err)
 	assert.False(t, ok, "allocate error must fall back")
 	assert.Nil(t, stmt)
 	assert.Equal(t, float64(0), score)
@@ -7250,7 +7256,8 @@ func TestAllocateResourcesForTasksSamplingTarget(t *testing.T) {
 			job := ssn.Jobs["ns/pg1"]
 			tasks := util.NewPriorityQueue(ssn.TaskOrderFn)
 			tasks.Push(job.Tasks["ns-p1"])
-			stmt := action.allocateResourcesForTasks(job.SubJobs[job.DefaultSubJobID()], tasks, tc.hyperNode)
+			stmt, err := action.allocateResourcesForTasks(job.SubJobs[job.DefaultSubJobID()], tasks, tc.hyperNode)
+			assert.NoError(t, err)
 			if stmt != nil {
 				defer stmt.Discard()
 			}

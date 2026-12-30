@@ -17,6 +17,7 @@
 package allocate
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -119,6 +120,8 @@ type queueNodeCacheKey struct {
 type Action struct {
 	session    *framework.Session
 	queueNodes map[queueNodeCacheKey][]*api.NodeInfo
+	placement  subJobPlacementContext
+
 	// configured flag for error cache
 	enablePredicateErrorCache bool
 
@@ -128,6 +131,7 @@ type Action struct {
 func New() *Action {
 	return &Action{
 		enablePredicateErrorCache: true, // default to enable it
+		placement:                 subJobPlacementContext{enabled: true},
 	}
 }
 
@@ -140,6 +144,8 @@ func (alloc *Action) Initialize() {}
 func (alloc *Action) parseArguments(ssn *framework.Session) {
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, alloc.Name())
 	arguments.GetBool(&alloc.enablePredicateErrorCache, conf.EnablePredicateErrCacheKey)
+	alloc.placement.enabled = true
+	arguments.GetBool(&alloc.placement.enabled, conf.EnableSubJobPlacementCacheKey)
 }
 
 func (alloc *Action) Execute(ssn *framework.Session) {
@@ -147,6 +153,8 @@ func (alloc *Action) Execute(ssn *framework.Session) {
 	defer klog.V(5).Infof("Leaving Allocate ...")
 
 	alloc.parseArguments(ssn)
+	alloc.placement.startSession()
+	defer alloc.placement.finishSession()
 
 	// the allocation for pod may have many stages
 	// 1. pick a queue named Q (using ssn.QueueOrderFn)
@@ -157,7 +165,9 @@ func (alloc *Action) Execute(ssn *framework.Session) {
 
 	alloc.session = ssn
 	alloc.queueNodes = make(map[queueNodeCacheKey][]*api.NodeInfo)
-	defer func() { alloc.queueNodes = nil }()
+	defer func() {
+		alloc.queueNodes = nil
+	}()
 	logHyperNodeTiers(ssn)
 	alloc.recorder = NewRecorder()
 	actx := alloc.buildAllocateContext()
@@ -415,12 +425,20 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 				var stmt *framework.Statement
 				if subJob.NominatedHyperNode != "" {
 					sjWorksheet := actx.jobWorksheet[job.UID].subJobWorksheets[job.DefaultSubJobID()]
-					if s, _, ok := alloc.allocateFromNomination(subJob, sjWorksheet, ssn.HyperNodes[framework.ClusterTopHyperNode]); ok {
+					s, _, ok, err := alloc.allocateFromNomination(subJob, sjWorksheet, ssn.HyperNodes[framework.ClusterTopHyperNode])
+					if err != nil {
+						klog.ErrorS(err, "Failed to allocate from nomination", "job", job.UID)
+					}
+					if ok {
 						stmt = s
 					}
 				}
 				if stmt == nil {
-					stmt = alloc.allocateResourcesForTasks(subJob, tasks, framework.ClusterTopHyperNode)
+					var err error
+					stmt, err = alloc.allocateResourcesForTasks(subJob, tasks, framework.ClusterTopHyperNode)
+					if err != nil {
+						klog.ErrorS(err, "Failed to allocate tasks", "job", job.UID)
+					}
 				}
 
 				if stmt != nil && ssn.JobReady(job) { // do not commit stmt when job is pipelined
@@ -455,6 +473,7 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 
 func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet, hyperNodeToAllocate *api.HyperNodeInfo) *framework.Statement {
 	ssn := alloc.session
+	defer alloc.placement.finishRoot()
 
 	if jobWorksheet == nil || jobWorksheet.Empty() {
 		klog.V(4).InfoS("Empty job worksheet", "job", job.UID)
@@ -475,6 +494,10 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 		klog.V(3).InfoS("No hyperNode gradient for job", "job", job.UID, "fitError", job.JobFitErrors)
 		return nil
 	}
+	jobCacheBypassReason := ""
+	if alloc.placement.enabled && job.ContainsSubJobPolicy() && len(ssn.HyperNodes) > 1 {
+		jobCacheBypassReason = alloc.placementCacheJobBypassReason(job)
+	}
 	klog.V(4).InfoS("HyperNode screening for job", "job", job.UID, "screeningSummary", job.JobFitErrors)
 	for gradient, hyperNodes := range hyperNodeGradients {
 		stmtBackup := make(map[string]*framework.Statement)   // backup the statement after the job is allocated to a hyperNode
@@ -483,6 +506,7 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 		var candidateRejectionsByHyperNode map[string][]unschedulable.Rejection
 
 		for _, hyperNode := range hyperNodes {
+			alloc.startPlacementRoot(job, hyperNode, jobCacheBypassReason)
 			var stmtList []*framework.Statement
 			var subJobsAllocationScore float64
 			var jobWorksheetCopy *JobWorksheet
@@ -498,10 +522,15 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 					subJob := jobWorksheetCopy.subJobs.Pop().(*api.SubJobInfo)
 					subJobWorksheet := jobWorksheetCopy.subJobWorksheets[subJob.UID]
 
-					stmt, allocationScore := alloc.allocateForSubJob(subJob, subJobWorksheet, hyperNode, jobHyperNodeFitErrorBaseline)
+					stmt, allocationScore, err := alloc.allocateForSubJob(subJob, subJobWorksheet, hyperNode, jobHyperNodeFitErrorBaseline)
+					if err != nil {
+						klog.ErrorS(err, "Failed to try SubJob in HyperNode", "job", job.UID, "subJob", subJob.UID, "hyperNode", hyperNode.Name)
+						continue
+					}
 
 					if stmt != nil && len(stmt.Operations()) > 0 {
 						stmtList = append(stmtList, stmt)
+						alloc.placement.markDirty(ssn, stmt)
 						subJobsAllocationScore += allocationScore
 						// push back when subJob is ready and remain pending task
 						if !subJobWorksheet.Empty() {
@@ -537,8 +566,10 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 			}
 
 			// dry run in every hyperNode
-			for _, stmt := range stmtList {
-				stmt.Discard()
+			err := discardTrialStatements(stmtList)
+			alloc.placement.finishRoot()
+			if err != nil {
+				klog.ErrorS(err, "Failed to discard Job trial", "job", job.UID, "hyperNode", hyperNode.Name)
 			}
 		}
 
@@ -579,42 +610,67 @@ func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet
 	return nil
 }
 
-func (alloc *Action) allocateForSubJob(
+func (alloc *Action) allocateForSubJobOriginal(
 	subJob *api.SubJobInfo,
 	subJobWorksheet *SubJobWorksheet,
 	hyperNodeForJob *api.HyperNodeInfo,
 	jobHyperNodeFitErrorBaseline string,
-) (*framework.Statement, float64) {
+) (*framework.Statement, float64, error) {
+	return alloc.allocateForSubJobOriginalWithCache(subJob, subJobWorksheet, hyperNodeForJob, jobHyperNodeFitErrorBaseline, nil)
+}
+
+func (alloc *Action) allocateForSubJobOriginalWithCache(
+	subJob *api.SubJobInfo,
+	subJobWorksheet *SubJobWorksheet,
+	hyperNodeForJob *api.HyperNodeInfo,
+	jobHyperNodeFitErrorBaseline string,
+	observedClass *subJobPlacementClassCache,
+) (*framework.Statement, float64, error) {
 	ssn := alloc.session
 	job := ssn.Jobs[subJob.Job]
 
 	if subJobWorksheet == nil || subJobWorksheet.Empty() {
 		klog.V(4).InfoS("Empty subJob worksheet", "job", subJob.Job, "subJob", subJob.UID)
-		return nil, 0
+		return nil, 0, nil
 	}
+	domainTrials := 0
+	defer func() {
+		alloc.recordSubJobDomainWork("domain_trial", "original", domainTrials)
+	}()
 
 	klog.V(3).InfoS("Try to allocate resource for subJob", "job", subJob.Job, "subJob", subJob.UID,
 		"allocatedHyperNode", subJob.AllocatedHyperNode, "nominatedHyperNode", subJob.NominatedHyperNode,
 		"taskNum", subJobWorksheet.tasks.Len())
 
 	if subJob.NominatedHyperNode != "" {
-		if stmt, score, ok := alloc.allocateFromNomination(subJob, subJobWorksheet, hyperNodeForJob); ok {
-			return stmt, score
+		stmt, score, ok, err := alloc.allocateFromNomination(subJob, subJobWorksheet, hyperNodeForJob)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ok {
+			return stmt, score, nil
 		}
 	}
 
 	var failedCandidateRejections []unschedulable.Rejection
+	alloc.recordSubJobDomainWork("gradient_build", "original", 1)
 	hyperNodeGradients, gradientStats := ssn.HyperNodeGradientForSubJobFn(subJob, hyperNodeForJob, api.PurposeAllocate)
+	resourceFilterDomains := 0
+	for _, gradient := range hyperNodeGradients {
+		resourceFilterDomains += len(gradient)
+	}
+	alloc.recordSubJobDomainWork("resource_filter", "original", resourceFilterDomains)
 	minResource := subJob.GetMinResources()
 	hyperNodeGradients, resourceStats := FilterGradientsByMinResource(
 		ssn, hyperNodeGradients, minResource, subJob.AllocatedHyperNode,
 	)
+	alloc.placement.initializeClass(ssn, subJob, hyperNodeGradients)
 	if len(hyperNodeGradients) == 0 {
 		job.MergeSubJobHyperNodeFitErrors(jobHyperNodeFitErrorBaseline, subJob.UID, gradientStats, resourceStats,
 			minResource, ssn.HyperNodesSetByTier, ssn.HyperNodeTierNameMap, ssn.HyperNodes)
 		klog.V(3).InfoS("No hyperNode gradient for subJob", "job", subJob.Job, "subJob", subJob.UID,
 			"fitError", job.JobFitErrors)
-		return nil, 0
+		return nil, 0, nil
 	}
 	for gradient, hyperNodes := range hyperNodeGradients {
 		stmtBackup := make(map[string]*framework.Statement)         // backup the statement after the subJob is allocated to a hyperNode
@@ -622,7 +678,9 @@ func (alloc *Action) allocateForSubJob(
 		var candidateRejectionsByHyperNode map[string][]unschedulable.Rejection
 
 		for _, hyperNode := range hyperNodes {
+			domainTrials++
 			var stmt *framework.Statement
+			var trialErr error
 			var subJobWorksheetCopy *SubJobWorksheet
 			placementBeforeTry := captureHyperNodePlacement(job, subJob)
 			candidateRejections := ssn.CollectJobRejections(job.UID, func() {
@@ -632,8 +690,12 @@ func (alloc *Action) allocateForSubJob(
 
 				klog.V(3).InfoS("Try to allocate resource for tasks in subJob", "job", subJob.Job,
 					"subJob", subJob.UID, "taskNum", subJobWorksheetCopy.tasks.Len(), "hyperNode", hyperNode.Name)
-				stmt = alloc.allocateResourcesForTasks(subJob, subJobWorksheetCopy.tasks, hyperNode.Name)
+				stmt, trialErr = alloc.allocateResourcesForTasks(subJob, subJobWorksheetCopy.tasks, hyperNode.Name)
 			})
+			if trialErr != nil {
+				restoreHyperNodePlacement(job, subJob, placementBeforeTry)
+				return nil, 0, trialErr
+			}
 			if len(candidateRejections) > 0 {
 				if candidateRejectionsByHyperNode == nil {
 					candidateRejectionsByHyperNode = make(map[string][]unschedulable.Rejection)
@@ -644,7 +706,14 @@ func (alloc *Action) allocateForSubJob(
 			if stmt != nil && len(stmt.Operations()) > 0 {
 				stmtBackup[hyperNode.Name] = framework.SaveOperations(stmt)  // backup successful solution
 				subJobWorksheetsBackup[hyperNode.Name] = subJobWorksheetCopy // backup remains tasks
-				stmt.Discard()                                               // dry run in every hyperNode
+				if err := stmt.DiscardWithError(); err != nil {              // dry run in every hyperNode
+					restoreHyperNodePlacement(job, subJob, placementBeforeTry)
+					return nil, 0, err
+				}
+				alloc.placement.markFit(gradient, hyperNode.Name)
+				if observedClass != nil {
+					observedClass.markFitByName(hyperNode.Name)
+				}
 			} else {
 				failedCandidateRejections = append(failedCandidateRejections, candidateRejections...)
 			}
@@ -660,7 +729,7 @@ func (alloc *Action) allocateForSubJob(
 		bestHyperNode, bestScore, err := alloc.selectBestHyperNodeForSubJob(stmtBackup, subJob)
 		if err != nil {
 			klog.ErrorS(err, "Cannot find best hyper node for subJob", "subJob", subJob.UID, "gradient", gradient)
-			return nil, 0
+			return nil, 0, nil
 		}
 
 		// recover the stmt and update subJob's allocatedHyperNode field
@@ -668,7 +737,7 @@ func (alloc *Action) allocateForSubJob(
 		finalStmt := framework.NewStatement(ssn)
 		if err = finalStmt.RecoverOperations(bestStmt); err != nil {
 			klog.ErrorS(err, "Failed to recover operations", "subJob", subJob.UID, "hyperNode", bestHyperNode)
-			return nil, 0
+			return nil, 0, err
 		}
 		newAllocatedHyperNode := ssn.HyperNodes.GetLCAHyperNode(subJob.AllocatedHyperNode, bestHyperNode)
 		subJob.AllocatedHyperNode = newAllocatedHyperNode
@@ -685,12 +754,12 @@ func (alloc *Action) allocateForSubJob(
 		klog.V(3).InfoS("Allocate subJob to hyperNode success", "subJob", subJob.UID,
 			"hyperNode", bestHyperNode, "score", bestScore, "newAllocatedHyperNode", newAllocatedHyperNode)
 
-		return finalStmt, bestScore
+		return finalStmt, bestScore, nil
 	}
 
 	recordJobRejections(ssn, job.UID, failedCandidateRejections)
 	klog.V(5).InfoS("Cannot find any solution for subJob", "subJob", subJob.UID)
-	return nil, 0
+	return nil, 0, nil
 }
 
 // recordJobRejections adds collected trial rejections to the Session aggregate.
@@ -756,6 +825,7 @@ func (alloc *Action) selectBestHyperNodeForSubJob(stmts map[string]*framework.St
 	for hyperNode := range stmts {
 		candidateHyperNodeGroups[hyperNode] = ssn.RealNodesList[hyperNode]
 	}
+	alloc.recordSubJobDomainWork("domain_score", "original", len(candidateHyperNodeGroups))
 
 	hyperNodeScores, err := util.PrioritizeHyperNodes(candidateHyperNodeGroups, subJob, ssn.HyperNodeOrderMapFn)
 	if err != nil {
@@ -779,7 +849,7 @@ type nominationPlanEntry struct {
 // tasks based on NominatedHyperNode + per-task NominatedNodeName, skipping
 // the gradient search. On any validation miss it clears the nomination so
 // the caller falls back to the regular allocate path.
-func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobWorksheet, hyperNodeForJob *api.HyperNodeInfo) (stmt *framework.Statement, score float64, ok bool) {
+func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobWorksheet, hyperNodeForJob *api.HyperNodeInfo) (stmt *framework.Statement, score float64, ok bool, trialErr error) {
 	ssn := alloc.session
 	job := ssn.Jobs[subJob.Job]
 	queue := ssn.Queues[job.Queue]
@@ -794,14 +864,14 @@ func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksh
 	if !alloc.nominationSatisfiesHyperNodeConstraints(job, subJob, hyperNodeForJob, pinned) {
 		klog.V(3).InfoS("NominatedHyperNode no longer satisfies required topology constraints, falling back to normal allocation process",
 			"job", job.UID, "subJob", subJob.UID, "nominatedHyperNode", pinned)
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 
 	leafNodes, exist := ssn.RealNodesList[pinned]
 	if !exist || len(leafNodes) == 0 {
 		klog.V(3).InfoS("NominatedHyperNode no longer in topology, falling back to normal allocation process",
 			"subJob", subJob.UID, "nominatedHyperNode", pinned)
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	leafNodeNames := sets.New[string]()
 	for _, n := range leafNodes {
@@ -812,7 +882,7 @@ func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksh
 
 	plan, validated := alloc.validateNomination(subJob, subJobWorksheet, queue, leafNodeNames)
 	if !validated {
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 
 	stmt = framework.NewStatement(ssn)
@@ -823,8 +893,13 @@ func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksh
 		if err := alloc.allocateResourcesForTask(stmt, p.task, p.node, job); err != nil {
 			klog.ErrorS(err, "Allocate from nomination fail, falling back to normal allocation process",
 				"subJob", subJob.UID, "task", p.task.UID, "node", p.node.Name)
-			stmt.Discard()
-			return nil, 0, false
+			if errors.Is(err, framework.ErrRollbackFailed) {
+				trialErr = err
+			}
+			if cleanupErr := stmt.DiscardWithError(); cleanupErr != nil {
+				trialErr = errors.Join(trialErr, cleanupErr)
+			}
+			return nil, 0, false, trialErr
 		}
 	}
 
@@ -840,7 +915,7 @@ func (alloc *Action) allocateFromNomination(subJob *api.SubJobInfo, subJobWorksh
 	alloc.recorder.SaveSubJobDecision(subJob.Job, hyperNodeForJob.Name, subJob.UID, newAllocatedHyperNode)
 	klog.V(3).InfoS("Allocate subJob from nomination success", "subJob", subJob.UID,
 		"nominatedHyperNode", pinned, "newAllocatedHyperNode", newAllocatedHyperNode)
-	return stmt, 0, true
+	return stmt, 0, true, nil
 }
 
 func (alloc *Action) nominationSatisfiesHyperNodeConstraints(
@@ -931,7 +1006,7 @@ func invalidateSubJobNomination(subJob *api.SubJobInfo, subJobWorksheet *SubJobW
 	}
 }
 
-func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *util.PriorityQueue, hyperNode string) *framework.Statement {
+func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *util.PriorityQueue, hyperNode string) (*framework.Statement, error) {
 	ssn := alloc.session
 
 	job := ssn.Jobs[subJob.Job]
@@ -939,7 +1014,7 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 	nodes, exist := ssn.RealNodesList[hyperNode]
 	if !exist || len(nodes) == 0 {
 		klog.V(4).InfoS("There is no node in hyperNode", "job", job.UID, "hyperNode", hyperNode)
-		return nil
+		return nil, nil
 	}
 
 	// Keep the sampling target based on the original scope, before queue filtering.
@@ -968,6 +1043,7 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 	allocatedHyperNode := subJob.AllocatedHyperNode
 	trackHyperNodePlacement := shouldTrackHyperNodePlacement(ssn, subJob)
 	placementAtStart := captureHyperNodePlacement(job, subJob)
+	var trialErr error
 
 	for !tasks.Empty() {
 		task := tasks.Pop().(*api.TaskInfo)
@@ -1081,6 +1157,10 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 
 		if err := alloc.allocateResourcesForTask(stmt, task, bestNode, job); err != nil {
 			klog.ErrorS(err, "Allocate resources for task fail", "task", task.Name)
+			if errors.Is(err, framework.ErrRollbackFailed) {
+				trialErr = err
+				break
+			}
 			continue
 		}
 
@@ -1095,22 +1175,34 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 		}
 	}
 
-	if ssn.SubJobReady(job, subJob) {
+	if trialErr == nil && ssn.SubJobReady(job, subJob) {
 		klog.V(3).InfoS("SubJob ready, return statement", "job", job.UID, "subJob", subJob.UID)
 		if subJob.IsSoftTopologyMode() {
 			subJob.AllocatedHyperNode = allocatedHyperNode
 		}
-		return stmt
-	} else if ssn.SubJobPipelined(job, subJob) {
+		return stmt, nil
+	} else if trialErr == nil && ssn.SubJobPipelined(job, subJob) {
 		klog.V(3).InfoS("SubJob pipelined, return statement", "job", job.UID, "subJob", subJob.UID)
-		return stmt
+		return stmt, nil
 	}
 
-	stmt.Discard()
+	if err := stmt.DiscardWithError(); err != nil {
+		trialErr = errors.Join(trialErr, err)
+	}
 	if trackHyperNodePlacement {
 		restoreHyperNodePlacement(job, subJob, placementAtStart)
 	}
-	return nil
+	return nil, trialErr
+}
+
+func discardTrialStatements(stmts []*framework.Statement) error {
+	var trialErr error
+	for i := len(stmts) - 1; i >= 0; i-- {
+		if err := stmts[i].DiscardWithError(); err != nil {
+			trialErr = errors.Join(trialErr, err)
+		}
+	}
+	return trialErr
 }
 
 // getNewAllocatedHyperNode Obtain the newly allocated hyperNode for the job in soft topology mode

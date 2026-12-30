@@ -21,6 +21,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -29,6 +30,7 @@ import (
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/metrics"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -74,6 +76,8 @@ type networkTopologyAwarePlugin struct {
 	maxHyperNodesForEviction int
 	// hyperNodeResourceCache stores the resource status of hypernodes to avoid repeated calculation: hypernode -> resourceStatus
 	hyperNodeResourceCache map[string]*resourceStatus
+	memberAllocateVisits   atomic.Int64
+	memberDeallocateVisits atomic.Int64
 }
 
 type priorityWeight struct {
@@ -355,29 +359,29 @@ func (nta *networkTopologyAwarePlugin) OnSessionOpen(ssn *framework.Session) {
 		AllocateFunc: func(event *framework.Event) {
 			task := event.Task
 			node := task.NodeName
-			for hyperNode := range ssn.HyperNodes {
-				if ssn.RealNodesSet[hyperNode].Has(node) {
-					status, ok := nta.hyperNodeResourceCache[hyperNode]
-					if !ok {
-						klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
-						continue
-					}
-					status.used.Add(task.Resreq)
+			domains := ssn.HyperNodeIndex().DomainsForNode(node)
+			nta.memberAllocateVisits.Add(int64(len(domains)))
+			for _, hyperNode := range domains {
+				status, ok := nta.hyperNodeResourceCache[hyperNode]
+				if !ok {
+					klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
+					continue
 				}
+				status.used.Add(task.Resreq)
 			}
 		},
 		DeallocateFunc: func(event *framework.Event) {
 			task := event.Task
 			node := task.NodeName
-			for hyperNode := range ssn.HyperNodes {
-				if ssn.RealNodesSet[hyperNode].Has(node) {
-					status, ok := nta.hyperNodeResourceCache[hyperNode]
-					if !ok {
-						klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
-						continue
-					}
-					status.used.Sub(task.Resreq)
+			domains := ssn.HyperNodeIndex().DomainsForNode(node)
+			nta.memberDeallocateVisits.Add(int64(len(domains)))
+			for _, hyperNode := range domains {
+				status, ok := nta.hyperNodeResourceCache[hyperNode]
+				if !ok {
+					klog.Warningf("plugin %s failed to find the resource status cache of hyperNode %s, which should not happen", PluginName, hyperNode)
+					continue
 				}
+				status.used.Sub(task.Resreq)
 			}
 		},
 	})
@@ -411,8 +415,14 @@ func (nta *networkTopologyAwarePlugin) HyperNodeOrderFn(ssn *framework.Session, 
 
 func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob *api.SubJobInfo, hyperNodes map[string][]*api.NodeInfo) map[string]float64 {
 	tasksRequest := make(map[corev1.ResourceName]float64)
+	taskIDs := make([]api.TaskID, 0, len(subJob.Tasks))
+	for id := range subJob.Tasks {
+		taskIDs = append(taskIDs, id)
+	}
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	// currently, the subJob can only be fully scheduled (minAvailable == taskNum)
-	for _, task := range subJob.Tasks {
+	for _, id := range taskIDs {
+		task := subJob.Tasks[id]
 		for _, resourceName := range task.Resreq.ResourceNames() {
 			if _, ok := nta.weight.getBinPackWeight(resourceName); !ok {
 				continue
@@ -420,6 +430,11 @@ func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob 
 			tasksRequest[resourceName] += task.Resreq.Get(resourceName)
 		}
 	}
+	resourceNames := make([]corev1.ResourceName, 0, len(tasksRequest))
+	for name := range tasksRequest {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Slice(resourceNames, func(i, j int) bool { return resourceNames[i] < resourceNames[j] })
 
 	hyperNodeBinPackingScores := make(map[string]float64)
 	for hyperNode := range hyperNodes {
@@ -427,7 +442,8 @@ func (nta *networkTopologyAwarePlugin) getSubJobHyperNodeBinPackingScore(subJob 
 		totalWeight := 0
 		overused := false
 
-		for resourceName, request := range tasksRequest {
+		for _, resourceName := range resourceNames {
+			request := tasksRequest[resourceName]
 			weight, ok := nta.weight.getBinPackWeight(resourceName)
 			if !ok {
 				continue
@@ -753,6 +769,8 @@ func getHighestAllowedHyperNode(hyperNodes api.HyperNodeInfoMap, highestAllowedT
 }
 
 func (nta *networkTopologyAwarePlugin) OnSessionClose(ssn *framework.Session) {
+	metrics.RecordHyperNodeMembershipVisits("allocate", int(nta.memberAllocateVisits.Swap(0)))
+	metrics.RecordHyperNodeMembershipVisits("deallocate", int(nta.memberDeallocateVisits.Swap(0)))
 }
 
 // reverseAndCapEvictionGradients reverses the gradient tier order so wider/higher-tier

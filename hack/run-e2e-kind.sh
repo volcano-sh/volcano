@@ -59,6 +59,10 @@ export KWOK_NODE_MEMORY=${KWOK_NODE_MEMORY:-8Gi}  # 8GB
 # create kwok node
 function create-kwok-node() {
   local node_index=$1
+  local npu_capacity=""
+  if [[ "${HYPERNODE_E2E_PROFILE:-full}" == "subjob-cache" ]]; then
+    npu_capacity='    example.com/npu: "8"'
+  fi
 
   kubectl apply -f - <<EOF
 apiVersion: v1
@@ -87,10 +91,12 @@ status:
     cpu: "${KWOK_NODE_CPU}"
     memory: "${KWOK_NODE_MEMORY}"
     pods: "110"
+${npu_capacity}
   allocatable:
     cpu: "${KWOK_NODE_CPU}"
     memory: "${KWOK_NODE_MEMORY}"
     pods: "110"
+${npu_capacity}
 EOF
 }
 
@@ -569,6 +575,8 @@ case ${E2E_TYPE} in
       hypernode_ginkgo_args+=(--label-filter="podgroup-anti-affinity && normal-path")
     elif [[ "${HYPERNODE_E2E_PROFILE:-full}" == "podgroup-anti-affinity-network-topology" ]]; then
       hypernode_ginkgo_args+=(--label-filter="podgroup-anti-affinity && network-topology-combination")
+    elif [[ "${HYPERNODE_E2E_PROFILE:-full}" == "subjob-cache" ]]; then
+      hypernode_ginkgo_args+=(--label-filter="subjob-placement-cache")
     fi
     KUBECONFIG=${KUBECONFIG} GOOS=${OS} VOLCANO_E2E_RELEASE_NAME=${CLUSTER_NAME} VOLCANO_E2E_NAMESPACE=${NAMESPACE} VOLCANO_E2E_CHART_PATH=${VK_ROOT}/installer/helm/chart/volcano ginkgo -r --slow-spec-threshold='30s' --progress "${hypernode_ginkgo_args[@]}" ./test/e2e/hypernode/
     ;;
