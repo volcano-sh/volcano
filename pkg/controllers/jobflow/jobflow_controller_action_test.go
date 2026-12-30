@@ -900,6 +900,100 @@ func TestDeployJobFunc(t *testing.T) {
 	}
 }
 
+// A finished job of a JobFlow can be deleted, for example by its
+// ttlSecondsAfterFinished. The JobFlow must not run it again.
+func TestSyncJobFlowWithDeletedJobs(t *testing.T) {
+	jobA := getJobName("jobflow", "a")
+	jobB := getJobName("jobflow", "b")
+	tests := []struct {
+		name          string
+		recorded      []jobflowv1alpha1.JobStatus
+		wantCreated   []string
+		wantCompleted []string
+		wantFailed    []string
+	}{
+		{
+			name:          "deleted completed job is not created again and its dependent starts",
+			recorded:      []jobflowv1alpha1.JobStatus{{Name: jobA, State: v1alpha1.Completed}},
+			wantCreated:   []string{jobB},
+			wantCompleted: []string{jobA},
+			wantFailed:    []string{},
+		},
+		{
+			name: "deleted completed jobs are still counted as completed",
+			recorded: []jobflowv1alpha1.JobStatus{
+				{Name: jobA, State: v1alpha1.Completed},
+				{Name: jobB, State: v1alpha1.Completed},
+			},
+			wantCreated:   []string{},
+			wantCompleted: []string{jobA, jobB},
+			wantFailed:    []string{},
+		},
+		{
+			name:          "deleted failed job is not created again and its dependent does not start",
+			recorded:      []jobflowv1alpha1.JobStatus{{Name: jobA, State: v1alpha1.Failed}},
+			wantCreated:   []string{},
+			wantCompleted: []string{},
+			wantFailed:    []string{jobA},
+		},
+		{
+			name:          "deleted job that had not finished is created again",
+			recorded:      []jobflowv1alpha1.JobStatus{{Name: jobA, State: v1alpha1.Running}},
+			wantCreated:   []string{jobA},
+			wantCompleted: []string{},
+			wantFailed:    []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeController := newFakeController()
+			jobFlow := &jobflowv1alpha1.JobFlow{
+				ObjectMeta: metav1.ObjectMeta{Name: "jobflow", Namespace: "default"},
+				Spec: jobflowv1alpha1.JobFlowSpec{
+					Flows: []jobflowv1alpha1.Flow{
+						{Name: "a"},
+						{Name: "b", DependsOn: &jobflowv1alpha1.DependsOn{Targets: []string{"a"}}},
+					},
+					JobRetainPolicy: jobflowv1alpha1.Retain,
+				},
+				Status: jobflowv1alpha1.JobFlowStatus{JobStatusList: tt.recorded},
+			}
+			for _, name := range []string{"a", "b"} {
+				jobTemplate := &jobflowv1alpha1.JobTemplate{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+				if err := fakeController.jobTemplateInformer.Informer().GetIndexer().Add(jobTemplate); err != nil {
+					t.Fatalf("add jobTemplate: %v", err)
+				}
+			}
+			if _, err := fakeController.vcClient.FlowV1alpha1().JobFlows("default").Create(context.Background(), jobFlow, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("create jobflow: %v", err)
+			}
+
+			if err := fakeController.syncJobFlow(jobFlow, func(*jobflowv1alpha1.JobFlowStatus, int) {}); err != nil {
+				t.Fatalf("syncJobFlow() error = %v", err)
+			}
+
+			jobs, err := fakeController.vcClient.BatchV1alpha1().Jobs("default").List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatalf("list jobs: %v", err)
+			}
+			created := []string{}
+			for _, job := range jobs.Items {
+				created = append(created, job.Name)
+			}
+			sort.Strings(created)
+			if !equality.Semantic.DeepEqual(created, tt.wantCreated) {
+				t.Errorf("created jobs = %v, want %v", created, tt.wantCreated)
+			}
+			if !equality.Semantic.DeepEqual(jobFlow.Status.CompletedJobs, tt.wantCompleted) {
+				t.Errorf("CompletedJobs = %v, want %v", jobFlow.Status.CompletedJobs, tt.wantCompleted)
+			}
+			if !equality.Semantic.DeepEqual(jobFlow.Status.FailedJobs, tt.wantFailed) {
+				t.Errorf("FailedJobs = %v, want %v", jobFlow.Status.FailedJobs, tt.wantFailed)
+			}
+		})
+	}
+}
+
 func TestDeleteAllJobsCreateByJobFlowFunc(t *testing.T) {
 	type args struct {
 		jobFlow *jobflowv1alpha1.JobFlow
