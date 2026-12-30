@@ -36,6 +36,7 @@ import (
 	"k8s.io/klog/v2"
 
 	busv1alpha1 "volcano.sh/apis/pkg/apis/bus/v1alpha1"
+	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	vcclientset "volcano.sh/apis/pkg/client/clientset/versioned"
 	versionedscheme "volcano.sh/apis/pkg/client/clientset/versioned/scheme"
 	vcinformer "volcano.sh/apis/pkg/client/informers/externalversions"
@@ -47,6 +48,7 @@ import (
 	"volcano.sh/volcano/pkg/controllers/framework"
 	queuestate "volcano.sh/volcano/pkg/controllers/queue/state"
 	"volcano.sh/volcano/pkg/features"
+	controllerutil "volcano.sh/volcano/pkg/util"
 )
 
 func init() {
@@ -118,6 +120,20 @@ func (c *queuecontroller) Initialize(opt *framework.ControllerOption) error {
 	c.queueSynced = queueInformer.Informer().HasSynced
 	c.pgLister = pgInformer.Lister()
 	c.pgSynced = pgInformer.Informer().HasSynced
+	if err := pgInformer.Informer().AddIndexers(cache.Indexers{
+		podGroupQueueIndex: func(obj interface{}) ([]string, error) {
+			pg, ok := obj.(*schedulingv1beta1.PodGroup)
+			if !ok {
+				return nil, fmt.Errorf("unexpected object in PodGroup informer: %T", obj)
+			}
+			if pg.Spec.Queue == "" || controllerutil.HasNamespaceQueuePrefix(pg.Spec.Queue) {
+				return nil, nil
+			}
+			return []string{pg.Spec.Queue}, nil
+		},
+	}); err != nil {
+		return fmt.Errorf("failed to add PodGroup queue index: %w", err)
+	}
 	c.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*apis.Request]())
 	c.commandQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*busv1alpha1.Command]())
 	c.podGroups = make(map[string]map[string]struct{})

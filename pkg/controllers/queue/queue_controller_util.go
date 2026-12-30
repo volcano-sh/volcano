@@ -23,7 +23,8 @@ import (
 )
 
 const (
-	controllerName = "queue-controller"
+	controllerName     = "queue-controller"
+	podGroupQueueIndex = "queue-controller-podgroup-queue"
 )
 
 type patchOperation struct {
