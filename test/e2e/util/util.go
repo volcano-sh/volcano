@@ -231,7 +231,11 @@ func CleanupTestContext(ctx *TestContext) {
 	err := ctx.Kubeclient.CoreV1().Namespaces().Delete(context.TODO(), ctx.Namespace, metav1.DeleteOptions{
 		PropagationPolicy: &foreground,
 	})
-	Expect(err).NotTo(HaveOccurred(), "failed to delete namespace")
+	// Tolerate not-found: cleanup may run twice for one context (e.g. a
+	// skipped spec whose AfterEach still cleans up the previous context).
+	if err != nil && !errors.IsNotFound(err) {
+		Expect(err).NotTo(HaveOccurred(), "failed to delete namespace")
+	}
 
 	// Wait for namespace deleted.
 	err = wait.PollUntilContextTimeout(context.TODO(), 100*time.Millisecond, FiveMinute, false, NamespaceNotExist(ctx))
@@ -259,7 +263,11 @@ func createPriorityClasses(cxt *TestContext) {
 func deletePriorityClasses(cxt *TestContext) {
 	for name := range cxt.PriorityClasses {
 		err := cxt.Kubeclient.SchedulingV1().PriorityClasses().Delete(context.TODO(), name, metav1.DeleteOptions{})
-		Expect(err).NotTo(HaveOccurred())
+		// Tolerate not-found: cleanup may run twice for one context (e.g. a
+		// skipped spec whose AfterEach still cleans up the previous context).
+		if err != nil && !errors.IsNotFound(err) {
+			Expect(err).NotTo(HaveOccurred())
+		}
 	}
 }
 
