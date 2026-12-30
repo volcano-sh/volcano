@@ -3142,6 +3142,154 @@ func TestAllocateReleasesDRAReservation(t *testing.T) {
 	})
 }
 
+// TestAllocateDRAWithNetworkTopology verifies that a DRA Pod is bound on the
+// HyperNode chosen by allocate even when a later HyperNode trial ran after it.
+func TestAllocateDRAWithNetworkTopology(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+
+	options.ServerOpts = &options.ServerOption{
+		MinNodesToFind:             100,
+		MinPercentageOfNodesToFind: 5,
+		PercentageOfNodesToFind:    100,
+	}
+
+	trueValue := true
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+		{
+			Name:                gang.PluginName,
+			EnabledJobOrder:     &trueValue,
+			EnabledJobReady:     &trueValue,
+			EnabledJobPipelined: &trueValue,
+			EnabledJobStarving:  &trueValue,
+			EnabledSubJobReady:  &trueValue,
+			EnabledSubJobOrder:  &trueValue,
+		},
+		{Name: predicates.PluginName, EnabledPredicate: &trueValue},
+		{Name: networktopologyaware.PluginName, EnabledHyperNodeGradient: &trueValue},
+	}}}
+
+	const driver = "gpu.example.com"
+	claim := func(name string) *resourcev1.ResourceClaim {
+		c := util.BuildResourceClaim("c1", name,
+			[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", driver, nil, nil, nil)}, nil, nil)
+		c.UID = types.UID(name)
+		return c
+	}
+	slice := func(node string) *resourcev1.ResourceSlice {
+		return util.BuildResourceSlice(node+"-slice", driver, node,
+			resourcev1.ResourcePool{Name: node, Generation: 1, ResourceSliceCount: 1},
+			[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)})
+	}
+	pod := func(name, claimName, rack string) *v1.Pod {
+		return util.BuildPodWithResourceClaim("c1", name, "", v1.PodPending, api.BuildResourceList("1", "1G"), "pg1",
+			map[string]string{"volcano.sh/task-spec": name}, map[string]string{"rack": rack},
+			[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}},
+			[]v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To(claimName)}})
+	}
+	node := func(name, rack string) *v1.Node {
+		return util.BuildNode(name, api.BuildResourceList("4", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}),
+			map[string]string{"rack": rack})
+	}
+	jobTopology := func() *schedulingv1.PodGroup {
+		return util.BuildPodGroupWithNetWorkTopologies("pg1", "c1", "", "q1", 1, nil, schedulingv1.PodGroupInqueue, "hard", 1)
+	}
+
+	tests := []struct {
+		name      string
+		podGroup  *schedulingv1.PodGroup
+		pods      []*v1.Pod
+		claims    []*resourcev1.ResourceClaim
+		wantBinds map[string]string
+		wantPools map[string]string
+	}{
+		{
+			name:      "job topology replays the first HyperNode",
+			podGroup:  jobTopology(),
+			pods:      []*v1.Pod{pod("p1", "claim1", "s0")},
+			claims:    []*resourcev1.ResourceClaim{claim("claim1")},
+			wantBinds: map[string]string{"c1/p1": "n1"},
+			wantPools: map[string]string{"claim1": "n1"},
+		},
+		{
+			name:      "job topology replays the last HyperNode",
+			podGroup:  jobTopology(),
+			pods:      []*v1.Pod{pod("p1", "claim1", "s1")},
+			claims:    []*resourcev1.ResourceClaim{claim("claim1")},
+			wantBinds: map[string]string{"c1/p1": "n2"},
+			wantPools: map[string]string{"claim1": "n2"},
+		},
+		{
+			// Neither rack fits the whole job, so the job lands on s2 and each
+			// partition tries s0 then s1. p1's partition replays s0.
+			name: "partition topology replays the first HyperNode",
+			podGroup: util.BuildPodGroupWithSubGroupPolicy("pg1", "c1", "", "q1", 2, nil, schedulingv1.PodGroupInqueue, "hard", 2,
+				[]schedulingv1.SubGroupPolicySpec{util.BuildSubGroupPolicy("task1", []string{"volcano.sh/task-spec"}, "hard", 1)}),
+			pods:      []*v1.Pod{pod("p1", "claim1", "s0"), pod("p2", "claim2", "s1")},
+			claims:    []*resourcev1.ResourceClaim{claim("claim1"), claim("claim2")},
+			wantBinds: map[string]string{"c1/p1": "n1", "c1/p2": "n2"},
+			wantPools: map[string]string{"claim1": "n1", "claim2": "n2"},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			test := uthelper.TestCommonStruct{
+				Name: tc.name,
+				Plugins: map[string]framework.PluginBuilder{
+					gang.PluginName:                 gang.New,
+					predicates.PluginName:           predicates.New,
+					networktopologyaware.PluginName: networktopologyaware.New,
+				},
+				PodGroups:      []*schedulingv1.PodGroup{tc.podGroup},
+				Pods:           tc.pods,
+				ResourceClaims: tc.claims,
+				ResourceSlices: []*resourcev1.ResourceSlice{slice("n1"), slice("n2")},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass(driver, []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				Queues:              []*schedulingv1.Queue{util.BuildQueue("q1", 1, nil)},
+				Nodes:               []*v1.Node{node("n1", "s0"), node("n2", "s1")},
+				HyperNodesSetByTier: map[int]sets.Set[string]{1: sets.New("s0", "s1"), 2: sets.New("s2")},
+				HyperNodesMap: map[string]*api.HyperNodeInfo{
+					"s0": api.NewHyperNodeInfo(api.BuildHyperNode("s0", 1, []api.MemberConfig{{Name: "n1", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"}})),
+					"s1": api.NewHyperNodeInfo(api.BuildHyperNode("s1", 1, []api.MemberConfig{{Name: "n2", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"}})),
+					"s2": api.NewHyperNodeInfo(api.BuildHyperNode("s2", 2, []api.MemberConfig{
+						{Name: "s0", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+						{Name: "s1", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+					})),
+				},
+				HyperNodes: map[string]sets.Set[string]{
+					"s0": sets.New("n1"),
+					"s1": sets.New("n2"),
+					"s2": sets.New("n1", "n2"),
+				},
+				ExpectBindMap:        tc.wantBinds,
+				ExpectBindsNum:       len(tc.wantBinds),
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Binding: len(tc.wantBinds)}},
+			}
+			ssn := test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckAll(i); err != nil {
+				t.Fatal(err)
+			}
+
+			for claimName, pool := range tc.wantPools {
+				got, err := ssn.KubeClient().ResourceV1().ResourceClaims("c1").Get(context.Background(), claimName, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Status.Allocation == nil || len(got.Status.Allocation.Devices.Results) != 1 {
+					t.Fatalf("claim %s allocation = %v, want one device from pool %s", claimName, got.Status.Allocation, pool)
+				}
+				if gotPool := got.Status.Allocation.Devices.Results[0].Pool; gotPool != pool {
+					t.Errorf("claim %s pool = %s, want %s", claimName, gotPool, pool)
+				}
+			}
+		})
+	}
+}
+
 func lessFn(a, b interface{}) bool {
 	return a.(int) < b.(int)
 }

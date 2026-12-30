@@ -23,6 +23,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
@@ -75,5 +76,67 @@ func TestRecoverOperations_PipelinePreservesEvictionFlag(t *testing.T) {
 	recoveredTask := ssn.Jobs[jobID].TaskStatusIndex[api.Pipelined][task.UID]
 	if assert.NotNil(t, recoveredTask) {
 		assert.True(t, recoveredTask.EvictionOccurred)
+	}
+}
+
+func TestRecoverOperations_RestoresCycleState(t *testing.T) {
+	tests := []struct {
+		name  string
+		place func(stmt *Statement, task *api.TaskInfo, node *api.NodeInfo) error
+	}{
+		{
+			name: "allocate",
+			place: func(stmt *Statement, task *api.TaskInfo, node *api.NodeInfo) error {
+				return stmt.Allocate(task, node)
+			},
+		},
+		{
+			name: "pipeline",
+			place: func(stmt *Statement, task *api.TaskInfo, node *api.NodeInfo) error {
+				return stmt.Pipeline(task, node.Name, false)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ssn, _, task, node := newTestSession(t)
+			var reserveState *k8sframework.CycleState
+			ssn.AddEventHandler(&EventHandler{
+				AllocateFunc: func(event *Event) {
+					reserveState = ssn.GetCycleState(event.Task.UID)
+				},
+			})
+
+			firstState := ssn.GetCycleState(task.UID)
+			assert.NoError(t, ssn.PrePredicateFn(task))
+			assert.Same(t, firstState, ssn.GetCycleState(task.UID))
+
+			trial := NewStatement(ssn)
+			assert.NoError(t, tt.place(trial, task, node))
+			plan := SaveOperations(trial)
+			trial.Discard()
+
+			assert.NoError(t, ssn.PrePredicateFn(task))
+			assert.NotSame(t, firstState, ssn.GetCycleState(task.UID))
+
+			// A saved plan has no session. Re-saving it must keep the original CycleState.
+			plan = SaveOperations(plan)
+
+			recovered := NewStatement(ssn)
+			assert.NoError(t, recovered.RecoverOperations(plan))
+			assert.Same(t, firstState, reserveState)
+
+			// A nested trial saves the recovered placement again.
+			outer := SaveOperations(recovered)
+			recovered.Discard()
+			assert.NoError(t, ssn.PrePredicateFn(task))
+			assert.NotSame(t, firstState, ssn.GetCycleState(task.UID))
+
+			final := NewStatement(ssn)
+			assert.NoError(t, final.RecoverOperations(outer))
+			assert.Same(t, firstState, reserveState)
+			final.Discard()
+		})
 	}
 }

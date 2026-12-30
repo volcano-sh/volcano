@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/volcano/pkg/controllers/job/helpers"
@@ -987,6 +988,12 @@ func (ssn *Session) SimulateAddTaskFn(ctx context.Context, state fwk.CycleState,
 
 // PrePredicateFn invoke predicate function of the plugins
 func (ssn *Session) PrePredicateFn(task *api.TaskInfo) error {
+	// A saved placement may still need this state, so give the new trial its own.
+	if state, ok := ssn.cycleStatesMap.Load(task.UID); ok {
+		if _, retained := ssn.retainedCycleStates.Load(state); retained {
+			ssn.cycleStatesMap.Store(task.UID, k8sframework.NewCycleState())
+		}
+	}
 	for _, tier := range ssn.Tiers {
 		for _, plugin := range tier.Plugins {
 			// we use same option as predicates for they are
