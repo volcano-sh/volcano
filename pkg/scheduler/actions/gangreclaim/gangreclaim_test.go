@@ -121,9 +121,12 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	reclaimerJob := api.NewJobInfo(reclaimerJobID, reclaimer)
 	reclaimerJob.Queue = "q1"
 
-	victim := testTask(victimJobID, "victim", nodeName, api.Running, 10, 1000)
-	allocated := testTask(victimJobID, "allocated", nodeName, api.Allocated, 10, 1000)
-	victimJob := api.NewJobInfo(victimJobID, victim, allocated)
+	// Reverse UID order to ensure status breaks priority ties.
+	running := testTask(victimJobID, "a-running", nodeName, api.Running, 10, 1000)
+	bound := testTask(victimJobID, "b-bound", nodeName, api.Bound, 10, 1000)
+	binding := testTask(victimJobID, "binding", nodeName, api.Binding, 10, 1000)
+	allocated := testTask(victimJobID, "c-allocated", nodeName, api.Allocated, 10, 1000)
+	victimJob := api.NewJobInfo(victimJobID, running, bound, binding, allocated)
 	victimJob.Queue = "q2"
 	victimJob.Preemptable = true
 
@@ -161,7 +164,9 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 		Name: nodeName,
 		Tasks: map[api.TaskID]*api.TaskInfo{
 			api.PodKey(allocated.Pod):            allocated,
-			api.PodKey(victim.Pod):               victim,
+			api.PodKey(bound.Pod):                bound,
+			api.PodKey(binding.Pod):              binding,
+			api.PodKey(running.Pod):              running,
 			api.PodKey(nonReclaimableVictim.Pod): nonReclaimableVictim,
 		},
 	}
@@ -178,7 +183,7 @@ func TestSelectDomainVictims_ReclaimableCrossQueueOnly(t *testing.T) {
 	for _, task := range victims {
 		ids = append(ids, task.UID)
 	}
-	assert.Equal(t, []api.TaskID{allocated.UID, victim.UID}, ids)
+	assert.Equal(t, []api.TaskID{allocated.UID, bound.UID, running.UID}, ids)
 }
 
 func TestSelectDomainVictims_RespectVictimJobPreemptable(t *testing.T) {
