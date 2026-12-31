@@ -17,6 +17,7 @@ limitations under the License.
 package binpack
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -45,6 +46,8 @@ const (
 	BinpackResources = "binpack.resources"
 	// BinpackResourcesPrefix is the key prefix for additional resource key name
 	BinpackResourcesPrefix = BinpackResources + "."
+	// BinpackTaskOrderResource is the resource whose larger requests are ordered first.
+	BinpackTaskOrderResource = "binpack.taskOrder.resource"
 
 	resourceFmt = "%s[%d]"
 )
@@ -81,14 +84,17 @@ func (w *priorityWeight) String() string {
 }
 
 type binpackPlugin struct {
-	// Arguments given for the plugin
-	weight priorityWeight
+	weight            priorityWeight
+	taskOrderResource v1.ResourceName
 }
 
-// New function returns prioritizePlugin object
-func New(aruguments framework.Arguments) framework.Plugin {
-	weight := calculateWeight(aruguments)
-	return &binpackPlugin{weight: weight}
+// New creates a binpack plugin.
+func New(arguments framework.Arguments) framework.Plugin {
+	taskOrderResource, _ := arguments[BinpackTaskOrderResource].(string)
+	return &binpackPlugin{
+		weight:            calculateWeight(arguments),
+		taskOrderResource: v1.ResourceName(strings.TrimSpace(taskOrderResource)),
+	}
 }
 
 func calculateWeight(args framework.Arguments) priorityWeight {
@@ -166,6 +172,14 @@ func (bp *binpackPlugin) OnSessionOpen(ssn *framework.Session) {
 	defer func() {
 		klog.V(5).Infof("Leaving binpack plugin. %s ...", bp.weight.String())
 	}()
+	if name := bp.taskOrderResource; name != "" {
+		ssn.AddTaskOrderFn(bp.Name(), func(l, r interface{}) int {
+			// Compare peak requests, including init containers, as allocation does.
+			left := l.(*api.TaskInfo).InitResreq.Get(name)
+			right := r.(*api.TaskInfo).InitResreq.Get(name)
+			return cmp.Compare(right, left)
+		})
+	}
 	if klog.V(4).Enabled() {
 		notFoundResource := []string{}
 		for resource := range bp.weight.BinPackingResources {
