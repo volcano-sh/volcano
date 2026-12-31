@@ -29,7 +29,7 @@ type abortingState struct {
 func (ps *abortingState) Execute(action Action) error {
 	switch action.Action {
 	case v1alpha1.ResumeJobAction:
-		return KillJob(ps.job, PodRetainPhaseSoft, func(status *vcbatch.JobStatus) bool {
+		return KillJob(ps.job, PodRetainPhaseNone, func(status *vcbatch.JobStatus) bool {
 			status.State.Phase = vcbatch.Restarting
 			status.RetryCount++
 			return true
