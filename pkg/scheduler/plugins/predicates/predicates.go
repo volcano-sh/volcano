@@ -273,28 +273,33 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			// run unReserve plugins
 			pp.runUnReservePlugins(ssn, event)
 
-			for _, val := range api.RegisteredDevices {
-				if devices, ok := nodeInfo.Others[val].(api.Devices); ok {
-					if api.IsNilDevice(devices) {
-						continue
-					}
-					if !devices.HasDeviceRequest(pod) {
-						continue
-					}
-
-					// deallocate pod gpu id
-					reservation, err := devices.Release(ssn.KubeClient(), pod)
-					if err != nil {
-						klog.Errorf("Device %s release failed for pod %s/%s, err:%s", val, pod.Namespace, pod.Name, err.Error())
-						return
-					}
-					if reservation != nil {
-						if keys := reservation.AnnotationKeys(); len(keys) > 0 {
-							event.Task.DeletePodAnnotations(keys...)
+			// Eviction already released the task's device ledger in NodeInfo.UpdateTask.
+			// Calling devices.Release again would double-release backends like MindCluster
+			// vNPU and strip scheduler-owned annotations from bound victims on rollback.
+			if !event.Evict {
+				for _, val := range api.RegisteredDevices {
+					if devices, ok := nodeInfo.Others[val].(api.Devices); ok {
+						if api.IsNilDevice(devices) {
+							continue
 						}
+						if !devices.HasDeviceRequest(pod) {
+							continue
+						}
+
+						// deallocate pod gpu id
+						reservation, err := devices.Release(ssn.KubeClient(), pod)
+						if err != nil {
+							klog.Errorf("Device %s release failed for pod %s/%s, err:%s", val, pod.Namespace, pod.Name, err.Error())
+							return
+						}
+						if reservation != nil {
+							if keys := reservation.AnnotationKeys(); len(keys) > 0 {
+								event.Task.DeletePodAnnotations(keys...)
+							}
+						}
+					} else {
+						klog.Warningf("Devices %s assertion conversion failed, skip", val)
 					}
-				} else {
-					klog.Warningf("Devices %s assertion conversion failed, skip", val)
 				}
 			}
 

@@ -18,6 +18,7 @@ package predicates
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -61,10 +62,14 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/actions/preempt"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/api/devices"
+	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/mindcluster/ascend310p/vnpu"
+	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/gpushare"
+	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/vgpu"
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/plugins/deviceshare/devices/ascend/310p/vnpu"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
 	"volcano.sh/volcano/pkg/scheduler/plugins/priority"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
@@ -1758,6 +1763,24 @@ func TestOnAllocateRestoresEvictedTask(t *testing.T) {
 	}
 }
 
+func newGPUSharingPod(name, group, memory string) *apiv1.Pod {
+	pod := util.BuildPod("ns1", name, "node1", apiv1.PodRunning, api.BuildResourceList("1", "1Gi"), group, nil, nil)
+	pod.Spec.Containers[0].Resources.Limits = apiv1.ResourceList{
+		gpushare.VolcanoGPUResource: resource.MustParse(memory),
+	}
+	pod.Annotations[gpushare.GPUIndex] = "1"
+	pod.Annotations[gpushare.PredicateTime] = "1700000000"
+	return pod
+}
+
+func newGPUSharingNode() *apiv1.Node {
+	return util.BuildNode("node1", api.BuildResourceList("8", "8Gi", []api.ScalarResource{
+		{Name: "pods", Value: "10"},
+		{Name: gpushare.VolcanoGPUResource, Value: "16000"},
+		{Name: gpushare.VolcanoGPUNumber, Value: "2"},
+	}...), map[string]string{apiv1.LabelHostname: "node1"})
+}
+
 // TestDiscardRestoresEvictedTaskDeviceState drives eviction and rollback through a
 // scheduler session, so the predicates handler runs in the order the scheduler uses.
 // Statement.Evict removes the victim from the predicates node info, and Discard
@@ -1766,21 +1789,18 @@ func TestOnAllocateRestoresEvictedTask(t *testing.T) {
 // resource accounting restored and still on the GPU its annotation names.
 func TestDiscardRestoresEvictedTaskDeviceState(t *testing.T) {
 	origFlags := devices.GetDeviceFlags()
+	origRegistered := append([]string(nil), api.RegisteredDevices...)
 	flags := origFlags
 	flags.GPUSharingEnable = true
 	devices.SetDeviceFlags(flags)
-	t.Cleanup(func() { devices.SetDeviceFlags(origFlags) })
+	t.Cleanup(func() {
+		devices.SetDeviceFlags(origFlags)
+		api.RegisteredDevices = origRegistered
+	})
 	api.RegisterDevice(gpushare.DeviceName)
 
-	gpuResource := apiv1.ResourceName(gpushare.VolcanoGPUResource)
-	node := util.BuildNode("node1", api.BuildResourceList("8", "8Gi", []api.ScalarResource{
-		{Name: "pods", Value: "10"},
-		{Name: gpushare.VolcanoGPUResource, Value: "16000"},
-		{Name: gpushare.VolcanoGPUNumber, Value: "2"},
-	}...), map[string]string{})
-	victim := util.BuildPod("ns1", "victim", "node1", apiv1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
-	victim.Spec.Containers[0].Resources.Limits = apiv1.ResourceList{gpuResource: resource.MustParse("4000")}
-	victim.Annotations[gpushare.GPUIndex] = "1"
+	node := newGPUSharingNode()
+	victim := newGPUSharingPod("victim", "pg1", "4000")
 
 	var pp *PredicatesPlugin
 	test := uthelper.TestCommonStruct{
@@ -1820,30 +1840,330 @@ func TestDiscardRestoresEvictedTaskDeviceState(t *testing.T) {
 		return len(info.GetPods())
 	}
 	assert.Equal(t, 1, predicatesPodCount(), "the session starts with the victim in the predicates node info")
+	nodeInfo := ssn.Nodes[node.Name]
+	gpus, ok := nodeInfo.Others[gpushare.DeviceName].(*gpushare.GPUDevices)
+	require.True(t, ok)
+	require.Contains(t, gpus.Device[1].PodMap, string(victim.UID))
 
 	stmt := ssn.Statement()
 	stmt.Evict(task, "test-reclaim")
 	assert.Zero(t, predicatesPodCount(), "eviction removes the victim from the predicates node info")
+	assert.NotContains(t, gpus.Device[1].PodMap, string(victim.UID))
+	assert.Equal(t, "1", task.PodAnnotations[gpushare.GPUIndex], "eviction keeps scheduler-owned gpu-index annotation")
+	assert.Equal(t, "1700000000", task.PodAnnotations[gpushare.PredicateTime], "eviction keeps scheduler-owned predicate-time annotation")
 
 	stmt.Discard()
 	assert.Equal(t, 1, predicatesPodCount(), "discard restores exactly one entry for the victim")
 
-	nodeInfo := ssn.Nodes[node.Name]
 	assert.True(t, nodeInfo.Used.Equal(task.Resreq, api.Zero), "used = %s, want %s", nodeInfo.Used, task.Resreq)
 	assert.True(t, nodeInfo.Releasing.IsEmpty(), "releasing = %s, want empty", nodeInfo.Releasing)
 
-	devices, ok := nodeInfo.Others[gpushare.DeviceName].(*gpushare.GPUDevices)
-	if !assert.True(t, ok, "expected gpushare devices on the node info, got %T", nodeInfo.Others[gpushare.DeviceName]) {
-		return
-	}
-	holders := make([]int, 0, len(devices.Device))
-	for id, device := range devices.Device {
+	holders := make([]int, 0, len(gpus.Device))
+	for id, device := range gpus.Device {
 		if _, found := device.PodMap[string(victim.UID)]; found {
 			holders = append(holders, id)
 		}
 	}
 	assert.Equal(t, []int{1}, holders, "a restored victim keeps the device its annotation names")
 	assert.Equal(t, "1", task.Pod.Annotations[gpushare.GPUIndex], "a restored victim is not reassigned to another device")
+	assert.Equal(t, "1", task.PodAnnotations[gpushare.GPUIndex], "a restored victim keeps scheduler-owned gpu-index annotation")
+	assert.Equal(t, "1700000000", task.PodAnnotations[gpushare.PredicateTime], "a restored victim keeps scheduler-owned predicate-time annotation")
+}
+
+func TestSuccessfulEvictionPreservesSharedGPU(t *testing.T) {
+	origFlags := devices.GetDeviceFlags()
+	origRegistered := api.RegisteredDevices
+	t.Cleanup(func() {
+		devices.SetDeviceFlags(origFlags)
+		api.RegisteredDevices = origRegistered
+	})
+	devices.SetDeviceFlags(devices.DeviceFlags{GPUSharingEnable: true})
+	api.RegisteredDevices = []string{gpushare.DeviceName}
+
+	for _, tc := range []struct {
+		name   string
+		direct bool
+	}{
+		{name: "commit statement"},
+		{name: "direct eviction", direct: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newGPUSharingNode()
+			victim := newGPUSharingPod("victim", "pg1", "4000")
+			victim.Spec.Affinity = getWorkerAffinity()
+			survivor := newGPUSharingPod("survivor", "pg2", "2000")
+
+			evictor := util.NewFakeEvictor(1)
+			sc := cache.NewCustomMockSchedulerCache("test-scheduler", nil, evictor, &util.FakeStatusUpdater{}, nil, nil)
+			t.Cleanup(func() { cache.ShutdownMockSchedulerCache(sc) })
+			require.NoError(t, sc.AddOrUpdateNode(node))
+			sc.AddQueueV1beta1(util.BuildQueue("q1", 1, nil))
+			sc.AddPodGroupV1beta1(util.BuildPodGroup("pg1", "ns1", "q1", 1, nil, schedulingv1beta1.PodGroupRunning))
+			sc.AddPodGroupV1beta1(util.BuildPodGroup("pg2", "ns1", "q1", 1, nil, schedulingv1beta1.PodGroupRunning))
+			sc.AddPod(victim)
+			sc.AddPod(survivor)
+
+			pp := New(nil).(*PredicatesPlugin)
+			framework.RegisterPluginBuilder(PluginName, func(framework.Arguments) framework.Plugin { return pp })
+			t.Cleanup(framework.CleanupPluginBuilders)
+			enabled := true
+			tiers := []conf.Tier{{Plugins: []conf.PluginOption{{Name: PluginName, EnabledPredicate: &enabled}}}}
+			ssn := framework.OpenSession(sc, tiers, nil)
+			t.Cleanup(func() { framework.CloseSession(ssn) })
+			victimJob, survivorJob := ssn.Jobs["ns1/pg1"], ssn.Jobs["ns1/pg2"]
+			require.NotNil(t, victimJob)
+			require.NotNil(t, survivorJob)
+			task := victimJob.Tasks[api.TaskID(victim.UID)]
+			other := survivorJob.Tasks[api.TaskID(survivor.UID)]
+			require.NotNil(t, task)
+			require.NotNil(t, other)
+			require.Contains(t, pp.ReserveOrder, volumebinding.Name)
+			var calls []string
+			pp.ReservePlugins[volumebinding.Name] = &fakeReservePlugin{name: volumebinding.Name, calls: &calls}
+
+			sessionNode := ssn.Nodes[node.Name]
+			cacheNode := func() *api.NodeInfo { return sc.Snapshot().Nodes[node.Name] }
+			victimAnnotations := maps.Clone(victim.Annotations)
+			survivorAnnotations := maps.Clone(survivor.Annotations)
+			survivorLimits := survivor.Spec.Containers[0].Resources.Limits.DeepCopy()
+			checkGPU := func(n *api.NodeInfo, victimPresent bool) {
+				t.Helper()
+				require.NotNil(t, n)
+				gpus, ok := n.Others[gpushare.DeviceName].(*gpushare.GPUDevices)
+				require.True(t, ok)
+				holders := gpus.Device[1].PodMap
+				holder := holders[string(survivor.UID)]
+				require.NotNil(t, holder)
+				assert.Equal(t, survivorLimits, holder.Spec.Containers[0].Resources.Limits)
+				assert.Equal(t, survivorAnnotations, holder.Annotations)
+				assert.Empty(t, gpus.Device[0].PodMap)
+				if victimPresent {
+					assert.Len(t, holders, 2)
+					assert.Contains(t, holders, string(victim.UID))
+				} else {
+					assert.Len(t, holders, 1)
+					assert.NotContains(t, holders, string(victim.UID))
+				}
+			}
+			checkGPU(sessionNode, true)
+			checkGPU(cacheNode(), true)
+			used := task.Resreq.Clone().Add(other.Resreq)
+			idle := sessionNode.Idle.Clone()
+			antiAffinity, err := ssn.KubeSnapshot.NodeInfos().HavePodsWithRequiredAntiAffinityList()
+			require.NoError(t, err)
+			require.Len(t, antiAffinity, 1)
+
+			if tc.direct {
+				require.NoError(t, ssn.Evict(task, "shuffle"))
+			} else {
+				stmt := ssn.Statement()
+				stmt.Evict(task, "preempt")
+				checkGPU(sessionNode, false)
+				checkGPU(cacheNode(), true)
+				assert.Empty(t, evictor.Evicts())
+				stmt.Commit()
+			}
+			select {
+			case key := <-evictor.Channel:
+				assert.Equal(t, "ns1/victim", key)
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for eviction")
+			}
+			assert.Equal(t, []string{"ns1/victim"}, evictor.Evicts())
+			assert.Equal(t, []string{"unreserve-" + volumebinding.Name}, calls)
+			assert.Equal(t, victimAnnotations, task.PodAnnotations)
+			assert.Equal(t, survivorAnnotations, other.PodAnnotations)
+
+			// Releasing tasks retain their node resources until deletion, but their GPU share is free.
+			for _, n := range []*api.NodeInfo{sessionNode, cacheNode()} {
+				checkGPU(n, false)
+				require.Contains(t, n.Tasks, api.PodKey(victim))
+				require.Contains(t, n.Tasks, api.PodKey(survivor))
+				assert.Equal(t, api.Releasing, n.Tasks[api.PodKey(victim)].Status)
+				assert.Equal(t, api.Running, n.Tasks[api.PodKey(survivor)].Status)
+				assert.True(t, n.Used.Equal(used, api.Zero))
+				assert.True(t, n.Releasing.Equal(task.Resreq, api.Zero))
+				assert.True(t, n.Idle.Equal(idle, api.Zero))
+			}
+			info, err := ssn.KubeSnapshot.NodeInfos().Get(node.Name)
+			require.NoError(t, err)
+			require.Len(t, info.GetPods(), 1)
+			assert.Equal(t, survivor.UID, info.GetPods()[0].GetPod().UID)
+			antiAffinity, err = ssn.KubeSnapshot.NodeInfos().HavePodsWithRequiredAntiAffinityList()
+			require.NoError(t, err)
+			assert.Empty(t, antiAffinity)
+
+			// The fake evictor records the request. Deliver the subsequent informer deletion separately.
+			sc.DeletePod(victim)
+			after := cacheNode()
+			checkGPU(after, false)
+			assert.NotContains(t, after.Tasks, api.PodKey(victim))
+			require.Contains(t, after.Tasks, api.PodKey(survivor))
+			assert.Equal(t, api.Running, after.Tasks[api.PodKey(survivor)].Status)
+			assert.True(t, after.Releasing.IsEmpty())
+			assert.True(t, after.Used.Equal(other.Resreq, api.Zero))
+			assert.True(t, after.Idle.Equal(idle.Add(task.Resreq), api.Zero))
+		})
+	}
+}
+
+func TestEvictAndCancelDeviceLifecycle(t *testing.T) {
+	origFlags := devices.GetDeviceFlags()
+	origRegistered := append([]string(nil), api.RegisteredDevices...)
+	t.Cleanup(func() {
+		devices.SetDeviceFlags(origFlags)
+		api.RegisteredDevices = origRegistered
+	})
+
+	newSession := func(t *testing.T, node *apiv1.Node, pods []*apiv1.Pod, pgPhase schedulingv1beta1.PodGroupPhase) (*framework.Session, *uthelper.TestCommonStruct) {
+		t.Helper()
+		test := &uthelper.TestCommonStruct{
+			Name: "device-lifecycle",
+			Plugins: map[string]framework.PluginBuilder{
+				PluginName: New,
+			},
+			Pods:  pods,
+			Nodes: []*apiv1.Node{node},
+			PodGroups: []*schedulingv1beta1.PodGroup{
+				util.BuildPodGroup("pg1", "ns1", "q1", 1, nil, pgPhase),
+			},
+			Queues: []*schedulingv1beta1.Queue{util.BuildQueue("q1", 1, nil)},
+		}
+		enabled := true
+		ssn := test.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{{Name: PluginName, EnabledPredicate: &enabled}}}}, nil)
+		t.Cleanup(test.Close)
+		return ssn, test
+	}
+
+	t.Run("vgpu cancelled eviction with allocating bind-phase preserves annotations and accounting", func(t *testing.T) {
+		flags := devices.DeviceFlags{VGPUEnable: true}
+		devices.SetDeviceFlags(flags)
+		api.RegisteredDevices = []string{vgpu.DeviceName}
+
+		node := util.BuildNode("node1", api.BuildResourceList("8", "8Gi", []api.ScalarResource{
+			{Name: "pods", Value: "10"},
+			{Name: config.VolcanoVGPUNumber, Value: "10"},
+			{Name: config.VolcanoVGPUCores, Value: "100"},
+			{Name: config.VolcanoVGPUMemory, Value: "8000"},
+		}...), map[string]string{})
+		node.Annotations = map[string]string{
+			config.VolcanoVGPURegister: "GPU-aaaa,10,8000,NVIDIA,true,hami-core:",
+		}
+		victim := util.BuildPod("ns1", "victim", "node1", apiv1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
+		victim.Spec.Containers[0].Resources.Limits = apiv1.ResourceList{
+			apiv1.ResourceName(config.VolcanoVGPUNumber): resource.MustParse("1"),
+			apiv1.ResourceName(config.VolcanoVGPUMemory): resource.MustParse("2000"),
+			apiv1.ResourceName(config.VolcanoVGPUCores):  resource.MustParse("25"),
+		}
+		victim.Annotations[vgpu.AssignedNodeAnnotations] = "node1"
+		victim.Annotations[vgpu.AssignedIDsAnnotations] = "GPU-aaaa,NVIDIA,2000,25:;"
+		victim.Annotations[vgpu.DeviceBindPhase] = "allocating"
+
+		ssn, _ := newSession(t, node, []*apiv1.Pod{victim}, schedulingv1beta1.PodGroupRunning)
+		var task *api.TaskInfo
+		for _, job := range ssn.Jobs {
+			for _, running := range job.TaskStatusIndex[api.Running] {
+				task = running
+			}
+		}
+		require.NotNil(t, task)
+
+		vgpuDevs, ok := ssn.Nodes[node.Name].Others[vgpu.DeviceName].(*vgpu.GPUDevices)
+		require.True(t, ok)
+		dev := vgpuDevs.Device[0]
+		require.Equal(t, uint(1), dev.UsedNum)
+		require.Equal(t, uint(2000), dev.UsedMem)
+		require.Equal(t, uint(25), dev.UsedCore)
+		require.Contains(t, dev.PodMap, string(victim.UID))
+
+		stmt := ssn.Statement()
+		stmt.Evict(task, "test-evict")
+		assert.Equal(t, uint(0), dev.UsedNum)
+		assert.Zero(t, dev.UsedMem)
+		assert.Zero(t, dev.UsedCore)
+		assert.NotContains(t, dev.PodMap, string(victim.UID))
+		assert.Equal(t, "node1", task.PodAnnotations[vgpu.AssignedNodeAnnotations])
+		assert.Equal(t, "GPU-aaaa,NVIDIA,2000,25:;", task.PodAnnotations[vgpu.AssignedIDsAnnotations])
+		assert.Equal(t, "allocating", task.PodAnnotations[vgpu.DeviceBindPhase])
+
+		stmt.Discard()
+		assert.Equal(t, uint(1), dev.UsedNum)
+		assert.Equal(t, uint(2000), dev.UsedMem)
+		assert.Equal(t, uint(25), dev.UsedCore)
+		assert.Contains(t, dev.PodMap, string(victim.UID))
+		assert.Equal(t, "node1", task.PodAnnotations[vgpu.AssignedNodeAnnotations])
+		assert.Equal(t, "GPU-aaaa,NVIDIA,2000,25:;", task.PodAnnotations[vgpu.AssignedIDsAnnotations])
+		assert.Equal(t, "allocating", task.PodAnnotations[vgpu.DeviceBindPhase])
+	})
+
+	t.Run("mindcluster vnpu cancelled eviction does not double-subtract chip resources", func(t *testing.T) {
+		flags := devices.DeviceFlags{AscendMindClusterVNPUEnable: true}
+		devices.SetDeviceFlags(flags)
+		api.RegisteredDevices = []string{vnpu.DeviceName}
+
+		node := util.BuildNode("node1", api.BuildResourceList("8", "8Gi", []api.ScalarResource{
+			{Name: "pods", Value: "10"},
+			{Name: vnpu.AscendNPUCore, Value: "8"},
+		}...), map[string]string{
+			vnpu.Accelerator: "huawei-" + vnpu.Ascend310P,
+			vnpu.ServerType:  "Ascend310P-8",
+		})
+		victim := util.BuildPod("ns1", "victim", "node1", apiv1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", map[string]string{
+			"ring-controller.atlas": "ascend-310P",
+			vnpu.AscendVNPUDVPP:     vnpu.AscendDVPPEnabledOn,
+		}, nil)
+		victim.Spec.Containers[0].Resources.Requests[vnpu.AscendNPUCore] = resource.MustParse("4")
+		victim.Spec.Containers[0].Resources.Limits = apiv1.ResourceList{
+			vnpu.AscendNPUCore: resource.MustParse("4"),
+		}
+		const assignment = "0-" + vnpu.VNPUTempVir04C4cDVPP
+		victim.Annotations[vnpu.AscendNPUCore] = assignment
+		victim.Annotations[vnpu.PodPredicateTime] = "1700000000"
+
+		ssn, _ := newSession(t, node, []*apiv1.Pod{victim}, schedulingv1beta1.PodGroupRunning)
+		var task *api.TaskInfo
+		for _, job := range ssn.Jobs {
+			for _, running := range job.TaskStatusIndex[api.Running] {
+				task = running
+			}
+		}
+		require.NotNil(t, task)
+
+		npuDevs, ok := ssn.Nodes[node.Name].Others[vnpu.DeviceName].(*vnpu.NPUDevices)
+		require.True(t, ok)
+		// Supply the chip inventory normally reported by the MindCluster device plugin.
+		npuDevs.ChipKind = vnpu.Ascend310P
+		npuDevs.ServerType = node.Labels[vnpu.ServerType]
+		npuDevs.TotalChipNum = 1
+		npuDevs.AiCorePerChip = 8
+		npuDevs.TotalRes = vnpu.VResource{Aicore: 8, Aicpu: 7, DVPP: vnpu.AscendDVPPEnabledOff}
+		chip := vnpu310p.NewVChip(npuDevs, 0, npuDevs.TotalRes)
+		npuDevs.Chips[0] = chip
+		npuDevs.AddResource(task.Pod)
+		used := vnpu.VResource{Aicore: 4, Aicpu: 4, DVPP: vnpu.AscendDVPPEnabledOn}
+		free := vnpu.VResource{Aicore: 4, Aicpu: 3, DVPP: vnpu.AscendDVPPEnabledOff}
+		require.Equal(t, used, chip.UsedRes)
+		require.Equal(t, free, chip.FreeRes)
+		require.Equal(t, assignment, npuDevs.PodAllocation[victim.UID])
+		require.Contains(t, npuDevs.ConCache[vnpu.VNPUTempVir04C4cDVPP], victim.UID)
+
+		stmt := ssn.Statement()
+		stmt.Evict(task, "test-evict")
+		assert.Equal(t, vnpu.VResource{DVPP: vnpu.AscendDVPPEnabledOff}, chip.UsedRes)
+		assert.Equal(t, vnpu.VResource{Aicore: 8, Aicpu: 7, DVPP: vnpu.AscendDVPPEnabledOn}, chip.FreeRes)
+		assert.NotContains(t, npuDevs.PodAllocation, victim.UID)
+		assert.NotContains(t, npuDevs.ConCache[vnpu.VNPUTempVir04C4cDVPP], victim.UID)
+		assert.Equal(t, assignment, task.PodAnnotations[vnpu.AscendNPUCore])
+		assert.Equal(t, "1700000000", task.PodAnnotations[vnpu.PodPredicateTime])
+
+		stmt.Discard()
+		assert.Equal(t, used, chip.UsedRes)
+		assert.Equal(t, free, chip.FreeRes)
+		assert.Equal(t, assignment, npuDevs.PodAllocation[victim.UID])
+		assert.Contains(t, npuDevs.ConCache[vnpu.VNPUTempVir04C4cDVPP], victim.UID)
+		assert.Equal(t, assignment, task.PodAnnotations[vnpu.AscendNPUCore])
+		assert.Equal(t, "1700000000", task.PodAnnotations[vnpu.PodPredicateTime])
+	})
 }
 
 // TestDRAReservePipelined pipelines two tasks to a node whose two devices are
