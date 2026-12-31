@@ -5,12 +5,42 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/cache"
+	"volcano.sh/volcano/pkg/scheduler/util"
 )
+
+func TestSessionKubeSnapshot(t *testing.T) {
+	schedulerCache := cache.NewDefaultMockSchedulerCache("test-scheduler")
+	resources := api.BuildResourceList("4", "8Gi")
+	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n1", resources, nil)))
+
+	ssn := OpenSession(schedulerCache, nil, nil)
+	first := ssn.KubeSnapshot
+	nodeInfo := ssn.NodeMap["n1"]
+	CloseSession(ssn)
+
+	require.NotNil(t, first, "OpenSession should initialize the snapshot even without plugins")
+	got, err := first.Get("n1")
+	require.NoError(t, err)
+	assert.Same(t, nodeInfo, got)
+
+	require.NoError(t, schedulerCache.AddOrUpdateNode(util.BuildNode("n2", resources, nil)))
+	nextSession := OpenSession(schedulerCache, nil, nil)
+	defer CloseSession(nextSession)
+	nextSnapshot := nextSession.KubeSnapshot
+	require.NotNil(t, nextSnapshot)
+	assert.NotSame(t, first, nextSnapshot)
+	_, err = nextSnapshot.Get("n2")
+	assert.NoError(t, err)
+	_, err = first.Get("n2")
+	assert.Error(t, err)
+}
 
 func TestSession_adjustNetworkTopologySpec(t *testing.T) {
 	tests := []struct {
