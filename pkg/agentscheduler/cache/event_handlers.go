@@ -190,9 +190,17 @@ func (sc *SchedulerCache) UpdatePodInCache(oldObj, newObj interface{}) {
 	}
 }
 
+// deleteEventPod extracts the pod from a pod delete event.
+// client-go passes cache.DeletedFinalStateUnknown when a watch misses a delete,
+// and schedutil.As unwraps that wrapper only from its oldObj argument.
+func deleteEventPod(obj interface{}) (*v1.Pod, error) {
+	pod, _, err := schedutil.As[*v1.Pod](obj, nil)
+	return pod, err
+}
+
 // DeletePodFromCache delete pod from scheduler cache
 func (sc *SchedulerCache) DeletePodFromCache(obj interface{}) {
-	_, pod, err := schedutil.As[*v1.Pod](nil, obj)
+	pod, err := deleteEventPod(obj)
 	if err != nil {
 		klog.Errorf("Failed to convert objects to *v1.Pod: %v", err)
 		return
@@ -242,7 +250,7 @@ func (sc *SchedulerCache) UpdatePodInSchedulingQueue(oldObj, newObj interface{})
 }
 
 func (sc *SchedulerCache) DeletePodFromSchedulingQueue(obj interface{}) {
-	_, pod, err := schedutil.As[*v1.Pod](nil, obj)
+	pod, err := deleteEventPod(obj)
 	if err != nil {
 		klog.Errorf("Failed to convert objects to *v1.Pod: %v", err)
 		return
