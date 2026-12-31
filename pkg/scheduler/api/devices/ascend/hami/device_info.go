@@ -725,7 +725,12 @@ func (dev *AscendDevice) ResourceReqs(pod *v1.Pod) []devices.ContainerDeviceRequ
 		if req.Memreq > 0 && !isHAMiCoreMode(pod) {
 			m, _ := dev.trimMemory(int64(req.Memreq))
 			klog.V(5).Infof("raw mem %d, trimed mem %d", req.Memreq, m)
-			req.Memreq = int32(m)
+			// trimMemory returns 0 for a request above MemoryCapacity. Keep the
+			// raw value in that case so verifyReq and fit still see an oversized
+			// request instead of reading it back as "no memory requested".
+			if m > 0 {
+				req.Memreq = int32(m)
+			}
 		}
 	}
 	return reqs
@@ -794,6 +799,10 @@ func CalScore(schedulePolicy string, dev_usage *devices.DeviceUsage, dev_info *d
 
 func verifyReq(req devices.ContainerDeviceRequest, dev *AscendDevice) error {
 	trimMem, _ := dev.trimMemory(int64(req.Memreq))
+	if req.Memreq > 0 && trimMem == 0 {
+		klog.V(5).Infof("VNPU memory request is above the device memory capacity, req_memreq %d, memory_capacity %d", req.Memreq, dev.config.MemoryCapacity)
+		return errors.Errorf("vNPU memory request %d exceeds device memory capacity %d", req.Memreq, dev.config.MemoryCapacity)
+	}
 	if req.Nums > 1 {
 		if trimMem != dev.config.MemoryAllocatable {
 			klog.V(5).Infof("VNPU does not support using partial memory when specifying multiple devices, req_nums %d, req_memreq %d", req.Nums, req.Memreq)

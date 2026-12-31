@@ -34,9 +34,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -207,6 +209,21 @@ func PatchNodeAnnotations(node *v1.Node, annotations map[string]string) error {
 	return err
 }
 
+// deviceRequestValue converts a requested quantity into the int32 that
+// ContainerDeviceRequest carries. Quantities outside the int32 range saturate
+// at math.MaxInt32 and the result is never negative, so an oversized request
+// stays oversized and the per-device capacity checks keep rejecting it.
+func deviceRequestValue(quantity resource.Quantity) int32 {
+	value, ok := quantity.AsInt64()
+	if !ok || value > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if value < 0 {
+		return 0
+	}
+	return int32(value)
+}
+
 func ExtractResourceRequest(pod *v1.Pod, resourceType, countName, memoryName, percentageName, coreName string) []ContainerDeviceRequest {
 	resourceName := v1.ResourceName(countName)
 	resourceMem := v1.ResourceName(memoryName)
@@ -221,9 +238,9 @@ func ExtractResourceRequest(pod *v1.Pod, resourceType, countName, memoryName, pe
 			singledevice = true
 		}
 		if ok {
-			n := int64(1)
+			n := int32(1)
 			if !singledevice {
-				n, _ = v.AsInt64()
+				n = deviceRequestValue(v)
 			}
 			memnum := int32(0)
 			mem, ok := pod.Spec.Containers[i].Resources.Limits[resourceMem]
@@ -231,10 +248,7 @@ func ExtractResourceRequest(pod *v1.Pod, resourceType, countName, memoryName, pe
 				mem, ok = pod.Spec.Containers[i].Resources.Requests[resourceMem]
 			}
 			if ok {
-				memnums, ok := mem.AsInt64()
-				if ok {
-					memnum = int32(memnums)
-				}
+				memnum = deviceRequestValue(mem)
 			}
 			mempnum := int32(101)
 			if percentageName != "" {
@@ -244,10 +258,7 @@ func ExtractResourceRequest(pod *v1.Pod, resourceType, countName, memoryName, pe
 					mem, ok = pod.Spec.Containers[i].Resources.Requests[resourceMemPercentage]
 				}
 				if ok {
-					mempnums, ok := mem.AsInt64()
-					if ok {
-						mempnum = int32(mempnums)
-					}
+					mempnum = deviceRequestValue(mem)
 				}
 			}
 			if mempnum == 101 && memnum == 0 {
@@ -261,17 +272,14 @@ func ExtractResourceRequest(pod *v1.Pod, resourceType, countName, memoryName, pe
 					core, ok = pod.Spec.Containers[i].Resources.Requests[resourceCores]
 				}
 				if ok {
-					corenums, ok := core.AsInt64()
-					if ok {
-						corenum = int32(corenums)
-					}
+					corenum = deviceRequestValue(core)
 				}
 			}
 			counts = append(counts, ContainerDeviceRequest{
-				Nums:             int32(n),
+				Nums:             n,
 				Type:             resourceType,
 				Memreq:           memnum,
-				MemPercentagereq: int32(mempnum),
+				MemPercentagereq: mempnum,
 				Coresreq:         corenum,
 			})
 		}
