@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -59,21 +58,17 @@ func CreateJobTemplate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Split YAML data into individual documents.
-	yamlDocs := strings.Split(string(yamlData), "---")
+	yamlDocs, err := util.DecodeYAMLDocuments(yamlData)
+	if err != nil {
+		return err
+	}
 
 	jobTemplateClient := versioned.NewForConfigOrDie(config)
 	var errs []error
 	for _, doc := range yamlDocs {
-		// Skip empty documents or documents with only whitespace.
-		doc = strings.TrimSpace(doc)
-		if doc == "" {
-			continue
-		}
-
 		// Parse each YAML document into a JobTemplate object.
 		obj := &flowv1alpha1.JobTemplate{}
-		if err = yaml.Unmarshal([]byte(doc), obj); err != nil {
+		if err = yaml.Unmarshal(doc, obj); err != nil {
 			return err
 		}
 		// Set the namespace if it's not specified.

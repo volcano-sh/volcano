@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -72,17 +71,15 @@ func DeleteJobFlow(ctx context.Context) error {
 			return err
 		}
 
-		yamlDocs := strings.Split(string(yamlData), "---")
+		yamlDocs, err := util.DecodeYAMLDocuments(yamlData)
+		if err != nil {
+			return err
+		}
 
 		var errs []error
 		for _, doc := range yamlDocs {
-			doc = strings.TrimSpace(doc)
-			if doc == "" {
-				continue
-			}
-
 			jobFlow := &flowv1alpha1.JobFlow{}
-			if err := yaml.Unmarshal([]byte(doc), jobFlow); err != nil {
+			if err := yaml.Unmarshal(doc, jobFlow); err != nil {
 				return err
 			}
 
