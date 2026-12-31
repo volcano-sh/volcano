@@ -23,11 +23,13 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	yamldecoder "k8s.io/apimachinery/pkg/util/yaml"
 
 	flowv1alpha1 "volcano.sh/apis/pkg/apis/flow/v1alpha1"
 	"volcano.sh/volcano/pkg/cli/util"
@@ -299,6 +301,61 @@ Created JobTemplate: default/b`,
 			}
 			if gotOutput != testCase.ExpectedOutput {
 				t.Fatalf("test case: %s failed: got: %s, want: %s", testCase.name, gotOutput, testCase.ExpectedOutput)
+			}
+		})
+	}
+}
+
+func TestDescribeJobTemplateListDocuments(t *testing.T) {
+	tests := []struct {
+		name   string
+		format string
+		names  []string
+	}{
+		{name: "empty YAML list", format: "yaml"},
+		{name: "one YAML document", format: "yaml", names: []string{"first"}},
+		{name: "two YAML documents", format: "yaml", names: []string{"first", "second"}},
+		{name: "two JSON documents", format: "json", names: []string{"first", "second"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := make([]flowv1alpha1.JobTemplate, 0, len(tt.names))
+			for _, name := range tt.names {
+				items = append(items, flowv1alpha1.JobTemplate{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
+			}
+			server := util.CreateTestServer(&flowv1alpha1.JobTemplateList{Items: items})
+			defer server.Close()
+
+			describeJobTemplateFlags.Master = server.URL
+			describeJobTemplateFlags.Namespace = "default"
+			describeJobTemplateFlags.Name = ""
+			describeJobTemplateFlags.Format = tt.format
+
+			r, oldStdout := util.RedirectStdout()
+			defer r.Close()
+			err := DescribeJobTemplate(context.Background())
+			output := util.CaptureOutput(r, oldStdout)
+			if err != nil {
+				t.Fatalf("describe JobTemplates: %v", err)
+			}
+
+			decoder := yamldecoder.NewYAMLOrJSONDecoder(strings.NewReader(output), 4096)
+			var got []string
+			for {
+				var obj flowv1alpha1.JobTemplate
+				if err := decoder.Decode(&obj); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatalf("decode %s output: %v", tt.format, err)
+				}
+				if obj.APIVersion != flowv1alpha1.SchemeGroupVersion.String() || obj.Kind != "JobTemplate" {
+					t.Errorf("JobTemplate %q has type %q/%q", obj.Name, obj.APIVersion, obj.Kind)
+				}
+				got = append(got, obj.Name)
+			}
+			if !reflect.DeepEqual(got, tt.names) {
+				t.Errorf("decoded JobTemplates = %v, want %v", got, tt.names)
 			}
 		})
 	}

@@ -71,14 +71,22 @@ func DescribeJobTemplate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for i, jobTemplate := range jobTemplates.Items {
+		for i := range jobTemplates.Items {
+			jobTemplate := &jobTemplates.Items[i]
 			// Remove managedFields
 			jobTemplate.ManagedFields = nil
-			if err := PrintJobTemplateDetail(&jobTemplate, describeJobTemplateFlags.Format); err != nil {
+			if jobTemplate.APIVersion == "" || jobTemplate.Kind == "" {
+				jobTemplate.APIVersion = v1alpha1.SchemeGroupVersion.String()
+				jobTemplate.Kind = "JobTemplate"
+			}
+			if i > 0 && describeJobTemplateFlags.Format == "yaml" {
+				fmt.Print("---\n")
+			}
+			if err := PrintJobTemplateDetail(jobTemplate, describeJobTemplateFlags.Format); err != nil {
 				return err
 			}
-			// Print space if it's not the last element
-			if len(jobTemplates.Items) != 1 && i < len(jobTemplates.Items)-1 {
+			// Preserve the existing spacing for JSON output.
+			if describeJobTemplateFlags.Format == "json" && i < len(jobTemplates.Items)-1 {
 				fmt.Printf("\n\n")
 			}
 		}

@@ -71,14 +71,22 @@ func DescribeJobFlow(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for i, jobFlow := range jobFlows.Items {
+		for i := range jobFlows.Items {
+			jobFlow := &jobFlows.Items[i]
 			// Remove managedFields
 			jobFlow.ManagedFields = nil
-			if err := PrintJobFlowDetail(&jobFlow, describeJobFlowFlags.Format); err != nil {
+			if jobFlow.APIVersion == "" || jobFlow.Kind == "" {
+				jobFlow.APIVersion = v1alpha1.SchemeGroupVersion.String()
+				jobFlow.Kind = "JobFlow"
+			}
+			if i > 0 && describeJobFlowFlags.Format == "yaml" {
+				fmt.Print("---\n")
+			}
+			if err := PrintJobFlowDetail(jobFlow, describeJobFlowFlags.Format); err != nil {
 				return err
 			}
-			// Print space if it's not the last element
-			if len(jobFlows.Items) != 1 && i < len(jobFlows.Items)-1 {
+			// Preserve the existing spacing for JSON output.
+			if describeJobFlowFlags.Format == "json" && i < len(jobFlows.Items)-1 {
 				fmt.Printf("\n\n")
 			}
 		}
