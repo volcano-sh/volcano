@@ -2120,9 +2120,10 @@ func isPendingDRAResourceClaimError(err error) bool {
 func addDRAResource(dst map[string]*schedulingapi.DRAResource, deviceClass string, count int64, capacity map[string]resource.Quantity) {
 	if dst[deviceClass] == nil {
 		dst[deviceClass] = &schedulingapi.DRAResource{}
-		if len(capacity) > 0 {
-			dst[deviceClass].Capacity = make(map[string]resource.Quantity)
-		}
+	}
+	// An earlier request for the same class may have had no capacity.
+	if len(capacity) > 0 && dst[deviceClass].Capacity == nil {
+		dst[deviceClass].Capacity = make(map[string]resource.Quantity)
 	}
 	dst[deviceClass].Count = schedulingapi.SaturatingAdd(dst[deviceClass].Count, count)
 	for dim, reqQty := range capacity {

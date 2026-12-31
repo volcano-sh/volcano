@@ -224,6 +224,48 @@ func TestBuildTaskDRAResreq(t *testing.T) {
 			},
 		},
 		{
+			name: "Same DeviceClass without and then with capacity",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-mixed-capacity", Namespace: "default"},
+				Spec: v1.PodSpec{
+					ResourceClaims: []v1.PodResourceClaim{
+						{Name: "claim1", ResourceClaimName: pointerString("mixed-capacity")},
+					},
+				},
+			},
+			claims: []*resourcev1.ResourceClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "mixed-capacity", Namespace: "default"},
+					Spec: resourcev1.ResourceClaimSpec{
+						Devices: resourcev1.DeviceClaim{
+							Requests: []resourcev1.DeviceRequest{
+								{
+									Name:    "whole",
+									Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: "gpu.example.com", Count: 1},
+								},
+								{
+									Name: "shared",
+									Exactly: &resourcev1.ExactDeviceRequest{
+										DeviceClassName: "gpu.example.com",
+										Count:           1,
+										Capacity: &resourcev1.CapacityRequirements{
+											Requests: map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("2Gi")},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedResreq: map[string]*schedulingapi.DRAResource{
+				"gpu.example.com": {
+					Count:    2,
+					Capacity: map[string]resource.Quantity{"memory": *resource.NewQuantity(2*1024*1024*1024, resource.BinarySI)},
+				},
+			},
+		},
+		{
 			name: "Missing ResourceClaim returns error",
 			pod: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-missing", Namespace: "default"},
