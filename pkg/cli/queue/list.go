@@ -118,15 +118,16 @@ func ListQueue(ctx context.Context) error {
 
 // PrintQueues prints queue information.
 func PrintQueues(queues *v1beta1.QueueList, queueStats map[string]*podgroup.PodGroupStatistics, writer io.Writer) {
-	_, err := fmt.Fprintf(writer, "%-25s%-8s%-8s%-8s%-8s%-8s%-8s%-8s%-8s\n",
-		Name, Weight, State, Parent, Inqueue, Pending, Running, Unknown, Completed)
+	nameWidth, parentWidth := columnWidths(queues.Items...)
+	_, err := fmt.Fprintf(writer, "%-*s%-8s%-8s%-*s%-8s%-8s%-8s%-8s%-8s\n",
+		nameWidth, Name, Weight, State, parentWidth, Parent, Inqueue, Pending, Running, Unknown, Completed)
 	if err != nil {
 		fmt.Printf("Failed to print queue command result: %s.\n", err)
 	}
 
 	for _, queue := range queues.Items {
-		_, err = fmt.Fprintf(writer, "%-25s%-8d%-8s%-8s%-8d%-8d%-8d%-8d%-8d\n",
-			queue.Name, queue.Spec.Weight, queue.Status.State, queue.Spec.Parent,
+		_, err = fmt.Fprintf(writer, "%-*s%-8d%-8s%-*s%-8d%-8d%-8d%-8d%-8d\n",
+			nameWidth, queue.Name, queue.Spec.Weight, queue.Status.State, parentWidth, queue.Spec.Parent,
 			queueStats[queue.Name].Inqueue, queueStats[queue.Name].Pending,
 			queueStats[queue.Name].Running, queueStats[queue.Name].Unknown,
 			queueStats[queue.Name].Completed)
@@ -134,4 +135,15 @@ func PrintQueues(queues *v1beta1.QueueList, queueStats map[string]*podgroup.PodG
 			fmt.Printf("Failed to print queue command result: %s.\n", err)
 		}
 	}
+}
+
+// columnWidths widens the Name and Parent columns past their defaults when a
+// queue's name or parent would otherwise run into the next column.
+func columnWidths(queues ...v1beta1.Queue) (nameWidth, parentWidth int) {
+	nameWidth, parentWidth = 25, 8
+	for _, queue := range queues {
+		nameWidth = max(nameWidth, len(queue.Name)+1)
+		parentWidth = max(parentWidth, len(queue.Spec.Parent)+1)
+	}
+	return nameWidth, parentWidth
 }

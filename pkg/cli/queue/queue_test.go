@@ -239,6 +239,31 @@ func TestListQueue(t *testing.T) {
 test-queue               1       Open    root    1       2       3       4       5       
 `,
 		},
+		{
+			name: "Long name and parent widen their columns",
+			queues: &v1beta1.QueueList{
+				Items: []v1beta1.Queue{
+					{
+						ObjectMeta: v1.ObjectMeta{Name: "llm-finetune-a100-research"},
+						Spec:       v1beta1.QueueSpec{Weight: 2, Parent: "engineering"},
+						Status:     v1beta1.QueueStatus{State: v1beta1.QueueStateOpen},
+					},
+					{
+						ObjectMeta: v1.ObjectMeta{Name: "team-a"},
+						Spec:       v1beta1.QueueSpec{Weight: 1, Parent: "root"},
+						Status:     v1beta1.QueueStatus{State: v1beta1.QueueStateOpen},
+					},
+				},
+			},
+			queueStats: map[string]*podgroup.PodGroupStatistics{
+				"llm-finetune-a100-research": {},
+				"team-a":                     {},
+			},
+			expected: `Name                       Weight  State   Parent      Inqueue Pending Running Unknown Completed
+llm-finetune-a100-research 2       Open    engineering 0       0       0       0       0       
+team-a                     1       Open    root        0       0       0       0       0       
+`,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -250,6 +275,22 @@ test-queue               1       Open    root    1       2       3       4      
 				t.Errorf("expected %q, got %q", tc.expected, got)
 			}
 		})
+	}
+}
+
+func TestPrintQueueLongNameAndParent(t *testing.T) {
+	queue := &v1beta1.Queue{
+		ObjectMeta: v1.ObjectMeta{Name: "llm-finetune-a100-research"},
+		Spec:       v1beta1.QueueSpec{Weight: 2, Parent: "engineering"},
+		Status:     v1beta1.QueueStatus{State: v1beta1.QueueStateOpen},
+	}
+	var buf bytes.Buffer
+	PrintQueue(queue, &podgroup.PodGroupStatistics{Inqueue: 1}, &buf)
+	expected := `Name                       Weight  State   Parent      Inqueue Pending Running Unknown Completed
+llm-finetune-a100-research 2       Open    engineering 1       0       0       0       0       
+`
+	if got := buf.String(); got != expected {
+		t.Errorf("expected %q, got %q", expected, got)
 	}
 }
 
