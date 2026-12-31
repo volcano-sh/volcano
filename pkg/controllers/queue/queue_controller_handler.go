@@ -17,6 +17,8 @@ limitations under the License.
 package queue
 
 import (
+	"fmt"
+
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -161,19 +163,39 @@ func (c *queuecontroller) addCommand(obj interface{}) {
 	c.commandQueue.Add(cmd)
 }
 
-func (c *queuecontroller) getPodGroups(key string) []string {
-	c.pgMutex.RLock()
-	defer c.pgMutex.RUnlock()
+// reconcilePodGroups makes the PodGroup cache of a queue match the
+// PodGroups known to the informer, and returns the current PodGroup keys of
+// the queue.
+//
+// Deleting a queue drops its cache entry. If the queue is recreated under the
+// same name, no event is emitted for the PodGroups that kept running.
+func (c *queuecontroller) reconcilePodGroups(queueName string) ([]string, error) {
+	// Serialize the informer snapshot with PodGroup event handlers so that an
+	// older snapshot cannot overwrite a more recent event.
+	c.pgMutex.Lock()
+	defer c.pgMutex.Unlock()
 
-	if c.podGroups[key] == nil {
-		return nil
-	}
-	podGroups := make([]string, 0, len(c.podGroups[key]))
-	for pgKey := range c.podGroups[key] {
-		podGroups = append(podGroups, pgKey)
+	objs, err := c.pgInformer.Informer().GetIndexer().ByIndex(podGroupQueueIndex, queueName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list PodGroups of queue %s: %w", queueName, err)
 	}
 
-	return podGroups
+	current := make(map[string]struct{}, len(objs))
+	podGroups := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		key, err := cache.MetaNamespaceKeyFunc(obj)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get PodGroup key for queue %s: %w", queueName, err)
+		}
+		current[key] = struct{}{}
+		podGroups = append(podGroups, key)
+	}
+	if len(current) == 0 {
+		delete(c.podGroups, queueName)
+		return nil, nil
+	}
+	c.podGroups[queueName] = current
+	return podGroups, nil
 }
 
 func (c *queuecontroller) recordEventsForQueue(name, eventType, reason, message string) {
