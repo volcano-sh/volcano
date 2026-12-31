@@ -139,20 +139,24 @@ func (sji *SubJobInfo) addTask(ti *TaskInfo) {
 }
 
 func (sji *SubJobInfo) deleteTask(ti *TaskInfo) {
-	delete(sji.Tasks, ti.UID)
+	task, found := sji.Tasks[ti.UID]
+	if !found {
+		return
+	}
+	delete(sji.Tasks, task.UID)
 
-	if tasks, found := sji.TaskStatusIndex[ti.Status]; found {
-		delete(tasks, ti.UID)
+	if tasks, found := sji.TaskStatusIndex[task.Status]; found {
+		delete(tasks, task.UID)
 		if len(tasks) == 0 {
-			delete(sji.TaskStatusIndex, ti.Status)
+			delete(sji.TaskStatusIndex, task.Status)
 		}
 	}
 
-	if tasks, found := sji.taskPriorities[ti.Priority]; found {
-		delete(tasks, ti.UID)
+	if tasks, found := sji.taskPriorities[task.Priority]; found {
+		delete(tasks, task.UID)
 		if len(tasks) == 0 {
-			delete(sji.taskPriorities, ti.Priority)
-			if ti.Priority > sji.Priority {
+			delete(sji.taskPriorities, task.Priority)
+			if task.Priority > sji.Priority {
 				sji.Priority = sji.getTaskHighestPriority()
 			}
 		}
