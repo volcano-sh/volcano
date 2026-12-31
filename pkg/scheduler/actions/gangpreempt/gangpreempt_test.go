@@ -145,7 +145,6 @@ func TestExecute_MinimizesVictimBundles(t *testing.T) {
 	}
 }
 
-
 func TestPickDomainsFromGradients_MaxDomainsAndDedup(t *testing.T) {
 	gradients := [][]*api.HyperNodeInfo{
 		{
