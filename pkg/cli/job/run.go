@@ -55,7 +55,7 @@ func InitRunFlags(cmd *cobra.Command) {
 	util.InitFlags(cmd, &launchJobFlags.CommonFlags)
 
 	cmd.Flags().StringVarP(&launchJobFlags.Image, "image", "i", "busybox", "the container image of job")
-	cmd.Flags().StringVarP(&launchJobFlags.Namespace, "namespace", "n", "default", "the namespace of job")
+	cmd.Flags().StringVarP(&launchJobFlags.Namespace, "namespace", "n", "", "the namespace of job (default \"default\")")
 	cmd.Flags().StringVarP(&launchJobFlags.Name, "name", "N", "", "the name of job")
 	cmd.Flags().IntVarP(&launchJobFlags.MinAvailable, "min", "m", 1, "the minimal available tasks of job")
 	cmd.Flags().IntVarP(&launchJobFlags.Replicas, "replicas", "r", 1, "the total tasks of job")
@@ -94,12 +94,22 @@ func RunJob(ctx context.Context) error {
 		return err
 	}
 
+	fileNamespace := ""
+	if job != nil {
+		fileNamespace = job.Namespace
+	}
+	namespace, err := jobNamespace(fileNamespace, launchJobFlags.Namespace)
+	if err != nil {
+		return err
+	}
+
 	if job == nil {
 		job = constructLaunchJobFlagsJob(launchJobFlags, req, limit)
 	}
+	job.Namespace = namespace
 
 	jobClient := versioned.NewForConfigOrDie(config)
-	newJob, err := jobClient.BatchV1alpha1().Jobs(launchJobFlags.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	newJob, err := jobClient.BatchV1alpha1().Jobs(namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
 		return err
 	}
@@ -111,6 +121,21 @@ func RunJob(ctx context.Context) error {
 	fmt.Printf("run job %v successfully\n", newJob.Name)
 
 	return nil
+}
+
+// jobNamespace returns the namespace to create the job in. Like kubectl, it
+// uses the namespace from the file unless --namespace asks for a different one.
+func jobNamespace(fileNamespace, flagNamespace string) (string, error) {
+	switch {
+	case fileNamespace == "" && flagNamespace == "":
+		return "default", nil
+	case fileNamespace == "":
+		return flagNamespace, nil
+	case flagNamespace == "" || flagNamespace == fileNamespace:
+		return fileNamespace, nil
+	default:
+		return "", fmt.Errorf("the namespace %q in the file does not match --namespace %q", fileNamespace, flagNamespace)
+	}
 }
 
 func readFile(filename string) (*vcbatch.Job, error) {

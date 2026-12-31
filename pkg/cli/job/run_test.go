@@ -118,3 +118,29 @@ func TestInitRunFlags(t *testing.T) {
 	}
 
 }
+
+func TestJobNamespace(t *testing.T) {
+	testCases := []struct {
+		name          string
+		fileNamespace string
+		flagNamespace string
+		want          string
+		wantErr       bool
+	}{
+		{name: "nothing set", want: "default"},
+		{name: "only flag", flagNamespace: "team-b", want: "team-b"},
+		{name: "only file", fileNamespace: "team-a", want: "team-a"},
+		{name: "same in both", fileNamespace: "team-a", flagNamespace: "team-a", want: "team-a"},
+		{name: "different", fileNamespace: "team-a", flagNamespace: "team-b", wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		got, err := jobNamespace(tc.fileNamespace, tc.flagNamespace)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: expected error %v, got %v", tc.name, tc.wantErr, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: expected namespace %q, got %q", tc.name, tc.want, got)
+		}
+	}
+}
