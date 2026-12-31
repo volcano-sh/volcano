@@ -149,13 +149,13 @@ func (rp *rayPlugin) openHeadContainerPort(c *v1.Container, index int, pod *v1.P
 	hasDashboardPort := false
 	hasClientPort := false
 	for _, p := range c.Ports {
-		if p.ContainerPort == int32(rp.port) {
+		if p.ContainerPort == int32(rp.port) || p.Name == GcsPortName {
 			hasPort = true
 		}
-		if p.ContainerPort == int32(rp.dashboardPort) {
+		if p.ContainerPort == int32(rp.dashboardPort) || p.Name == DashboardPortName {
 			hasDashboardPort = true
 		}
-		if p.ContainerPort == int32(rp.clientPort) {
+		if p.ContainerPort == int32(rp.clientPort) || p.Name == ClientServerPortName {
 			hasClientPort = true
 		}
 
@@ -251,23 +251,25 @@ func (rp *rayPlugin) createServiceIfNotExist(job *batch.Job) error {
 					batch.JobNamespaceKey: job.Namespace,
 					batch.TaskSpecKey:     rp.headName,
 				},
+				// Use numeric target ports so user-defined container port names
+				// do not break Service routing.
 				Ports: []v1.ServicePort{
 					{
 						Name:       GcsPortName,
 						Port:       int32(rp.port),
-						TargetPort: intstr.FromString(GcsPortName),
+						TargetPort: intstr.FromInt(rp.port),
 						Protocol:   v1.ProtocolTCP,
 					},
 					{
 						Name:       DashboardPortName,
 						Port:       int32(rp.dashboardPort),
-						TargetPort: intstr.FromString(DashboardPortName),
+						TargetPort: intstr.FromInt(rp.dashboardPort),
 						Protocol:   v1.ProtocolTCP,
 					},
 					{
 						Name:       ClientServerPortName,
 						Port:       int32(rp.clientPort),
-						TargetPort: intstr.FromString(ClientServerPortName),
+						TargetPort: intstr.FromInt(rp.clientPort),
 						Protocol:   v1.ProtocolTCP,
 					},
 				},
