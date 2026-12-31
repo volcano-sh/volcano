@@ -811,6 +811,14 @@ func SelectVictimsOnNode(
 		return nil, api.AsStatus(fmt.Errorf("no preemption victims found for incoming pod"))
 	}
 
+	// If removing all potential victims still cannot make the queue allocatable
+	// for the preemptor (e.g. a peer pod on another node consumes queue capability),
+	// this node is not suitable for preemption.
+	if !ssn.SimulateAllocatableFn(ctx, state, currentQueue, preemptor) {
+		return nil, api.AsStatus(fmt.Errorf("queue %s is not allocatable for pod %s/%s after removing potential victims on node %s",
+			currentQueue.Name, preemptor.Namespace, preemptor.Name, nodeInfo.Name))
+	}
+
 	// If the new pod does not fit after removing all potential victim pods,
 	// we are almost done and this node is not suitable for preemption. The only
 	// condition that we could check is if the "pod" is failing to schedule due to
