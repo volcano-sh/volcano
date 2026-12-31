@@ -19,6 +19,7 @@ package cronjob
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -234,6 +235,15 @@ func inActiveListByName(cj *batchv1.CronJob, job *batchv1.Job) bool {
 	return false
 }
 func getJobName(cj *batchv1.CronJob, scheduleTime time.Time) string {
+	// @every accepts intervals shorter than a minute. Use a compact seconds
+	// suffix, prefixed to keep it distinct from legacy minute-based names.
+	if strings.HasPrefix(strings.TrimSpace(cj.Spec.Schedule), "@every") {
+		if schedule, err := cron.ParseStandard(cj.Spec.Schedule); err == nil {
+			if delay, ok := schedule.(cron.ConstantDelaySchedule); ok && delay.Delay < time.Minute {
+				return fmt.Sprintf("%s-s%s", cj.Name, strconv.FormatInt(scheduleTime.Unix(), 36))
+			}
+		}
+	}
 	return fmt.Sprintf("%s-%d", cj.Name, getTimeHashInMinutes(scheduleTime))
 }
 func copyLabels(template *batchv1.JobTemplateSpec) labels.Set {

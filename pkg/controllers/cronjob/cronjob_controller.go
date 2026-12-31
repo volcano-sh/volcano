@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -282,10 +283,26 @@ func (cc *cronjobcontroller) syncCronJob(cronJob *batchv1.CronJob, jobsByCronJob
 		return t, updateStatus, nil
 	}
 
-	// create a new job
-	job, err := cc.createJob(cronJob, *scheduledTime)
-	if err != nil {
-		return nil, updateStatus, err
+	// A Job from an earlier controller version may have a different name for
+	// this start if its creation succeeded but the CronJob status update did not.
+	var job *batchv1.Job
+	if delay, ok := sch.(cron.ConstantDelaySchedule); ok && delay.Delay < time.Minute {
+		for _, existing := range jobsByCronJob {
+			if !metav1.IsControlledBy(existing, cronJob) {
+				continue
+			}
+			start, err := time.Parse(time.RFC3339, existing.Annotations[batchv1.CronJobScheduledTimestampAnnotation])
+			if err == nil && start.Equal(*scheduledTime) {
+				job = existing
+				break
+			}
+		}
+	}
+	if job == nil {
+		job, err = cc.createJob(cronJob, *scheduledTime)
+		if err != nil {
+			return nil, updateStatus, err
+		}
 	}
 	if job == nil || inActiveList(cronJob, job.UID) {
 		t := nextScheduleTimeDuration(cronJob, now, sch)
