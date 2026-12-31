@@ -121,9 +121,9 @@ func TestMIGFactory_MixedProfilesOnOneGPU(t *testing.T) {
 	place := func(pod string, mem uint) (bool, string) {
 		t.Helper()
 		// The scheduler tries on a copy of the GPU and records the pod on bind;
-		// TryAddPod only reads the MIG usage.
-		probe := *gd
-		ok, dev := f.TryAddPod(&probe, mem, 0)
+		// the copy must not share the usage list with the live device.
+		probe := (&GPUDevices{Device: map[int]*GPUDevice{0: gd}}).DeepCopy().(*GPUDevices)
+		ok, dev := f.TryAddPod(probe.Device[0], mem, 0)
 		if !ok {
 			return false, ""
 		}

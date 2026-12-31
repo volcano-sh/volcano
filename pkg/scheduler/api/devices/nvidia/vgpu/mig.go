@@ -44,6 +44,15 @@ func (f MIGFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, string)
 	if !found {
 		return false, ""
 	}
+	// Record the selected instance as used so another container or pod
+	// allocated in this session cannot be offered the same MIG instance.
+	group, index, err := decodeMIGID(dev)
+	if err != nil {
+		klog.ErrorS(err, "Failed to decode selected MIG device", "device", dev)
+		return false, ""
+	}
+	addMigUsed(gd, group, index)
+
 	realMem := usedMem
 	if memoryFactor > 1 {
 		realMem = usedMem / memoryFactor
@@ -56,6 +65,31 @@ func (f MIGFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, string)
 	return true, dev
 }
 
+// RollbackTryAddPod undoes the usage recorded by TryAddPod when the pod's
+// allocation fails before it is committed.
+func (f MIGFactory) RollbackTryAddPod(gd *GPUDevice, _ uint, core uint, devID string) {
+	group, index, err := decodeMIGID(devID)
+	if err != nil {
+		klog.ErrorS(err, "Failed to decode MIG device to roll back", "device", devID)
+		return
+	}
+	if !migInstanceUsed(gd, group, index) {
+		return
+	}
+
+	usedMem := subMigUsed(gd, group, index)
+	realMem := usedMem
+	memoryFactor := getConfig().GPUMemoryFactor
+	if memoryFactor > 1 {
+		realMem = usedMem / memoryFactor
+	}
+	if gd.UsedNum > 0 {
+		gd.UsedNum--
+	}
+	gd.UsedMem = subUintFloorZero(gd.UsedMem, realMem)
+	gd.UsedCore = subUintFloorZero(gd.UsedCore, core)
+}
+
 func (f MIGFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, devID string) error {
 	group, index, err := decodeMIGID(devID)
 	if err != nil {
@@ -63,15 +97,12 @@ func (f MIGFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 		return err
 	}
 
-	_, ok := gd.PodMap[podUID]
-	if !ok {
-		gd.PodMap[podUID] = &GPUUsage{
-			UsedMem:  0,
-			UsedCore: 0,
-		}
-	} else {
+	// TryAddPod during Allocate, or an earlier AddPod for another container
+	// of this pod, already recorded this instance.
+	if migInstanceUsed(gd, group, index) {
 		return nil
 	}
+
 	usedMem := addMigUsed(gd, group, index)
 	realMem := usedMem
 	memoryFactor := getConfig().GPUMemoryFactor
@@ -79,14 +110,20 @@ func (f MIGFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 		realMem = usedMem / memoryFactor
 		klog.V(5).Infof("rawUsedMemory: %d, realUsedMemory: %d, memoryFactor: %d", usedMem, realMem, memoryFactor)
 	}
+
+	usage, ok := gd.PodMap[podUID]
+	if !ok {
+		usage = &GPUUsage{}
+		gd.PodMap[podUID] = usage
+	}
 	gd.UsedNum++
 	gd.UsedMem += realMem
 	gd.UsedCore += core
 
-	gd.PodMap[podUID].UsedMem += realMem
-	gd.PodMap[podUID].UsedCore += core
+	usage.UsedMem += realMem
+	usage.UsedCore += core
 
-	klog.V(4).Infoln("add Pod: ", podUID, realMem, gd.PodMap[podUID].UsedMem, gd.PodMap[podUID].UsedCore)
+	klog.V(4).Infoln("add Pod: ", podUID, realMem, usage.UsedMem, usage.UsedCore)
 	return nil
 }
 
@@ -96,9 +133,9 @@ func (f MIGFactory) SubPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 		return fmt.Errorf("Failed to sub pod: %v", err)
 	}
 
-	_, ok := gd.PodMap[podUID]
-	if !ok {
-		return fmt.Errorf("pod not exist in GPU pod map")
+	if !migInstanceUsed(gd, groupName, index) {
+		// The instance was already released, for example by a repeated event.
+		return nil
 	}
 
 	usedMem := subMigUsed(gd, groupName, index)
@@ -108,12 +145,20 @@ func (f MIGFactory) SubPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 		realMem = usedMem / memoryFactor
 		klog.V(5).Infof("rawUsedMemory: %d, realUsedMemory: %d, memoryFactor: %d", usedMem, realMem, memoryFactor)
 	}
-	gd.UsedNum--
-	gd.UsedMem -= realMem
-	gd.UsedCore -= core
+	if gd.UsedNum > 0 {
+		gd.UsedNum--
+	}
+	gd.UsedMem = subUintFloorZero(gd.UsedMem, realMem)
+	gd.UsedCore = subUintFloorZero(gd.UsedCore, core)
 
 	klog.V(4).Infoln("sub Pod: ", podUID, realMem)
-	delete(gd.PodMap, podUID)
+	if usage, ok := gd.PodMap[podUID]; ok {
+		usage.UsedMem = subUintFloorZero(usage.UsedMem, realMem)
+		usage.UsedCore = subUintFloorZero(usage.UsedCore, core)
+		if usage.UsedMem == 0 && usage.UsedCore == 0 {
+			delete(gd.PodMap, podUID)
+		}
+	}
 	return nil
 }
 
@@ -268,6 +313,33 @@ func decodeMIGID(id string) (group string, position int, err error) {
 	}
 
 	return group, position, nil
+}
+
+// migInstanceUsed reports whether the MIG instance at position in groupName is
+// already recorded in the device's usage list.
+func migInstanceUsed(gd *GPUDevice, groupName string, position int) bool {
+	for _, group := range gd.MigTemplate {
+		if group.Group != groupName {
+			continue
+		}
+		instanceIndex, resourceIndex := findPosition(group, position)
+		if instanceIndex < 0 || instanceIndex >= len(group.Instances) {
+			return false
+		}
+		name := group.Instances[instanceIndex].Name
+		for _, usage := range gd.MigUsage.UsageList {
+			if usage.Name != name {
+				continue
+			}
+			for _, used := range usage.UsedIndex {
+				if used == resourceIndex {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func addMigUsed(gd *GPUDevice, groupName string, position int) uint {

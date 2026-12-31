@@ -19,6 +19,9 @@ package vgpu
 type SharingFactory interface {
 	// TryAddPod try to add pod, not add the pod to the device pod map
 	TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, string)
+	// RollbackTryAddPod undoes the usage recorded by TryAddPod when the
+	// pod's allocation fails before it is committed.
+	RollbackTryAddPod(gd *GPUDevice, mem uint, core uint, devID string)
 	// AddPod truely add pod, add it to the device pod map
 	AddPod(gd *GPUDevice, mem uint, core uint, podUID string, devID string) error
 	// SubPod substract the pod and remove it from the device pod map
