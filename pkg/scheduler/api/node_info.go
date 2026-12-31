@@ -57,6 +57,10 @@ type NodeInfo struct {
 	// The state of node
 	State NodeState
 
+	// SelectorMismatch keeps a node visible for existing tasks while excluding
+	// it from new placements, even for pods that tolerate cordoned nodes.
+	SelectorMismatch bool
+
 	// The releasing resource on that node
 	Releasing *Resource
 	// The pipelined resource on that node
@@ -219,6 +223,7 @@ func (ni *NodeInfo) RefreshNumaSchedulerInfoByCrd() {
 // Clone used to clone nodeInfo Object
 func (ni *NodeInfo) Clone() *NodeInfo {
 	res := NewNodeInfo(ni.Node)
+	res.SelectorMismatch = ni.SelectorMismatch
 
 	for _, p := range ni.Tasks {
 		res.AddTask(p)

@@ -92,6 +92,10 @@ func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 			if err := node.AddTask(pi); err != nil {
 				return err
 			}
+			// A bound pod may arrive after its node was initially filtered out.
+			if node.Node == nil && len(sc.nodeSelectorLabels) != 0 && slices.Contains(sc.schedulerNames, pi.Pod.Spec.SchedulerName) {
+				sc.nodeQueue.Add(schedulercache.QueueObjectWrapper{Object: pi.NodeName})
+			}
 		} else {
 			klog.V(4).Infof("Pod <%v/%v> is in status %s.", pi.Namespace, pi.Name, pi.Status.String())
 		}
@@ -351,6 +355,11 @@ func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) error {
 			node := sc.Nodes[ti.NodeName]
 			if node != nil {
 				node.RemoveTask(ti)
+				// Pod updates delete and re-add the task under this lock. Reconcile
+				// through the worker so it sees the final state, including completion.
+				if node.SelectorMismatch && slices.Contains(sc.schedulerNames, ti.Pod.Spec.SchedulerName) {
+					sc.nodeQueue.Add(schedulercache.QueueObjectWrapper{Object: ti.NodeName})
+				}
 			}
 		}
 	}
@@ -594,13 +603,18 @@ func (sc *SchedulerCache) removeNodeImageStates(node string) {
 func (sc *SchedulerCache) AddOrUpdateNode(node *v1.Node) error {
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
+	sc.addOrUpdateNodeLocked(node, false)
+	return nil
+}
 
+func (sc *SchedulerCache) addOrUpdateNodeLocked(node *v1.Node, selectorMismatch bool) {
 	if sc.Nodes[node.Name] != nil {
 		sc.Nodes[node.Name].SetNode(node)
 		sc.removeNodeImageStates(node.Name)
 	} else {
 		sc.Nodes[node.Name] = schedulingapi.NewNodeInfo(node)
 	}
+	sc.Nodes[node.Name].SelectorMismatch = selectorMismatch
 	sc.addNodeImageStates(node, sc.Nodes[node.Name])
 
 	var nodeExisted bool
@@ -613,14 +627,9 @@ func (sc *SchedulerCache) AddOrUpdateNode(node *v1.Node) error {
 	if !nodeExisted {
 		sc.NodeList = append(sc.NodeList, node.Name)
 	}
-	return nil
 }
 
-// RemoveNode removes node info from cache
-func (sc *SchedulerCache) RemoveNode(nodeName string) error {
-	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
+func (sc *SchedulerCache) removeNodeFromListLocked(nodeName string) {
 	for i, name := range sc.NodeList {
 		if name == nodeName {
 			sc.NodeList = append(sc.NodeList[:i], sc.NodeList[i+1:]...)
@@ -628,8 +637,19 @@ func (sc *SchedulerCache) RemoveNode(nodeName string) error {
 		}
 	}
 	sc.removeNodeImageStates(nodeName)
+}
 
+// RemoveNode removes node info from cache
+func (sc *SchedulerCache) RemoveNode(nodeName string) error {
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+
+	sc.removeNodeFromListLocked(nodeName)
 	if _, ok := sc.Nodes[nodeName]; !ok {
+		// A selector can remove the node before Kubernetes deletes it.
+		if len(sc.nodeSelectorLabels) != 0 {
+			return nil
+		}
 		return fmt.Errorf("node <%s> does not exist", nodeName)
 	}
 
@@ -736,18 +756,17 @@ func (sc *SchedulerCache) SyncNode(nodeName string) error {
 		return err
 	}
 
-	if !sc.nodeCanAddCache(node) {
+	if !responsibleForNode(nodeName, sc.schedulerPodName, sc.c) {
 		return nil
 	}
-	var oldNode *v1.Node
-	if sc.unschedulableJobCache != nil {
-		oldNode = sc.nodeObject(nodeName)
-	}
-	nodeCopy := node.DeepCopy()
-	if err := sc.AddOrUpdateNode(nodeCopy); err != nil {
-		return err
-	}
+	oldNode, nodeCopy := sc.syncNodeInfo(node)
 	if sc.unschedulableJobCache == nil {
+		return nil
+	}
+	if nodeCopy == nil {
+		if oldNode != nil {
+			sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Delete}, oldNode, nil)
+		}
 		return nil
 	}
 	if oldNode == nil {
@@ -760,10 +779,57 @@ func (sc *SchedulerCache) SyncNode(nodeName string) error {
 	return nil
 }
 
-func (sc *SchedulerCache) nodeCanAddCache(node *v1.Node) bool {
-	if !responsibleForNode(node.Name, sc.schedulerPodName, sc.c) {
+// syncNodeInfo reconciles selector membership atomically with pod events and
+// returns the old and new node objects for scheduling hints.
+func (sc *SchedulerCache) syncNodeInfo(node *v1.Node) (*v1.Node, *v1.Node) {
+	excluded := !sc.matchesNodeSelector(node)
+	nodeCopy := node.DeepCopy()
+
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+
+	info := sc.Nodes[node.Name]
+	var oldNode *v1.Node
+	if info != nil {
+		oldNode = info.Node
+	}
+	if excluded && !sc.hasSchedulerTasks(info) {
+		if oldNode != nil {
+			sc.removeNodeFromListLocked(node.Name)
+			delete(sc.Nodes, node.Name)
+			// Keep the same uninitialized placeholder used for pod/NUMA events
+			// arriving before a node. Re-entry must account for system pods,
+			// and a label change must never delete a live NUMA topology.
+			if len(info.Tasks) != 0 || info.NumaInfo != nil {
+				placeholder := schedulingapi.NewNodeInfo(nil)
+				placeholder.Name, placeholder.Tasks = node.Name, info.Tasks
+				placeholder.NumaInfo = info.NumaInfo
+				sc.Nodes[node.Name] = placeholder
+			}
+		}
+		return oldNode, nil
+	}
+
+	if excluded {
+		nodeCopy.Spec.Unschedulable = true
+	}
+	sc.addOrUpdateNodeLocked(nodeCopy, excluded)
+	return oldNode, nodeCopy
+}
+
+func (sc *SchedulerCache) hasSchedulerTasks(info *schedulingapi.NodeInfo) bool {
+	if info == nil {
 		return false
 	}
+	for _, task := range info.Tasks {
+		if slices.Contains(sc.schedulerNames, task.Pod.Spec.SchedulerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sc *SchedulerCache) matchesNodeSelector(node *v1.Node) bool {
 	if len(sc.nodeSelectorLabels) == 0 {
 		return true
 	}
@@ -773,7 +839,7 @@ func (sc *SchedulerCache) nodeCanAddCache(node *v1.Node) bool {
 			return true
 		}
 	}
-	klog.V(4).InfoS("Skipping node cache update: node does not match scheduler node selectors", "node", node.Name)
+	klog.V(4).InfoS("Node does not match scheduler node selectors", "node", node.Name)
 	return false
 }
 

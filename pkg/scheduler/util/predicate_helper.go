@@ -103,6 +103,11 @@ func (ph *predicateHelper) PredicateNodes(task *api.TaskInfo, nodes []*api.NodeI
 			}
 		}
 
+		if node.SelectorMismatch {
+			nodeErrors[index] = fmt.Errorf("node does not match the scheduler node selector")
+			return
+		}
+
 		if options.ServerOpts.ShardingMode == util.HardShardingMode && !nodesInShard.Has(node.Name) {
 			err := fmt.Errorf("node isn't in scheduler node shard")
 			klog.V(5).Infof("Predicates failed: node %s is not in scheduler shard", node.Name)

@@ -94,6 +94,17 @@ func TestPredicateNodes(t *testing.T) {
 			},
 		},
 		{
+			name: "skip a node retained only for existing tasks",
+			task: &api.TaskInfo{Name: "task"},
+			nodes: []*api.NodeInfo{
+				{Name: "draining", SelectorMismatch: true},
+				{Name: "matching"},
+			},
+			predicateFn:      func(*api.TaskInfo, *api.NodeInfo) error { return nil },
+			expectedNodes:    []string{"matching"},
+			expectedErrCache: map[string]map[string]string{},
+		},
+		{
 			name: "predicate success returns node",
 			task: &api.TaskInfo{
 				Job:       "job1",

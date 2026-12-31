@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -1125,7 +1126,6 @@ func TestSchedulerCache_SyncNode(t *testing.T) {
 
 	tests := []struct {
 		name          string
-		cache         SchedulerCache
 		nodes         []*v1.Node
 		nodeName      string
 		nodeSelector  map[string]sets.Empty
@@ -1137,6 +1137,12 @@ func TestSchedulerCache_SyncNode(t *testing.T) {
 			nodeName:      "n1",
 			expectedNodes: map[string]*schedulingapi.NodeInfo{},
 			wantErr:       true,
+		},
+		{
+			name:          "Node deleted after being filtered out",
+			nodeName:      "n1",
+			nodeSelector:  map[string]sets.Empty{"label-key:label-value": {}},
+			expectedNodes: map[string]*schedulingapi.NodeInfo{},
 		},
 		{
 			name: "Node added to cache",
@@ -1167,8 +1173,9 @@ func TestSchedulerCache_SyncNode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := NewDefaultMockSchedulerCache("volcano")
+			t.Cleanup(func() { ShutdownMockSchedulerCache(sc) })
 			for _, node := range tt.nodes {
-				sc.nodeInformer.Informer().GetIndexer().Add(node)
+				require.NoError(t, sc.nodeInformer.Informer().GetIndexer().Add(node))
 			}
 			sc.nodeSelectorLabels = tt.nodeSelector
 
@@ -1181,6 +1188,108 @@ func TestSchedulerCache_SyncNode(t *testing.T) {
 				actualNodes[n] = i
 			}
 			assert.Equal(t, tt.expectedNodes, actualNodes)
+		})
+	}
+}
+
+func TestSchedulerCache_SyncNodeSelectorTransitions(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		busy      bool
+		late      bool
+		systemPod bool
+		complete  bool
+	}{
+		{name: "idle node"},
+		{name: "only system pods", systemPod: true},
+		{name: "last scheduled pod deleted", busy: true},
+		{name: "bound pod observed after exclusion", busy: true, late: true},
+		{name: "last scheduled pod completes alongside system pods", busy: true, systemPod: true, complete: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const scheduler = "training-scheduler"
+			sc := NewDefaultMockSchedulerCache(scheduler)
+			t.Cleanup(func() { ShutdownMockSchedulerCache(sc) })
+			sc.updateNodeSelectors([]string{"nodeRole:training", "pool:batch"})
+			index := sc.nodeInformer.Informer().GetIndexer()
+			alloc := v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourcePods: resource.MustParse("110")}
+			worker := util.BuildNode("worker", alloc, map[string]string{"nodeRole": "training"})
+			other := util.BuildNode("other", alloc, map[string]string{"pool": "batch"})
+			for _, node := range []*v1.Node{worker, other} {
+				require.NoError(t, index.Add(node))
+				require.NoError(t, sc.SyncNode(node.Name))
+			}
+			require.Len(t, sc.Snapshot().Nodes, 2)
+
+			request := v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")}
+			system := util.BuildPod("kube-system", "daemon", worker.Name, v1.PodRunning, request, "", nil, nil)
+			system.Spec.SchedulerName = v1.DefaultSchedulerName
+			if tt.systemPod {
+				sc.AddPod(system)
+			}
+			running := util.BuildPod("default", "running", worker.Name, v1.PodRunning, request, "group", nil, nil)
+			running.Spec.SchedulerName = scheduler
+			if tt.busy && !tt.late {
+				sc.AddPod(running)
+			}
+
+			serving := worker.DeepCopy()
+			serving.Labels["nodeRole"] = "serving"
+			require.NoError(t, index.Update(serving))
+			require.NoError(t, sc.SyncNode(worker.Name))
+			if tt.late {
+				require.NotContains(t, sc.Snapshot().Nodes, worker.Name)
+				sc.AddPod(running)
+				require.NotZero(t, sc.nodeQueue.Len())
+				require.True(t, sc.processSyncNode())
+			}
+			assert.False(t, serving.Spec.Unschedulable, "must not cordon the informer object")
+			if tt.busy {
+				kept := sc.Snapshot().Nodes[worker.Name]
+				require.NotNil(t, kept)
+				assert.True(t, kept.Node.Spec.Unschedulable)
+				assert.True(t, kept.SelectorMismatch)
+				assert.Equal(t, "serving", kept.Node.Labels["nodeRole"])
+				assert.Contains(t, kept.Tasks, api.PodKey(running))
+
+				pending := util.BuildPod("default", "pending", "", v1.PodPending, request, "group", nil, nil)
+				pending.Spec.SchedulerName = scheduler
+				sc.AddPod(pending)
+				bind := api.NewTaskInfo(pending)
+				bind.NodeName = worker.Name
+				require.ErrorContains(t, sc.AddBindTask(&BindContext{TaskInfo: bind}), "node selector")
+
+				if tt.complete {
+					completed := running.DeepCopy()
+					completed.Status.Phase = v1.PodSucceeded
+					sc.UpdatePod(running, completed)
+				} else {
+					sc.DeletePod(running)
+				}
+				require.NotZero(t, sc.nodeQueue.Len(), "drain must trigger a sync without a node event")
+				require.True(t, sc.processSyncNode())
+			}
+
+			snapshot := sc.Snapshot()
+			assert.Equal(t, []string{other.Name}, snapshot.NodeList)
+			require.Len(t, snapshot.Nodes, 1)
+			require.Contains(t, snapshot.Nodes, other.Name)
+			assert.Equal(t, float64(4000), snapshot.Nodes[other.Name].Allocatable.MilliCPU)
+			if !tt.systemPod {
+				assert.NotContains(t, sc.Nodes, worker.Name)
+			}
+
+			require.NoError(t, index.Update(worker))
+			require.NoError(t, sc.SyncNode(worker.Name))
+			restored := sc.Snapshot().Nodes[worker.Name]
+			require.NotNil(t, restored)
+			assert.False(t, restored.SelectorMismatch)
+			assert.False(t, restored.Node.Spec.Unschedulable)
+			assert.ElementsMatch(t, []string{worker.Name, other.Name}, sc.NodeList)
+			if tt.systemPod {
+				assert.Contains(t, restored.Tasks, api.PodKey(system))
+				assert.Equal(t, float64(3900), restored.Idle.MilliCPU)
+			}
 		})
 	}
 }

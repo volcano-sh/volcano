@@ -1529,9 +1529,13 @@ func (sc *SchedulerCache) AddBindTask(bindContext *BindContext) error {
 	}
 
 	node, found := sc.Nodes[bindContext.TaskInfo.NodeName]
-	if !found {
+	if !found || node.Node == nil {
 		return fmt.Errorf("failed to bind Task %v to host %v, host does not exist",
 			task.UID, bindContext.TaskInfo.NodeName)
+	}
+	// The selector may have changed since the scheduling session took its snapshot.
+	if node.SelectorMismatch {
+		return fmt.Errorf("failed to bind Task %v to host %v, node no longer matches the scheduler node selector", task.UID, node.Name)
 	}
 
 	originalStatus := task.Status
