@@ -495,6 +495,44 @@ func TestSelectMinimalVictimsAndPlan_PrunesOffNodeBeforeReprieve(t *testing.T) {
 	}
 }
 
+// TestSelectMinimalVictimsAndPlan_PruneKeepsSafeVictimsWithRetainedWholeBundle
+// covers a victim job at minAvailable=2 with its WHOLE bundle on the placed node
+// and its SAFE bundle on another node. Pruning must not spare the SAFE victim
+// while evicting the WHOLE bundle, because that would leave the job with one
+// surviving task, below its minimum.
+func TestSelectMinimalVictimsAndPlan_PruneKeepsSafeVictimsWithRetainedWholeBundle(t *testing.T) {
+	ensureServerOptsForTest()
+
+	jobID := api.JobID("ns/preemptor")
+	job := api.NewJobInfo(jobID, makeTaskWithCPU(jobID, "p1", 2000))
+
+	victimJobID := api.JobID("ns/victim")
+	placedNode := newTestNode("n-placed", 2000)
+	offNode := newTestNode("n-off", 1000)
+	wholeTasks := addVictims(t, placedNode, victimJobID, "w1", "w2")
+	safeTasks := addVictims(t, offNode, victimJobID, "s1")
+	victimJob := api.NewJobInfo(victimJobID, append(append([]*api.TaskInfo(nil), wholeTasks...), safeTasks...)...)
+	victimJob.MinAvailable = 2
+
+	ssn := &framework.Session{
+		Jobs:  map[api.JobID]*api.JobInfo{jobID: job, victimJobID: victimJob},
+		Nodes: map[string]*api.NodeInfo{placedNode.Name: placedNode, offNode.Name: offNode},
+	}
+	hn := testDomainHyperNode(ssn, framework.ClusterTopHyperNode, []*api.NodeInfo{placedNode, offNode})
+	bundles := []*Bundle{
+		{Type: BundleSafe, Job: victimJob, Tasks: safeTasks, LocalRes: sumTasks(safeTasks), GlobalRes: api.EmptyResource()},
+		{Type: BundleWhole, Job: victimJob, Tasks: wholeTasks, LocalRes: sumTasks(wholeTasks), GlobalRes: sumTasks(append(append([]*api.TaskInfo(nil), wholeTasks...), safeTasks...))},
+	}
+
+	stmt := framework.NewStatement(ssn)
+	_, ok := SelectMinimalVictimsAndPlan(ssn, stmt, nil, job, hn, bundles,
+		api.EmptyResource(), &api.Resource{MilliCPU: 2000}, "test", true)
+
+	assert.True(t, ok)
+	assert.Equal(t, []string{"s1", "w1", "w2"}, evictedNames(victimJob),
+		"the off-node SAFE victim must stay evicted with its job's retained WHOLE bundle")
+}
+
 // TestReprieveRedundantBundles_AttemptCapAndPriorityOrder verifies reprieve
 // runs at most maxReprieveAttempts simulations and tries bundles in reverse
 // selection order, so later-selected (higher-priority) victims are reprieved
@@ -553,24 +591,98 @@ func TestReprieveRedundantBundles_AttemptCapAndPriorityOrder(t *testing.T) {
 		"cap leaves the earliest bundles and the proven-necessary last bundle evicted")
 }
 
+// TestReprieveRedundantBundles_FailedSimulationsCountTowardAttemptCap verifies
+// that unsuccessful simulations consume the same bounded attempt budget as
+// successful reprieves and leave the selected victims unchanged.
+func TestReprieveRedundantBundles_FailedSimulationsCountTowardAttemptCap(t *testing.T) {
+	ensureServerOptsForTest()
+
+	jobID := api.JobID("ns/preemptor")
+	job := api.NewJobInfo(jobID, makeTaskWithCPU(jobID, "p1", 1000))
+
+	const nBundles = 12
+	selected := make([]selectedBundle, 0, nBundles)
+	for i := 0; i < nBundles; i++ {
+		victimID := api.JobID(fmt.Sprintf("ns/victim-%02d", i))
+		task := makeTaskWithCPU(victimID, fmt.Sprintf("v%02d", i), 1000)
+		victimJob := api.NewJobInfo(victimID, task)
+		bundle := &Bundle{Type: BundleSafe, Job: victimJob, Tasks: []*api.TaskInfo{task}, LocalRes: sumTasks([]*api.TaskInfo{task}), GlobalRes: api.EmptyResource()}
+		selected = append(selected, selectedBundle{bundle: bundle, tasks: bundle.Tasks})
+	}
+
+	orig := buildPlanFn
+	simulations := 0
+	buildPlanFn = func(ssn *framework.Session, queue *api.QueueInfo, j *api.JobInfo, hn *api.HyperNodeInfo, victims []*api.TaskInfo, reason string, enablePredCache bool) (*framework.Statement, map[api.SubJobID]string, bool) {
+		simulations++
+		return nil, nil, false
+	}
+	t.Cleanup(func() { buildPlanFn = orig })
+
+	victims, _, _ := reprieveRedundantBundles(nil, nil, job, nil, api.EmptyResource(),
+		&api.Resource{MilliCPU: 1000}, selected, &framework.Statement{}, nil, "test", true)
+
+	assert.Equal(t, maxReprieveAttempts, simulations)
+	assert.Len(t, victims, nBundles)
+}
+
+// TestReprieveRedundantBundles_SafeAfterWholeReprieved verifies the same-job
+// WHOLE count is updated after a successful reprieve, so the job's SAFE bundle
+// can be reprieved once its WHOLE bundle is no longer evicted.
+func TestReprieveRedundantBundles_SafeAfterWholeReprieved(t *testing.T) {
+	ensureServerOptsForTest()
+
+	jobID := api.JobID("ns/preemptor")
+	job := api.NewJobInfo(jobID, makeTaskWithCPU(jobID, "p1", 1000))
+
+	victimJobID := api.JobID("ns/victim")
+	safeTask := makeTaskWithCPU(victimJobID, "s1", 1000)
+	wholeTask := makeTaskWithCPU(victimJobID, "w1", 1000)
+	victimJob := api.NewJobInfo(victimJobID, safeTask, wholeTask)
+	lastJobID := api.JobID("ns/last")
+	lastTask := makeTaskWithCPU(lastJobID, "last", 1000)
+	lastJob := api.NewJobInfo(lastJobID, lastTask)
+	selected := []selectedBundle{
+		{bundle: &Bundle{Type: BundleSafe, Job: victimJob, Tasks: []*api.TaskInfo{safeTask}}, tasks: []*api.TaskInfo{safeTask}},
+		{bundle: &Bundle{Type: BundleWhole, Job: victimJob, Tasks: []*api.TaskInfo{wholeTask}}, tasks: []*api.TaskInfo{wholeTask}},
+		{bundle: &Bundle{Type: BundleWhole, Job: lastJob, Tasks: []*api.TaskInfo{lastTask}}, tasks: []*api.TaskInfo{lastTask}},
+	}
+
+	orig := buildPlanFn
+	buildPlanFn = func(ssn *framework.Session, queue *api.QueueInfo, j *api.JobInfo, hn *api.HyperNodeInfo, victims []*api.TaskInfo, reason string, enablePredCache bool) (*framework.Statement, map[api.SubJobID]string, bool) {
+		return &framework.Statement{}, nil, true
+	}
+	t.Cleanup(func() { buildPlanFn = orig })
+
+	victims, _, _ := reprieveRedundantBundles(nil, nil, job, nil, api.EmptyResource(),
+		&api.Resource{MilliCPU: 1000}, selected, &framework.Statement{}, nil, "test", true)
+
+	assert.Len(t, victims, 1)
+	assert.Equal(t, "last", victims[0].Name)
+}
+
 // BenchmarkReprieveRedundantBundlesRequiredBundles measures the aggregate
-// pre-check when every bundle is required, so no simulation runs. With a
-// running total this stays linear in the number of bundles instead of
-// re-summing all remaining victims per bundle.
+// pre-check when every bundle is required, so no simulation runs. The running
+// total, same-job WHOLE lookup, and candidate construction must keep this
+// linear in the number of bundles.
 func BenchmarkReprieveRedundantBundlesRequiredBundles(b *testing.B) {
 	jobID := api.JobID("ns/preemptor")
 	job := api.NewJobInfo(jobID, makeTaskWithCPU(jobID, "p1", 1000))
-	selected := make([]selectedBundle, 0, 1000)
-	for i := 0; i < 1000; i++ {
-		victimID := api.JobID(fmt.Sprintf("ns/victim-%d", i))
-		tasks := []*api.TaskInfo{makeTaskWithCPU(victimID, fmt.Sprintf("v%d-a", i), 1000), makeTaskWithCPU(victimID, fmt.Sprintf("v%d-b", i), 1000)}
-		victimJob := api.NewJobInfo(victimID, tasks...)
-		bundle := &Bundle{Type: BundleSafe, Job: victimJob, Tasks: tasks, LocalRes: sumTasks(tasks), GlobalRes: api.EmptyResource()}
-		selected = append(selected, selectedBundle{bundle: bundle, tasks: tasks})
-	}
-	need := &api.Resource{MilliCPU: 2000 * 1000}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		reprieveRedundantBundles(nil, nil, job, nil, api.EmptyResource(), need, selected, &framework.Statement{}, nil, "bench", true)
+	for _, nBundles := range []int{100, 500, 1000, 5000} {
+		b.Run(fmt.Sprintf("bundles=%d", nBundles), func(b *testing.B) {
+			selected := make([]selectedBundle, 0, nBundles)
+			for i := 0; i < nBundles; i++ {
+				victimID := api.JobID(fmt.Sprintf("ns/victim-%d", i))
+				tasks := []*api.TaskInfo{makeTaskWithCPU(victimID, fmt.Sprintf("v%d-a", i), 1000), makeTaskWithCPU(victimID, fmt.Sprintf("v%d-b", i), 1000)}
+				victimJob := api.NewJobInfo(victimID, tasks...)
+				bundle := &Bundle{Type: BundleSafe, Job: victimJob, Tasks: tasks, LocalRes: sumTasks(tasks), GlobalRes: api.EmptyResource()}
+				selected = append(selected, selectedBundle{bundle: bundle, tasks: tasks})
+			}
+			need := &api.Resource{MilliCPU: float64(2000 * nBundles)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				reprieveRedundantBundles(nil, nil, job, nil, api.EmptyResource(), need, selected, &framework.Statement{}, nil, "bench", true)
+			}
+		})
 	}
 }
