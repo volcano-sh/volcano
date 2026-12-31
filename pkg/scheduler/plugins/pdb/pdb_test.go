@@ -113,7 +113,7 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 		// (c. set the Session with preempt, reclaim and shuffle action
 		ssn := framework.OpenSession(schedulerCache, []conf.Tier{
 			{
-				Plugins: []conf.PluginOption{pluginOption},
+				Plugins: []conf.PluginOption{pluginOption, {Name: "victim-selector", EnabledVictim: &enabled}},
 			},
 		},
 			[]conf.Configuration{
@@ -145,7 +145,8 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 			t.Errorf("Test of reclaimable: test name: %s, expected: %v, got %v ", test.name, test.expectVictims, victims)
 		}
 
-		// (g. test the VictimTasks in pdb plugin
+		// (g. test that the pdb plugin filters the victims another plugin selects
+		ssn.AddVictimTasksFns("victim-selector", []api.VictimTasksFn{func(tasks []*api.TaskInfo) []*api.TaskInfo { return tasks }})
 		victimsMap := ssn.VictimTasks(test.preemptees)
 		if !equality.Semantic.DeepEqual(test.expectVictimsMap, victimsMap) {
 			t.Errorf("Test of victimTasks: test name %s, expected: %v, got %v ", test.name, test.expectVictims, victims)

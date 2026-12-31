@@ -161,6 +161,7 @@ type Session struct {
 	targetJobFns                  map[string]api.TargetJobFn
 	reservedNodesFns              map[string]api.ReservedNodesFn
 	victimTasksFns                map[string][]api.VictimTasksFn
+	victimTasksFilterFns          map[string]api.VictimTasksFn
 	jobStarvingFns                map[string]api.ValidateFn
 	simulateRemoveTaskFns         map[string]api.SimulateRemoveTaskFn
 	simulateAddTaskFns            map[string]api.SimulateAddTaskFn
@@ -248,6 +249,7 @@ func openSession(schedulerCache cache.Cache, unschedulableJobCache unschedulable
 		targetJobFns:                  map[string]api.TargetJobFn{},
 		reservedNodesFns:              map[string]api.ReservedNodesFn{},
 		victimTasksFns:                map[string][]api.VictimTasksFn{},
+		victimTasksFilterFns:          map[string]api.VictimTasksFn{},
 		jobStarvingFns:                map[string]api.ValidateFn{},
 		simulateRemoveTaskFns:         map[string]api.SimulateRemoveTaskFn{},
 		simulateAddTaskFns:            map[string]api.SimulateAddTaskFn{},
