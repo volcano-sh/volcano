@@ -32,6 +32,7 @@ import (
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	pluginutil "volcano.sh/volcano/pkg/scheduler/plugins/util"
 )
 
 const draCELCacheSize = 10
@@ -171,9 +172,11 @@ func calculateDRAScoringState(
 	if inventory == nil {
 		return nil, nil, fmt.Errorf("DRA inventory is not initialized")
 	}
+	if manager.ResourceClaims() == nil {
+		return nil, nil, fmt.Errorf("DRA ResourceClaim tracker is not initialized")
+	}
 
-	claimTracker := manager.ResourceClaims()
-	allocatedClaims, err := allocatedTaskDRAClaims(task, claimTracker)
+	allocatedClaims, err := allocatedTaskDRAClaims(task, manager)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -186,9 +189,9 @@ func calculateDRAScoringState(
 		return nil, nil, err
 	}
 
-	allocatedState, err := claimTracker.GatherAllocatedState()
+	allocatedState, err := pluginutil.DRAAllocatedNow(manager)
 	if err != nil {
-		return nil, nil, fmt.Errorf("gather allocated DRA state: %w", err)
+		return nil, nil, err
 	}
 	resources, err := inventory.nodeResources(ctx, requestedClasses, allocatedState)
 	if err != nil {
@@ -197,13 +200,10 @@ func calculateDRAScoringState(
 	return resources, draRequest, nil
 }
 
-func allocatedTaskDRAClaims(task *api.TaskInfo, tracker fwk.ResourceClaimTracker) (sets.Set[string], error) {
+func allocatedTaskDRAClaims(task *api.TaskInfo, manager fwk.SharedDRAManager) (sets.Set[string], error) {
 	allocatedClaims := sets.New[string]()
 	if task == nil || len(task.ResourceClaimDRAResreq) == 0 {
 		return allocatedClaims, nil
-	}
-	if tracker == nil {
-		return nil, fmt.Errorf("DRA ResourceClaim tracker is not initialized")
 	}
 
 	for _, claimKey := range task.ResourceClaimKeys {
@@ -211,11 +211,11 @@ func allocatedTaskDRAClaims(task *api.TaskInfo, tracker fwk.ResourceClaimTracker
 		if err != nil {
 			return nil, fmt.Errorf("split ResourceClaim key %q: %w", claimKey, err)
 		}
-		claim, err := tracker.Get(namespace, name)
+		claim, err := manager.ResourceClaims().Get(namespace, name)
 		if err != nil {
 			return nil, fmt.Errorf("get ResourceClaim %s: %w", claimKey, err)
 		}
-		if claim.Status.Allocation != nil || tracker.GetPendingAllocation(claim.UID) != nil {
+		if pluginutil.DRAAllocation(manager, claim) != nil {
 			allocatedClaims.Insert(claimKey)
 		}
 	}
@@ -269,10 +269,7 @@ func (i *draInventory) nodeResources(
 	defer i.mutex.Unlock()
 
 	if allocatedState == nil {
-		allocatedState = &structured.AllocatedState{
-			AllocatedDevices:         sets.New[structured.DeviceID](),
-			AllocatedSharedDeviceIDs: sets.New[structured.SharedDeviceID](),
-		}
+		allocatedState = pluginutil.NewAllocatedState()
 	}
 
 	result := make(draNodeResources)
