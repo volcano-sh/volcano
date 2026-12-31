@@ -118,7 +118,7 @@ func (sc *ShardCoordinator) checkAndUpdateShards(nodeShards map[string]*api.Node
 	}
 	needUpdate := false
 	if !shardForSchedulerFound {
-		klog.Errorf("Sharding is enabled but no shard is defined for this scheduler!")
+		klog.Errorf("Sharding is enabled but NodeShard %q for this scheduler is not found, check --scheduler-sharding-name", sc.schedulerShardName)
 		sc.schedulerNodeShardInfo = nil
 	} else if availableNodes := sc.getAvailableNodesFromShard(); desiredNodesChanged || !sc.nodeToUse.Equal(availableNodes) {
 		atomic.AddInt64(&sc.latestRevision, 1)
