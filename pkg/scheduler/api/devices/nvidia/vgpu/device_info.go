@@ -17,6 +17,7 @@ limitations under the License.
 package vgpu
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +66,10 @@ type GPUDevice struct {
 	MigTemplate []deviceconfig.Geometry
 	/// MigUsage for this GPU
 	MigUsage deviceconfig.MigInUse
+	// MigProfiles are the profiles and placements the device plugin reported for this GPU
+	MigProfiles []MigProfile
+	// MigAllocations are the placements reserved on this GPU
+	MigAllocations []MigAllocation
 }
 
 type GPUDevices struct {
@@ -123,7 +128,7 @@ func NewGPUDevices(name string, node *v1.Node) *GPUDevices {
 		return nil
 	}
 
-	nodedevices, sharingMode := decodeNodeDevices(name, annos)
+	nodedevices, sharingMode := decodeNodeDevices(name, annos, node.Annotations[NodeMigProfilesAnnotation])
 	if (nodedevices == nil) || len(nodedevices.Device) == 0 {
 		return nil
 	}
@@ -333,6 +338,7 @@ func (gs *GPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*d
 		nodelock.UseClient(kubeClient)
 		err = nodelock.LockNode(gs.Name, DeviceName)
 		if err != nil {
+			gs.rollbackDevices(device)
 			return nil, errors.Errorf("node %s locked for %s hamivgpu lockname %s", gs.Name, pod.Name, err.Error())
 		}
 	}
@@ -356,6 +362,20 @@ func (gs *GPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*d
 		DeviceType:  DeviceName,
 		Annotations: annotations,
 	}, nil
+}
+
+// rollbackDevices undoes the usage that a successful fit left on the devices.
+func (gs *GPUDevices) rollbackDevices(podDev []ContainerDevices) {
+	for _, ctrDev := range podDev {
+		for _, deviceused := range ctrDev {
+			for _, gsdevice := range gs.Device {
+				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
+					gs.Sharing.RollbackTryAddPod(gsdevice, deviceused.Usedmem, deviceused.Usedcores, deviceused.UUID)
+					break
+				}
+			}
+		}
+	}
 }
 
 // DeepCopy returns a deep copy of GPUDevices for use in dry-run simulation.
@@ -385,6 +405,8 @@ func (gs *GPUDevices) DeepCopy() interface{} {
 			MigUsage: deepCopyMigInUse(dev.MigUsage),
 			PodMap:   make(map[string]*GPUUsage, len(dev.PodMap)),
 		}
+		newDev.MigProfiles = dev.MigProfiles
+		newDev.MigAllocations = slices.Clone(dev.MigAllocations)
 		if len(dev.MigTemplate) > 0 {
 			newDev.MigTemplate = make([]deviceconfig.Geometry, len(dev.MigTemplate))
 			for i, g := range dev.MigTemplate {
