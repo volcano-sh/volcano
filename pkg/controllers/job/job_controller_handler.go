@@ -319,6 +319,7 @@ func (cc *jobcontroller) updatePod(oldObj, newObj interface{}) {
 	}
 
 	req := apis.Request{
+		Preempted:   event == bus.PodFailedEvent && isPodPreempted(newPod),
 		Namespace:   newPod.Namespace,
 		JobName:     jobName,
 		JobUid:      jobUid,
@@ -332,6 +333,17 @@ func (cc *jobcontroller) updatePod(oldObj, newObj interface{}) {
 	}
 
 	cc.enqueueJobRequest(req)
+}
+
+// A preempted pod may report Failed before the delete event arrives.
+func isPodPreempted(pod *v1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == v1.DisruptionTarget && condition.Status == v1.ConditionTrue &&
+			condition.Reason == v1.PodReasonPreemptionByScheduler {
+			return true
+		}
+	}
+	return false
 }
 
 func (cc *jobcontroller) deletePod(obj interface{}) {
@@ -392,6 +404,7 @@ func (cc *jobcontroller) deletePod(obj interface{}) {
 	}
 
 	req := apis.Request{
+		Preempted:   event == bus.PodEvictedEvent && isPodPreempted(pod),
 		Namespace:   pod.Namespace,
 		JobName:     jobName,
 		JobUid:      jobUid,

@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,7 +37,9 @@ import (
 	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	vcclientset "volcano.sh/apis/pkg/client/clientset/versioned"
 	informerfactory "volcano.sh/apis/pkg/client/informers/externalversions"
+	"volcano.sh/volcano/pkg/controllers/apis"
 	"volcano.sh/volcano/pkg/controllers/framework"
+	"volcano.sh/volcano/pkg/controllers/job/state"
 )
 
 func newController() *jobcontroller {
@@ -634,4 +638,80 @@ func testJobUID(job *batch.Job) *batch.Job {
 		job.UID = types.UID(job.Namespace + "/" + job.Name)
 	}
 	return job
+}
+
+func TestPreemptionRestartPolicy(t *testing.T) {
+	oldKillJob, oldKillTarget := state.KillJob, state.KillTarget
+	t.Cleanup(func() { state.KillJob, state.KillTarget = oldKillJob, oldKillTarget })
+
+	for _, tc := range []struct {
+		name        string
+		phase       batch.JobPhase
+		event       bus.Event
+		action      bus.Action
+		reason      string
+		wantRetries int32
+		wantPhase   batch.JobPhase
+	}{
+		{"preempted worker restarts gang", batch.Running, bus.PodEvictedEvent, bus.RestartJobAction, v1.PodReasonPreemptionByScheduler, 2, batch.Restarting},
+		{"failed before deletion", batch.Pending, bus.PodFailedEvent, bus.RestartJobAction, v1.PodReasonPreemptionByScheduler, 2, batch.Restarting},
+		{"targeted restart", batch.Running, bus.PodEvictedEvent, bus.RestartPodAction, v1.PodReasonPreemptionByScheduler, 2, batch.Restarting},
+		{"termination policy", batch.Running, bus.PodEvictedEvent, bus.TerminateJobAction, v1.PodReasonPreemptionByScheduler, 2, batch.Terminating},
+		{"external delete", batch.Running, bus.PodEvictedEvent, bus.RestartJobAction, "", 3, batch.Restarting},
+		{"ordinary failure", batch.Pending, bus.PodFailedEvent, bus.RestartJobAction, "TerminationByKubelet", 3, batch.Restarting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newController()
+			job := testJobUID(&batch.Job{ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "ns"}})
+			job.Spec.Policies = []batch.LifecyclePolicy{{Event: tc.event, Action: tc.action}}
+			job.Spec.MaxRetry = 3
+			job.Status.RetryCount = 2
+			job.Status.State.Phase = tc.phase
+			job.ResourceVersion = "1"
+			cc.addJob(job)
+			pod := buildPod(job.Namespace, "worker", v1.PodRunning, nil)
+			addPodAnnotation(pod, map[string]string{batch.JobNameKey: job.Name, batch.JobVersion: "0", batch.TaskSpecKey: "worker"})
+			if tc.reason != "" {
+				pod.Status.Conditions = []v1.PodCondition{{Type: v1.DisruptionTarget, Status: v1.ConditionTrue, Reason: tc.reason}}
+			}
+			cc.addPod(pod)
+			if tc.event == bus.PodFailedEvent {
+				failed := pod.DeepCopy()
+				failed.ResourceVersion = "2"
+				failed.Status.Phase = v1.PodFailed
+				cc.updatePod(pod, failed)
+			} else {
+				cc.deletePod(pod)
+			}
+			q := cc.getWorkerQueue(job.Namespace + "/" + job.Name)
+			var req apis.Request
+			for q.Len() > 0 {
+				item, _ := q.Get()
+				q.Done(item)
+				r := item.(apis.Request)
+				if r.Event == tc.event {
+					req = r
+					break
+				}
+			}
+			require.Equal(t, tc.event, req.Event)
+			require.Equal(t, tc.reason == v1.PodReasonPreemptionByScheduler, req.Preempted)
+			action := GetStateAction(applyPolicies(job, &req))
+			require.Equal(t, tc.action, action.Action)
+			info := &apis.JobInfo{Job: job}
+			state.KillJob = func(ji *apis.JobInfo, _ state.PhaseMap, update state.UpdateStatusFn) error {
+				require.Equal(t, tc.action == bus.RestartJobAction && req.Preempted, ji.Preempted)
+				update(&ji.Job.Status)
+				return nil
+			}
+			state.KillTarget = func(ji *apis.JobInfo, target state.Target, update state.UpdateStatusFn) error {
+				require.Equal(t, pod.UID, target.PodUID)
+				update(&ji.Job.Status)
+				return nil
+			}
+			require.NoError(t, state.NewState(info).Execute(action))
+			require.Equal(t, tc.wantPhase, job.Status.State.Phase)
+			require.Equal(t, tc.wantRetries, job.Status.RetryCount)
+		})
+	}
 }
