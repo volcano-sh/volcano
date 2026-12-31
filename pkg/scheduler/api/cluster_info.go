@@ -43,6 +43,9 @@ type ClusterInfo struct {
 	NodeList                  []string
 	CSINodesStatus            map[string]*CSINodeStatusInfo
 	NodesInShard              sets.Set[string]
+	// DRAExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004).
+	// It is nil unless the DynamicResourceAllocation and DRAExtendedResource feature gates are enabled.
+	DRAExtendedResources *Resource
 }
 
 func (ci ClusterInfo) String() string {

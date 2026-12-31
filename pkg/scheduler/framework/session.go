@@ -83,6 +83,9 @@ type Session struct {
 	informerFactory       informers.SharedInformerFactory
 
 	TotalResource *api.Resource
+	// draExtendedResources holds the extended resources that DeviceClasses map to DRA (KEP-5004),
+	// taken from the cache snapshot. It is nil unless DRA extended resources are enabled.
+	draExtendedResources *api.Resource
 	// PodGroupOldState contains podgroup status and annotations during schedule
 	// This should not be mutated after initiated
 	PodGroupOldState *api.PodGroupOldState
@@ -314,6 +317,7 @@ func openSession(schedulerCache cache.Cache, unschedulableJobCache unschedulable
 	ssn.RevocableNodes = snapshot.RevocableNodes
 	ssn.Queues = snapshot.Queues
 	ssn.NamespaceInfo = snapshot.NamespaceInfo
+	ssn.draExtendedResources = snapshot.DRAExtendedResources
 	// calculate all nodes' resource only once in each schedule cycle, other plugins can clone it when need
 	for _, n := range ssn.Nodes {
 		ssn.TotalResource.Add(n.Allocatable)
@@ -1015,6 +1019,15 @@ func (ssn *Session) RecordPodGroupEvent(podGroup *api.PodGroup, eventType, reaso
 // SharedDRAManager returns the shared DRAManager from cache
 func (ssn *Session) SharedDRAManager() fwk.SharedDRAManager {
 	return ssn.cache.SharedDRAManager()
+}
+
+// DRAExtendedResources returns the extended resources that DeviceClasses map to DRA (KEP-5004),
+// taken from the cache snapshot, or nil when DRA extended resources are disabled.
+func (ssn *Session) DRAExtendedResources() *api.Resource {
+	if ssn == nil {
+		return nil
+	}
+	return ssn.draExtendedResources
 }
 
 // GetMetricsConf returns the metrics server related configuration from cache

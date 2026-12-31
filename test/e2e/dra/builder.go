@@ -30,6 +30,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
@@ -221,6 +222,33 @@ func (b *builder) podExternalMultiple() *v1.Pod {
 	pod.Spec.Containers = append(pod.Spec.Containers, *pod.Spec.Containers[0].DeepCopy(), *pod.Spec.Containers[0].DeepCopy())
 	pod.Spec.Containers[1].Name = pod.Spec.Containers[1].Name + "-1"
 	pod.Spec.Containers[2].Name = pod.Spec.Containers[1].Name + "-2"
+	return pod
+}
+
+// extendedResourceName returns an extended resource name that is unique to
+// this test namespace and driver, so DeviceClass mappings of parallel tests
+// do not collide.
+func (b *builder) extendedResourceName() v1.ResourceName {
+	return v1.ResourceName("dra.e2e.example.com/" + b.f.UniqueName + b.driver.NameSuffix)
+}
+
+// extendedResourceClass returns a copy of the default device class that
+// additionally maps extendedResourceName to the driver's devices (KEP-5004).
+func (b *builder) extendedResourceClass() *resourceapi.DeviceClass {
+	class := b.class()
+	class.Name = b.className() + "-extended"
+	class.Spec.ExtendedResourceName = ptr.To(string(b.extendedResourceName()))
+	return class
+}
+
+// podExtendedResource returns a pod that requests count units of the given
+// extended resource and has no resource claims.
+func (b *builder) podExtendedResource(name v1.ResourceName, count int64) *v1.Pod {
+	pod := b.pod()
+	pod.Spec.Containers[0].Name = "with-extended-resource"
+	quantity := *resource.NewQuantity(count, resource.DecimalSI)
+	pod.Spec.Containers[0].Resources.Requests = v1.ResourceList{name: quantity}
+	pod.Spec.Containers[0].Resources.Limits = v1.ResourceList{name: quantity}
 	return pod
 }
 
