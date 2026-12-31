@@ -33,6 +33,9 @@ import (
 
 const MaxLockRetry = 5
 
+// lockTimeout is how long a lock is honored before LockNode takes it over.
+const lockTimeout = 5 * time.Minute
+
 var kubeClient kubernetes.Interface
 
 func GetClient() kubernetes.Interface {
@@ -129,6 +132,15 @@ func ReleaseNodeLock(nodeName string, lockName string) error {
 	return nil
 }
 
+// IsLocked reports whether LockNode would refuse a node whose lock annotation has the given value.
+func IsLocked(value string) bool {
+	if value == "" {
+		return false
+	}
+	lockTime, err := time.Parse(time.RFC3339, value)
+	return err != nil || time.Since(lockTime) <= lockTimeout
+}
+
 // LockNode try lock device 'lockName' on node 'nodeName'
 func LockNode(nodeName string, lockName string) error {
 	ctx := context.Background()
@@ -143,7 +155,7 @@ func LockNode(nodeName string, lockName string) error {
 	if err != nil {
 		return err
 	}
-	if time.Since(lockTime) > time.Minute*5 {
+	if time.Since(lockTime) > lockTimeout {
 		klog.V(3).InfoS("Node lock expired", "node", nodeName, "lockTime", lockTime)
 		err = ReleaseNodeLock(nodeName, lockName)
 		if err != nil {

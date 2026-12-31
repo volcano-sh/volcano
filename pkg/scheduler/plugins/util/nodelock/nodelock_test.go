@@ -64,6 +64,27 @@ func TestLockNode(t *testing.T) {
 	}
 }
 
+func TestIsLocked(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "no lock", value: "", want: false},
+		{name: "fresh lock", value: time.Now().Format(time.RFC3339), want: true},
+		{name: "expired lock", value: time.Now().Add(-lockTimeout - time.Minute).Format(time.RFC3339), want: false},
+		{name: "invalid lock time", value: "not-a-time", want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsLocked(tc.value); got != tc.want {
+				t.Errorf("IsLocked(%q) = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
 // buildNode builts node
 func buildNode(name string, annotations map[string]string) *v1.Node {
 	return &v1.Node{
