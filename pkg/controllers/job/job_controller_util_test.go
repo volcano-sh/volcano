@@ -30,6 +30,7 @@ import (
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	"volcano.sh/volcano/pkg/controllers/apis"
+	"volcano.sh/volcano/pkg/controllers/job/state"
 )
 
 func TestMakePodName(t *testing.T) {
@@ -1465,5 +1466,228 @@ func TestCalcPGMinResources(t *testing.T) {
 			t.Fatalf("case %d: expected %v got %v", i, tt.ExpectValue, gotMin)
 		}
 
+	}
+}
+
+func TestEligibleRestart(t *testing.T) {
+	namespace := "test"
+	exitCode := int32(42)
+	podWithExitCode := func(name string) *v1.Pod {
+		pod := buildPod(namespace, name, v1.PodFailed, nil)
+		pod.Status.ContainerStatuses = []v1.ContainerStatus{
+			{
+				Name: "nginx",
+				State: v1.ContainerState{
+					Terminated: &v1.ContainerStateTerminated{ExitCode: exitCode},
+				},
+			},
+		}
+		return pod
+	}
+
+	testcases := []struct {
+		Name         string
+		JobInfo      *apis.JobInfo
+		ExpectFound  bool
+		ExpectAction busv1alpha1.Action
+		ExpectDelay  time.Duration
+		ExpectTarget state.Target
+	}{
+		{
+			Name: "job level PodFailed policy matches a failed pod",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Policies: []v1alpha1.LifecyclePolicy{
+							{Events: []busv1alpha1.Event{busv1alpha1.PodFailedEvent}, Action: busv1alpha1.RestartJobAction},
+						},
+					},
+					Status: v1alpha1.JobStatus{RetryCount: 0},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodFailed, nil)},
+				},
+			},
+			ExpectFound:  true,
+			ExpectAction: busv1alpha1.RestartJobAction,
+		},
+		{
+			Name: "retry budget exhausted reports none",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Policies: []v1alpha1.LifecyclePolicy{
+							{Events: []busv1alpha1.Event{busv1alpha1.PodFailedEvent}, Action: busv1alpha1.RestartJobAction},
+						},
+					},
+					Status: v1alpha1.JobStatus{RetryCount: 3},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodFailed, nil)},
+				},
+			},
+			ExpectFound: false,
+		},
+		{
+			Name: "no failed pod reports none",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Policies: []v1alpha1.LifecyclePolicy{
+							{Events: []busv1alpha1.Event{busv1alpha1.PodFailedEvent}, Action: busv1alpha1.RestartJobAction},
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodRunning, nil)},
+				},
+			},
+			ExpectFound: false,
+		},
+		{
+			Name: "task level RestartPod policy returns the scoped target",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Tasks: []v1alpha1.TaskSpec{
+							{
+								Name:     "task1",
+								Replicas: 1,
+								Policies: []v1alpha1.LifecyclePolicy{
+									{Events: []busv1alpha1.Event{busv1alpha1.PodFailedEvent}, Action: busv1alpha1.RestartPodAction},
+								},
+							},
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodFailed, nil)},
+				},
+			},
+			ExpectFound:  true,
+			ExpectAction: busv1alpha1.RestartPodAction,
+			ExpectTarget: state.Target{
+				TaskName: "task1",
+				PodName:  "job1-task1-0",
+				PodUID:   buildPod(namespace, "job1-task1-0", v1.PodFailed, nil).UID,
+				Type:     state.TargetTypePod,
+			},
+		},
+		{
+			Name: "exit code policy that does not match reports none",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Policies: []v1alpha1.LifecyclePolicy{
+							{ExitCode: &exitCode, Action: busv1alpha1.RestartJobAction},
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": buildPod(namespace, "job1-task1-0", v1.PodFailed, nil)},
+				},
+			},
+			ExpectFound: false,
+		},
+		{
+			Name: "policy with timeout returns the configured delay",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+						Policies: []v1alpha1.LifecyclePolicy{
+							{
+								Events:  []busv1alpha1.Event{busv1alpha1.PodFailedEvent},
+								Action:  busv1alpha1.RestartJobAction,
+								Timeout: &metav1.Duration{Duration: 5 * time.Second},
+							},
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {"job1-task1-0": podWithExitCode("job1-task1-0")},
+				},
+			},
+			ExpectFound:  true,
+			ExpectAction: busv1alpha1.RestartJobAction,
+			ExpectDelay:  5 * time.Second,
+		},
+	}
+
+	for _, testcase := range testcases {
+		t.Run(testcase.Name, func(t *testing.T) {
+			fakecontroller := newFakeController()
+
+			action, delay, found := fakecontroller.eligibleRestart(testcase.JobInfo)
+			if found != testcase.ExpectFound {
+				t.Errorf("Expected found=%v, but got %v", testcase.ExpectFound, found)
+			}
+			if !found {
+				return
+			}
+			if action.Action != testcase.ExpectAction {
+				t.Errorf("Expected action %v, but got %v", testcase.ExpectAction, action.Action)
+			}
+			if delay != testcase.ExpectDelay {
+				t.Errorf("Expected delay %v, but got %v", testcase.ExpectDelay, delay)
+			}
+			if action.Target != testcase.ExpectTarget {
+				t.Errorf("Expected target %+v, but got %+v", testcase.ExpectTarget, action.Target)
+			}
+		})
+	}
+}
+
+func TestScheduleRestartDelayed(t *testing.T) {
+	namespace := "test"
+	jobInfo := &apis.JobInfo{
+		Namespace: namespace,
+		Name:      "jobinfo1",
+		Job: &v1alpha1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "Job1", Namespace: namespace, UID: "job-uid"},
+			Status:     v1alpha1.JobStatus{Version: 7},
+		},
+	}
+
+	fakecontroller := newFakeController()
+	fakecontroller.scheduleRestart(jobInfo, state.Action{Action: busv1alpha1.RestartJobAction}, time.Minute)
+
+	fakecontroller.delayActionMapLock.RLock()
+	defer fakecontroller.delayActionMapLock.RUnlock()
+	delayActs := fakecontroller.delayActionMap["job-uid"]
+	if len(delayActs) != 1 {
+		t.Fatalf("Expected 1 delayed action, but got %d", len(delayActs))
+	}
+	for _, delayAct := range delayActs {
+		if delayAct.action != busv1alpha1.RestartJobAction {
+			t.Errorf("Expected delayed action RestartJobAction, but got %v", delayAct.action)
+		}
+		if delayAct.delay != time.Minute {
+			t.Errorf("Expected delayed action after 1m, but got %v", delayAct.delay)
+		}
+		delayAct.cancel()
 	}
 }

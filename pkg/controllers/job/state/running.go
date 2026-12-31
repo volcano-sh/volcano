@@ -74,6 +74,9 @@ func (ps *runningState) Execute(action Action) error {
 
 						if taskStatus, ok := status.TaskStatusCount[task.Name]; ok {
 							if taskStatus.Phase[v1.PodSucceeded] < *task.MinAvailable {
+								if ps.scheduleRestartInsteadOfFailed(status) {
+									return false
+								}
 								status.State.Phase = vcbatch.Failed
 								UpdateJobFailed(fmt.Sprintf("%s/%s", ps.job.Job.Namespace, ps.job.Job.Name), ps.job.Job.Spec.Queue)
 								return true
@@ -83,12 +86,18 @@ func (ps *runningState) Execute(action Action) error {
 				}
 
 				if minSuccess != nil && status.Succeeded < *minSuccess {
+					if ps.scheduleRestartInsteadOfFailed(status) {
+						return false
+					}
 					status.State.Phase = vcbatch.Failed
 					UpdateJobFailed(fmt.Sprintf("%s/%s", ps.job.Job.Namespace, ps.job.Job.Name), ps.job.Job.Spec.Queue)
 				} else if status.Succeeded >= ps.job.Job.Spec.MinAvailable {
 					status.State.Phase = vcbatch.Completed
 					UpdateJobCompleted(fmt.Sprintf("%s/%s", ps.job.Job.Namespace, ps.job.Job.Name), ps.job.Job.Spec.Queue)
 				} else {
+					if ps.scheduleRestartInsteadOfFailed(status) {
+						return false
+					}
 					status.State.Phase = vcbatch.Failed
 					UpdateJobFailed(fmt.Sprintf("%s/%s", ps.job.Job.Namespace, ps.job.Job.Name), ps.job.Job.Spec.Queue)
 				}
@@ -100,5 +109,50 @@ func (ps *runningState) Execute(action Action) error {
 			}
 			return false
 		})
+	}
+}
+
+// scheduleRestartInsteadOfFailed handles the terminal decision that would
+// mark the job Failed while a failed pod still has an eligible restart
+// policy, see issue 3967. Instead of failing the job, the restart intent is
+// recorded on the job status, which makes it durable across controller
+// restarts, and its execution is scheduled; the job stays in its current
+// phase until the restart executes.
+func (ps *runningState) scheduleRestartInsteadOfFailed(status *vcbatch.JobStatus) bool {
+	// An intent already recorded for this round means the restart was
+	// scheduled: its request is either queued or will be replayed from the
+	// status. The job must not be failed in the meantime.
+	if pr := status.PendingRestart; pr != nil && pr.JobVersion == status.Version &&
+		IsRestartAction(pr.Action) {
+		return true
+	}
+
+	if FindEligibleRestart == nil || ScheduleRestart == nil {
+		return false
+	}
+
+	action, delay, found := FindEligibleRestart(ps.job)
+	if !found {
+		return false
+	}
+
+	status.PendingRestart = &vcbatch.PendingRestart{
+		Action:     action.Action,
+		Target:     toBatchRestartTarget(action.Target),
+		Preempted:  action.Preempted,
+		JobVersion: status.Version,
+	}
+	ScheduleRestart(ps.job, action, delay)
+	return true
+}
+
+// toBatchRestartTarget converts a scoped restart target to its status form.
+func toBatchRestartTarget(target Target) vcbatch.RestartTarget {
+	return vcbatch.RestartTarget{
+		TaskName:      target.TaskName,
+		PodName:       target.PodName,
+		PodUID:        string(target.PodUID),
+		PartitionName: target.PartitionName,
+		Type:          string(target.Type),
 	}
 }

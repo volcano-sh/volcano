@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -479,4 +480,119 @@ func GetActionType(action v1alpha1.Action) ActionType {
 		return PartitionAction
 	}
 	return JobAction
+}
+
+// exitCodeOfMainContainer returns the exit code of the first container, the
+// same code the pod event handler attaches to PodFailed events.
+func exitCodeOfMainContainer(pod *v1.Pod) int32 {
+	if len(pod.Status.ContainerStatuses) > 0 && pod.Status.ContainerStatuses[0].State.Terminated != nil {
+		return pod.Status.ContainerStatuses[0].State.Terminated.ExitCode
+	}
+	return 0
+}
+
+// eligibleRestart reports the restart action configured for the job's failed
+// pods that is still eligible to run. It mirrors the request-driven path:
+// for each failed pod it synthesizes the PodFailed request the pod would
+// have generated and resolves it through the same policy matching, so task
+// and job level policy precedence, exit codes and timeouts behave
+// identically to a request that had won the race.
+func (cc *jobcontroller) eligibleRestart(jobInfo *apis.JobInfo) (state.Action, time.Duration, bool) {
+	job := jobInfo.Job
+	// Respect the same retry budget the restarting state enforces.
+	if job.Status.RetryCount >= job.Spec.MaxRetry {
+		return state.Action{}, 0, false
+	}
+
+	for _, taskName := range sortedTaskNames(jobInfo) {
+		pods := jobInfo.Pods[taskName]
+		// Deterministic order across map iterations.
+		podNames := make([]string, 0, len(pods))
+		for podName := range pods {
+			podNames = append(podNames, podName)
+		}
+		sort.Strings(podNames)
+
+		for _, podName := range podNames {
+			pod := pods[podName]
+			if pod.Status.Phase != v1.PodFailed || pod.DeletionTimestamp != nil {
+				continue
+			}
+
+			req := apis.Request{
+				Namespace:   job.Namespace,
+				JobName:     job.Name,
+				JobUid:      job.UID,
+				TaskName:    taskName,
+				PodName:     pod.Name,
+				PodUID:      pod.UID,
+				PartitionID: apis.GetPartitionID(pod),
+				Event:       v1alpha1.PodFailedEvent,
+				ExitCode:    exitCodeOfMainContainer(pod),
+				Preempted:   isPodPreempted(pod),
+				JobVersion:  job.Status.Version,
+			}
+			delayAct := applyPolicies(job, &req)
+			if !state.IsRestartAction(delayAct.action) {
+				continue
+			}
+			return GetStateAction(delayAct), delayAct.delay, true
+		}
+	}
+
+	return state.Action{}, 0, false
+}
+
+// sortedTaskNames returns the task names of the job's pods in a
+// deterministic order.
+func sortedTaskNames(jobInfo *apis.JobInfo) []string {
+	taskNames := make([]string, 0, len(jobInfo.Pods))
+	for taskName := range jobInfo.Pods {
+		taskNames = append(taskNames, taskName)
+	}
+	sort.Strings(taskNames)
+	return taskNames
+}
+
+// scheduleRestart executes a restart decided at the terminal decision point.
+// The request carries the action explicitly, so it does not depend on the
+// policy matching being repeatable, and delayed policies keep their
+// configured timeout through the same delayed-action machinery.
+func (cc *jobcontroller) scheduleRestart(jobInfo *apis.JobInfo, action state.Action, delay time.Duration) {
+	job := jobInfo.Job
+	req := apis.Request{
+		Namespace:   job.Namespace,
+		JobName:     job.Name,
+		JobUid:      job.UID,
+		TaskName:    action.Target.TaskName,
+		PodName:     action.Target.PodName,
+		PodUID:      action.Target.PodUID,
+		PartitionID: action.Target.PartitionName,
+		Event:       v1alpha1.PodFailedEvent,
+		Action:      action.Action,
+		Preempted:   action.Preempted,
+		JobVersion:  job.Status.Version,
+	}
+
+	if delay != 0 {
+		klog.V(3).Infof("Schedule restart <%v> on Job <%s/%s> after <%s>",
+			action.Action, job.Namespace, job.Name, delay.String())
+		cc.AddDelayActionForJob(req, &delayAction{
+			jobKey:     jobcache.JobKeyByReq(&req),
+			jobUID:     job.UID,
+			jobVersion: job.Status.Version,
+			event:      req.Event,
+			preempted:  req.Preempted,
+			taskName:   req.TaskName,
+			podName:    req.PodName,
+			podUID:     req.PodUID,
+			partition:  req.PartitionID,
+			action:     req.Action,
+			delay:      delay,
+		})
+		return
+	}
+
+	klog.V(3).Infof("Schedule restart <%v> on Job <%s/%s>", action.Action, job.Namespace, job.Name)
+	cc.enqueueJobRequest(req)
 }

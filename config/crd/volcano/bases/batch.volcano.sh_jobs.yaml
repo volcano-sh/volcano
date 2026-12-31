@@ -4328,6 +4328,31 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              pendingRestart:
+                properties:
+                  action:
+                    type: string
+                  jobVersion:
+                    format: int32
+                    type: integer
+                  preempted:
+                    type: boolean
+                  target:
+                    properties:
+                      partitionName:
+                        type: string
+                      podName:
+                        type: string
+                      podUID:
+                        type: string
+                      taskName:
+                        type: string
+                      type:
+                        type: string
+                    type: object
+                required:
+                - action
+                type: object
               retryCount:
                 format: int32
                 minimum: 0

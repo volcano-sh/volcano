@@ -297,6 +297,8 @@ func (cc *jobcontroller) Initialize(opt *framework.ControllerOption) error {
 	state.SyncJob = cc.syncJob
 	state.KillJob = cc.killJob
 	state.KillTarget = cc.killTarget
+	state.FindEligibleRestart = cc.eligibleRestart
+	state.ScheduleRestart = cc.scheduleRestart
 	return nil
 }
 
@@ -424,6 +426,22 @@ func (cc *jobcontroller) processNextReq(count uint32) bool {
 	}
 
 	action := GetStateAction(delayAct)
+
+	// Replay a restart intent recorded at the terminal decision point: the
+	// in-memory request that should have executed it may have been dropped
+	// by a controller restart. A recorded intent with a matching job version
+	// is by definition unexecuted, because executing a restart clears it.
+	// Sync-family actions are replaced by the replayed restart; explicit
+	// user actions keep priority over the recorded intent.
+	if isInternalAction(delayAct.action) {
+		if replay, ok := state.RestartFromPendingRestart(jobInfo); ok {
+			klog.V(3).Infof("Replay recorded restart <%v> on Job <%s/%s> in state <%T>",
+				replay.Action, req.Namespace, req.JobName, st)
+			action = replay
+			cc.recordJobEvent(req, batchv1alpha1.ExecuteAction, fmt.Sprintf(
+				"Replay recorded restart action %s", replay.Action))
+		}
+	}
 
 	if err := st.Execute(action); err != nil {
 		cc.handleJobError(queue, req, st, err, delayAct.action)
