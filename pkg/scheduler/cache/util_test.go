@@ -18,10 +18,12 @@ package cache
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -138,6 +140,108 @@ func TestRemoveVolcanoSchGate(t *testing.T) {
 				if updatedPod.Spec.SchedulingGates[i].Name != expectedGate.Name {
 					t.Errorf("Mismatch at index %d: expected gate %q, got %q",
 						i, expectedGate.Name, updatedPod.Spec.SchedulingGates[i].Name)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveVolcanoPolicySyncGate(t *testing.T) {
+	tests := []struct {
+		name             string
+		pod              *v1.Pod
+		expectedUID      types.UID
+		expectedRevision string
+		wantGates        []v1.PodSchedulingGate
+		wantErrContains  string
+	}{
+		{
+			name: "removes only the policy gate",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "policy-pod",
+					Namespace:   "default",
+					UID:         types.UID("pod-1"),
+					Annotations: map[string]string{scheduling.PodGroupPolicyRequiredRevisionAnnotationKey: "7"},
+				},
+				Spec: v1.PodSpec{SchedulingGates: []v1.PodSchedulingGate{
+					{Name: "example.com/other"},
+					{Name: scheduling.PodGroupPolicySyncGateKey},
+				}},
+			},
+			expectedUID:      types.UID("pod-1"),
+			expectedRevision: "7",
+			wantGates:        []v1.PodSchedulingGate{{Name: "example.com/other"}},
+		},
+		{
+			name: "revision mismatch leaves pod unchanged",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "policy-pod",
+					Namespace:   "default",
+					UID:         types.UID("pod-1"),
+					Annotations: map[string]string{scheduling.PodGroupPolicyRequiredRevisionAnnotationKey: "8"},
+				},
+				Spec: v1.PodSpec{SchedulingGates: []v1.PodSchedulingGate{{Name: scheduling.PodGroupPolicySyncGateKey}}},
+			},
+			expectedUID:      types.UID("pod-1"),
+			expectedRevision: "7",
+			wantGates:        []v1.PodSchedulingGate{{Name: scheduling.PodGroupPolicySyncGateKey}},
+		},
+		{
+			name: "uid mismatch rejects update",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "policy-pod",
+					Namespace:   "default",
+					UID:         types.UID("replacement"),
+					Annotations: map[string]string{scheduling.PodGroupPolicyRequiredRevisionAnnotationKey: "7"},
+				},
+				Spec: v1.PodSpec{SchedulingGates: []v1.PodSchedulingGate{{Name: scheduling.PodGroupPolicySyncGateKey}}},
+			},
+			expectedUID:      types.UID("pod-1"),
+			expectedRevision: "7",
+			wantGates:        []v1.PodSchedulingGate{{Name: scheduling.PodGroupPolicySyncGateKey}},
+			wantErrContains:  "was replaced",
+		},
+		{
+			name:             "missing pod is idempotent",
+			expectedUID:      types.UID("pod-1"),
+			expectedRevision: "7",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var kubeClient *fake.Clientset
+			if tt.pod != nil {
+				kubeClient = fake.NewSimpleClientset(tt.pod)
+			} else {
+				kubeClient = fake.NewSimpleClientset()
+			}
+
+			err := RemoveVolcanoPolicySyncGate(kubeClient, "default", "policy-pod", tt.expectedUID, tt.expectedRevision)
+			if tt.wantErrContains == "" {
+				if err != nil {
+					t.Fatalf("RemoveVolcanoPolicySyncGate returned an unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErrContains) {
+				t.Fatalf("error = %v, want substring %q", err, tt.wantErrContains)
+			}
+
+			if tt.pod == nil {
+				return
+			}
+			updatedPod, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "policy-pod", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to fetch updated pod: %v", err)
+			}
+			if len(updatedPod.Spec.SchedulingGates) != len(tt.wantGates) {
+				t.Fatalf("gates = %v, want %v", updatedPod.Spec.SchedulingGates, tt.wantGates)
+			}
+			for i := range tt.wantGates {
+				if updatedPod.Spec.SchedulingGates[i].Name != tt.wantGates[i].Name {
+					t.Errorf("gate %d = %q, want %q", i, updatedPod.Spec.SchedulingGates[i].Name, tt.wantGates[i].Name)
 				}
 			}
 		})

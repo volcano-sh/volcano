@@ -925,6 +925,20 @@ func (cc *jobcontroller) getMinTaskMember(task batch.TaskSpec) int32 {
 
 func (cc *jobcontroller) shouldUpdateExistingPodGroup(pg *scheduling.PodGroup, job *batch.Job) bool {
 	pgShouldUpdate := false
+	// Creation already copies Job annotations. Publish revision changes in
+	// the same PodGroup update as minMember and subgroup changes.
+	if utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) {
+		const key = scheduling.PodGroupPolicyRevisionAnnotationKey
+		if revision := job.Annotations[key]; revision != pg.Annotations[key] {
+			if revision == "" {
+				delete(pg.Annotations, key)
+			} else {
+				metav1.SetMetaDataAnnotation(&pg.ObjectMeta, key, revision)
+			}
+			pgShouldUpdate = true
+		}
+	}
+
 	if pg.Spec.PriorityClassName != job.Spec.PriorityClassName {
 		pg.Spec.PriorityClassName = job.Spec.PriorityClassName
 		pgShouldUpdate = true

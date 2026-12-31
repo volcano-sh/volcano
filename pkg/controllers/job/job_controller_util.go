@@ -18,6 +18,7 @@ package job
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	quotav1 "k8s.io/apiserver/pkg/quota/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
@@ -37,6 +39,7 @@ import (
 	jobhelpers "volcano.sh/volcano/pkg/controllers/job/helpers"
 	"volcano.sh/volcano/pkg/controllers/job/state"
 	"volcano.sh/volcano/pkg/controllers/util"
+	"volcano.sh/volcano/pkg/features"
 )
 
 // MakePodName append podname,jobname,taskName and index and returns the string.
@@ -124,6 +127,18 @@ func createJobPod(job *batch.Job, template *v1.PodTemplateSpec, ix int, jobForwa
 	}
 
 	if len(job.Annotations) > 0 {
+		// The PodGroup lister can still contain the previous policy after an
+		// update. Use the same desired revision that was published with the spec.
+		revision := job.Annotations[schedulingv2.PodGroupPolicyRevisionAnnotationKey]
+		if revision != "" && utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) &&
+			pod.Spec.NodeName == "" && pod.Spec.SchedulerName != "" &&
+			pod.Spec.SchedulerName != v1.DefaultSchedulerName && pod.Spec.SchedulerName == job.Spec.SchedulerName {
+			pod.Annotations[schedulingv2.PodGroupPolicyRequiredRevisionAnnotationKey] = revision
+			gate := v1.PodSchedulingGate{Name: schedulingv2.PodGroupPolicySyncGateKey}
+			if !slices.Contains(pod.Spec.SchedulingGates, gate) {
+				pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, gate)
+			}
+		}
 		if value, found := job.Annotations[schedulingv2.PodPreemptable]; found {
 			pod.Annotations[schedulingv2.PodPreemptable] = value
 		}

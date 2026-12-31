@@ -357,6 +357,10 @@ func (alloc *Action) organizeJobWorksheet(job *api.JobInfo) *JobWorksheet {
 
 			// Skip tasks with external (non-Volcano) scheduling gates
 			// Allow Volcano-managed gates (they'll be handled by capacity plugin)
+			if task.IsPolicySyncBlocked() {
+				klog.V(4).Infof("Task <%v/%v> is waiting for its PodGroup policy revision", task.Namespace, task.Name)
+				continue
+			}
 			if task.SchGated && !api.HasOnlyVolcanoSchedulingGate(task.Pod) {
 				klog.V(4).Infof("Task <%v/%v> has external scheduling gate, skip it.",
 					task.Namespace, task.Name)
@@ -1036,7 +1040,7 @@ func (alloc *Action) allocateResourcesForTasks(subJob *api.SubJobInfo, tasks *ut
 
 		// Skip gated tasks. If someone added the Volcano gate without the opt-in annotation,
 		// warn them since the gate will never be removed automatically.
-		if task.SchGated {
+		if task.SchGated || task.IsPolicySyncBlocked() {
 			if api.HasOnlyVolcanoSchedulingGate(task.Pod) && !api.HasQueueAllocationGateAnnotation(task.Pod) {
 				klog.Warningf("Task %s/%s has Volcano scheduling gate but missing the opt-in annotation %q; gate will not be removed automatically",
 					task.Namespace, task.Name, schedulingv1beta1.QueueAllocationGateKey)

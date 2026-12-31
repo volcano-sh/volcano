@@ -168,7 +168,7 @@ func (backfill *Action) pickUpPendingTasks(ssn *framework.Session) []*api.TaskIn
 				continue
 			}
 
-			if task.SchGated {
+			if task.SchGated || task.IsPolicySyncBlocked() {
 				continue
 			}
 

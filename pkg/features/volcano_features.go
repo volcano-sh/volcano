@@ -54,6 +54,10 @@ const (
 	// scale-ups for pods that are simply waiting for queue admission.
 	SchedulingGatesQueueAdmission featuregate.Feature = "SchedulingGatesQueueAdmission"
 
+	// PodGroupPolicySync prevents Pods from entering scheduling until the
+	// scheduler has observed the PodGroup policy revision they require.
+	PodGroupPolicySync featuregate.Feature = "PodGroupPolicySync"
+
 	// UnschedulableJobCache enables cache-based skipping for jobs that stayed
 	// unschedulable in previous sessions and are retried only on subscribed
 	// cluster events or watchdog expiry.
@@ -80,5 +84,6 @@ var defaultVolcanoFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec
 	ResourceTopology:              {Default: true, PreRelease: featuregate.Alpha},
 	CronVolcanoJobSupport:         {Default: true, PreRelease: featuregate.Alpha},
 	SchedulingGatesQueueAdmission: {Default: false, PreRelease: featuregate.Alpha},
+	PodGroupPolicySync:            {Default: false, PreRelease: featuregate.Alpha},
 	UnschedulableJobCache:         {Default: false, PreRelease: featuregate.Alpha},
 }

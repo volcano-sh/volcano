@@ -143,7 +143,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 		underRequestByQueue[job.Queue] = append(underRequestByQueue[job.Queue], job)
 		preemptorTasks[job.UID] = util.NewPriorityQueue(ssn.TaskOrderFn)
 		for _, task := range job.TaskStatusIndex[api.Pending] {
-			if task.SchGated {
+			if task.SchGated || task.IsPolicySyncBlocked() {
 				continue
 			}
 			preemptorTasks[job.UID].Push(task)
@@ -242,7 +242,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			intraJobPreemptors := util.NewPriorityQueue(ssn.TaskOrderFn)
 			for _, task := range job.TaskStatusIndex[api.Pending] {
 				// Again, skip scheduling gated tasks
-				if task.SchGated {
+				if task.SchGated || task.IsPolicySyncBlocked() {
 					continue
 				}
 				intraJobPreemptors.Push(task)

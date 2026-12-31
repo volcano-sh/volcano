@@ -853,6 +853,14 @@ func (ssn *Session) CreateBindContext(task *api.TaskInfo) *cache.BindContext {
 		TaskInfo:   task,
 		Extensions: make(map[string]cache.BindContextExtension),
 	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) {
+		if requiredRevision := api.PodGroupPolicyRequiredRevision(task.Pod); requiredRevision != "" {
+			if job, found := ssn.Jobs[task.Job]; found && job.PodGroup != nil {
+				bindContext.PodGroupUID = job.PodGroup.UID
+				bindContext.PolicyRevision = api.PodGroupPolicyRevision(job.PodGroup)
+			}
+		}
+	}
 
 	for _, plugin := range ssn.plugins {
 		// If the plugin implements the BindContextHandler interface, call the SetupBindContextExtension method.
@@ -876,13 +884,41 @@ func (ssn *Session) InitCycleState() {
 
 		for _, task := range job.TaskStatusIndex[api.Pending] {
 			// Skip tasks whose pod are scheduling gated
-			if task.SchGated {
+			if task.SchGated || task.IsPolicySyncBlocked() {
 				continue
 			}
 
 			// Init cycle state for the pod to share it with other extension points
 			state := k8sframework.NewCycleState()
 			ssn.cycleStatesMap.Store(task.UID, state)
+		}
+	}
+}
+
+// refreshPolicySyncTasks marks tasks whose required PodGroup policy is not
+// available in this session. A matching policy gate is removed asynchronously,
+// but the task remains blocked until a later informer update is included in a
+// fresh session snapshot.
+func (ssn *Session) refreshPolicySyncTasks() {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) {
+		return
+	}
+	for _, job := range ssn.Jobs {
+		policyRevision := ""
+		if job.PodGroup != nil {
+			policyRevision = api.PodGroupPolicyRevision(job.PodGroup)
+		}
+		for _, task := range job.TaskStatusIndex[api.Pending] {
+			requiredRevision := api.PodGroupPolicyRequiredRevision(task.Pod)
+			task.PolicySyncBlocked = requiredRevision != "" && requiredRevision != policyRevision
+			if requiredRevision == "" || requiredRevision != policyRevision || !api.HasPodGroupPolicySyncGate(task.Pod) {
+				continue
+			}
+
+			task.PolicySyncBlocked = true
+			if ssn.schGateManager != nil {
+				ssn.schGateManager.EnqueuePolicySync(task)
+			}
 		}
 	}
 }
@@ -981,6 +1017,7 @@ func (ssn *Session) SchGateManager() *gate.SchGateManager {
 // SetSchGateManager sets the gate manager on the session.
 func (ssn *Session) SetSchGateManager(m *gate.SchGateManager) {
 	ssn.schGateManager = m
+	ssn.refreshPolicySyncTasks()
 }
 
 // VCClient returns the volcano client

@@ -1651,7 +1651,7 @@ func (cp *capacityPlugin) buildQueueReservedTasksCache(ssn *framework.Session) {
 
 	for _, job := range ssn.Jobs {
 		for _, task := range job.TaskStatusIndex[api.Pending] {
-			if !task.SchGated && api.HasQueueAllocationGateAnnotation(task.Pod) {
+			if !task.SchGated && !task.IsPolicySyncBlocked() && api.HasQueueAllocationGateAnnotation(task.Pod) {
 				cp.addTaskToReservedCache(job.Queue, task)
 			}
 		}

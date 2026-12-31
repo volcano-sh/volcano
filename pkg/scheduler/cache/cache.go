@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -235,6 +236,10 @@ type BindNumaReservation interface {
 
 type BindContext struct {
 	TaskInfo *schedulingapi.TaskInfo
+	// PodGroupUID and PolicyRevision identify the scheduling policy used by the
+	// session that produced this bind decision. They are empty for legacy tasks.
+	PodGroupUID    types.UID
+	PolicyRevision string
 	// Extensions stores extra bind context information of each plugin
 	Extensions map[string]BindContextExtension
 }
@@ -1114,9 +1119,32 @@ func (sc *SchedulerCache) Evict(taskInfo *schedulingapi.TaskInfo, reason string)
 
 // Bind binds task to the target host.
 func (sc *SchedulerCache) Bind(ctx context.Context, bindContexts []*BindContext, preBinders map[string]PreBinder) {
-	readyToBindTasks := make([]*schedulingapi.TaskInfo, len(bindContexts))
+	validBindContexts := make([]*BindContext, 0, len(bindContexts))
+	for _, bindContext := range bindContexts {
+		if err := sc.validateBindContext(bindContext); err != nil {
+			if bindContext == nil || bindContext.TaskInfo == nil {
+				klog.V(3).Infof("Discarding invalid bind decision: %v", err)
+				continue
+			}
+			klog.V(3).Infof("Discarding stale bind decision for task %s/%s: %v",
+				bindContext.TaskInfo.Namespace, bindContext.TaskInfo.Name, err)
+			for _, preBinder := range preBinders {
+				if preBinder != nil {
+					preBinder.PreBindRollBack(ctx, bindContext)
+				}
+			}
+			sc.resyncTask(bindContext.TaskInfo)
+			continue
+		}
+		validBindContexts = append(validBindContexts, bindContext)
+	}
+	if len(validBindContexts) == 0 {
+		return
+	}
+
+	readyToBindTasks := make([]*schedulingapi.TaskInfo, len(validBindContexts))
 	for index := range readyToBindTasks {
-		readyToBindTasks[index] = bindContexts[index].TaskInfo
+		readyToBindTasks[index] = validBindContexts[index].TaskInfo
 	}
 	tmp := time.Now()
 	errMsg := sc.Binder.Bind(sc.kubeClient, readyToBindTasks)
@@ -1126,7 +1154,7 @@ func (sc *SchedulerCache) Bind(ctx context.Context, bindContexts []*BindContext,
 		klog.V(3).Infof("There are %d tasks in total and %d binds failed, latency %v", len(readyToBindTasks), len(errMsg), time.Since(tmp))
 	}
 
-	for _, bindContext := range bindContexts {
+	for _, bindContext := range validBindContexts {
 		if reason, ok := errMsg[bindContext.TaskInfo.UID]; !ok {
 			sc.Recorder.Eventf(bindContext.TaskInfo.Pod, v1.EventTypeNormal, "Scheduled", "Successfully assigned %v/%v to %v", bindContext.TaskInfo.Namespace, bindContext.TaskInfo.Name, bindContext.TaskInfo.NodeName)
 		} else {
@@ -1145,6 +1173,48 @@ func (sc *SchedulerCache) Bind(ctx context.Context, bindContexts []*BindContext,
 			sc.resyncTask(bindContext.TaskInfo)
 		}
 	}
+}
+
+func (sc *SchedulerCache) validateBindContext(bindContext *BindContext) error {
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	return sc.validateBindContextLocked(bindContext)
+}
+
+func (sc *SchedulerCache) validateBindContextLocked(bindContext *BindContext) error {
+	if bindContext == nil || bindContext.TaskInfo == nil {
+		return fmt.Errorf("bind context or task is nil")
+	}
+	if !utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) {
+		return nil
+	}
+	job, task, err := sc.findJobAndTask(bindContext.TaskInfo)
+	if err != nil {
+		return err
+	}
+	requiredRevision := schedulingapi.PodGroupPolicyRequiredRevision(task.Pod)
+	if requiredRevision == "" {
+		return nil
+	}
+	if bindContext.PolicyRevision == "" {
+		return fmt.Errorf("PodGroup policy revision is unavailable for required revision %q", requiredRevision)
+	}
+	if job.PodGroup == nil {
+		return fmt.Errorf("PodGroup is no longer present")
+	}
+	if bindContext.PodGroupUID != "" && job.PodGroup.UID != bindContext.PodGroupUID {
+		return fmt.Errorf("PodGroup UID changed from %s to %s", bindContext.PodGroupUID, job.PodGroup.UID)
+	}
+	if apiRevision := schedulingapi.PodGroupPolicyRevision(job.PodGroup); apiRevision != bindContext.PolicyRevision {
+		return fmt.Errorf("PodGroup policy revision changed from %q to %q", bindContext.PolicyRevision, apiRevision)
+	}
+	if requiredRevision != bindContext.PolicyRevision {
+		return fmt.Errorf("Pod requires policy revision %q, decision used %q", requiredRevision, bindContext.PolicyRevision)
+	}
+	if schedulingapi.HasPodGroupPolicySyncGate(task.Pod) {
+		return fmt.Errorf("Pod still has the policy synchronization gate")
+	}
+	return nil
 }
 
 // BindPodGroup binds job to silo cluster
@@ -1527,6 +1597,9 @@ func (sc *SchedulerCache) AddBindTask(bindContext *BindContext) error {
 	if err != nil {
 		return err
 	}
+	if err := sc.validateBindContextLocked(bindContext); err != nil {
+		return err
+	}
 
 	node, found := sc.Nodes[bindContext.TaskInfo.NodeName]
 	if !found {
@@ -1900,7 +1973,7 @@ func (sc *SchedulerCache) RecordJobStatusEvent(job *schedulingapi.JobInfo, updat
 
 			// The pod of a scheduling gated task is given
 			// the ScheduleGated condition by the api-server. Do not change it.
-			if taskInfo.SchGated {
+			if taskInfo.SchGated || taskInfo.IsPolicySyncBlocked() {
 				return
 			}
 

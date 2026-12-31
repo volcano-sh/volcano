@@ -84,6 +84,7 @@ func OpenSession(schedulerCache cache.Cache, tiers []conf.Tier, configurations [
 		}
 	}
 
+	ssn.refreshPolicySyncTasks()
 	ssn.InitCycleState()
 	ssn.applyCachedSkips()
 	metrics.UpdateOpenSessionDuration(time.Since(openStart))

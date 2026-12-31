@@ -259,7 +259,7 @@ func (sji *SubJobInfo) ReadyTaskNum() int32 {
 func (sji *SubJobInfo) PendingBestEffortTaskNum() int32 {
 	count := 0
 	for _, task := range sji.TaskStatusIndex[Pending] {
-		if !task.HasSchedulingResourceRequests() {
+		if !task.IsPolicySyncBlocked() && !task.HasSchedulingResourceRequests() {
 			count++
 		}
 	}
@@ -307,7 +307,7 @@ func (sji *SubJobInfo) GetMinResources() *Resource {
 	requests := make([]*Resource, 0, len(sji.TaskStatusIndex[Pending]))
 	names := sets.New[v1.ResourceName](v1.ResourceCPU, v1.ResourceMemory)
 	for _, task := range sji.TaskStatusIndex[Pending] {
-		if !task.HasSchedulingResourceRequests() {
+		if task.IsPolicySyncBlocked() || !task.HasSchedulingResourceRequests() {
 			continue
 		}
 		requests = append(requests, task.InitResreq)
