@@ -289,7 +289,12 @@ func (hni *HyperNodesInfo) Generation() uint64 {
 
 // DeleteHyperNode deletes a HyperNode from the cache and update hyperNode tree.
 func (hni *HyperNodesInfo) DeleteHyperNode(name string) error {
-	_, exists := hni.hyperNodes[name]
+	// Deletion must be idempotent: rebuilding the ancestors of a HyperNode that is
+	// already gone would link a placeholder for it back to its parent.
+	if _, exists := hni.hyperNodes[name]; !exists {
+		return nil
+	}
+
 	hni.markHyperNodeIsDeleting(name)
 	if err := hni.updateAncestors(name); err != nil {
 		return err
@@ -298,9 +303,7 @@ func (hni *HyperNodesInfo) DeleteHyperNode(name string) error {
 
 	// We can safely delete hyperNode after updated ancestors.
 	hni.deleteHyperNode(name)
-	if exists {
-		hni.generation.Add(1)
-	}
+	hni.generation.Add(1)
 	return nil
 }
 
@@ -311,7 +314,11 @@ func (hni *HyperNodesInfo) UpdateHyperNode(hn *topologyv1alpha1.HyperNode) error
 	specChanged := true
 	membersChanged := true
 	tierChanged := true
-	if exists && old.HyperNode != nil {
+	if exists && old.isDeleting {
+		// A failed deletion left the HyperNode in the cache and it was recreated
+		// before the retry. Clear the mark and rebuild even if the spec is unchanged.
+		old.isDeleting = false
+	} else if exists && old.HyperNode != nil {
 		oldSpec := old.HyperNode.Spec
 		tierChanged = oldSpec.Tier != hn.Spec.Tier
 		membersChanged = !equality.Semantic.DeepEqual(oldSpec.Members, hn.Spec.Members)
@@ -465,6 +472,12 @@ func (hni *HyperNodesInfo) BuildHyperNodeCache(hn *HyperNodeInfo, processed sets
 			// HyperNode member does not support regex match.
 			memberName := hni.exactMatchMember(member.Selector)
 			if memberName == "" {
+				continue
+			}
+
+			// A member that is being deleted must not be linked back, it is
+			// about to be removed from the cache.
+			if child, ok := hni.hyperNodes[memberName]; ok && child.isDeleting {
 				continue
 			}
 
