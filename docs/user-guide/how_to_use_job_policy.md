@@ -22,7 +22,7 @@ the task policy.
 | 5  | `Unknown`       | Check whether the status of a volcano job is `Unknown`. The most possible factor is task unschedulable. It is triggered when part pods can't be scheduled while some are already running in gang-scheduling case. |
 | 6  | `*`             | It means all the events, which is not so common used.                                                             |
 
-* Currently, Volcano provides **5 built-in actions** for users. The details are as follows.
+* Currently, Volcano provides **7 built-in actions** for users. The details are as follows.
 
 | ID | Action             | Description                                                                                                  |
 |----|--------------------|--------------------------------------------------------------------------------------------------------------|
@@ -174,9 +174,9 @@ spec:
     - replicas: 1
       name: ps
       policies:
-        - events: PodFailed   # Task level policy. If any pod fails in this task, restart the pod.
+        - events: [PodFailed]   # Task level policy. If any pod fails in this task, restart the pod.
           action: RestartPod
-        - events: PodEvicted   # Task level policy. If any pod is evicted in this task, restart the job after 10 minutes.
+        - events: [PodEvicted]   # Task level policy. If any pod is evicted in this task, restart the job after 10 minutes.
           action: RestartJob
           timeout: 10m
       template:
