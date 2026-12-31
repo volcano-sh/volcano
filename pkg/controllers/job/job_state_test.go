@@ -361,13 +361,14 @@ func TestFinishedState_Execute(t *testing.T) {
 	namespace := "test"
 
 	testcases := []struct {
-		Name        string
-		JobInfo     *apis.JobInfo
-		Action      busv1alpha1.Action
-		ExpectedVal error
+		Name               string
+		JobInfo            *apis.JobInfo
+		Action             state.Action
+		ExpectedPhase      v1alpha1.JobPhase
+		ExpectedRetryCount int32
 	}{
 		{
-			Name: "FinishedState Test Case",
+			Name: "FinishedState- Completed job with ResumeJobAction case",
 			JobInfo: &apis.JobInfo{
 				Namespace: namespace,
 				Name:      "jobinfo1",
@@ -384,13 +385,215 @@ func TestFinishedState_Execute(t *testing.T) {
 					},
 				},
 			},
-			Action:      busv1alpha1.ResumeJobAction,
-			ExpectedVal: nil,
+			Action:             state.Action{Action: busv1alpha1.ResumeJobAction},
+			ExpectedPhase:      v1alpha1.Completed,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Failed job with RestartJobAction re-enters Restarting",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+					},
+					Status: v1alpha1.JobStatus{
+						RetryCount: 0,
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Failed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+					"task2": {
+						"pod2": buildPod(namespace, "pod2", v1.PodSucceeded, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.RestartJobAction},
+			ExpectedPhase:      v1alpha1.Restarting,
+			ExpectedRetryCount: 1,
+		},
+		{
+			Name: "FinishedState- Failed job with preempted RestartJobAction re-enters Restarting without consuming a retry",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Spec: v1alpha1.JobSpec{
+						MaxRetry: 3,
+					},
+					Status: v1alpha1.JobStatus{
+						RetryCount: 0,
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Failed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.RestartJobAction, Preempted: true},
+			ExpectedPhase:      v1alpha1.Restarting,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Failed job with SyncJobAction keeps the original behavior",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Status: v1alpha1.JobStatus{
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Failed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.SyncJobAction},
+			ExpectedPhase:      v1alpha1.Failed,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Failed job with AbortJobAction keeps the original behavior",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Status: v1alpha1.JobStatus{
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Failed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.AbortJobAction},
+			ExpectedPhase:      v1alpha1.Failed,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Failed job with RestartPodAction keeps the original behavior",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Status: v1alpha1.JobStatus{
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Failed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.RestartPodAction},
+			ExpectedPhase:      v1alpha1.Failed,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Completed job with RestartJobAction is not restarted",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Status: v1alpha1.JobStatus{
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Completed,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodSucceeded, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.RestartJobAction},
+			ExpectedPhase:      v1alpha1.Completed,
+			ExpectedRetryCount: 0,
+		},
+		{
+			Name: "FinishedState- Terminated job with RestartJobAction is not restarted",
+			JobInfo: &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job: &v1alpha1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "Job1",
+						Namespace:       namespace,
+						ResourceVersion: "100",
+					},
+					Status: v1alpha1.JobStatus{
+						State: v1alpha1.JobState{
+							Phase: v1alpha1.Terminated,
+						},
+					},
+				},
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodSucceeded, nil),
+					},
+				},
+			},
+			Action:             state.Action{Action: busv1alpha1.RestartJobAction},
+			ExpectedPhase:      v1alpha1.Terminated,
+			ExpectedRetryCount: 0,
 		},
 	}
 
 	for _, testcase := range testcases {
 		t.Run(testcase.Name, func(t *testing.T) {
+			testJobUID(testcase.JobInfo.Job)
 			testState := state.NewState(testcase.JobInfo)
 
 			fakecontroller := newFakeController()
@@ -406,9 +609,205 @@ func TestFinishedState_Execute(t *testing.T) {
 				t.Error("Error while adding Job in cache")
 			}
 
-			err = testState.Execute(state.Action{Action: testcase.Action})
+			err = testState.Execute(testcase.Action)
 			if err != nil {
 				t.Errorf("Expected Error not to occur but got: %s", err)
+			}
+
+			jobInfo, err := fakecontroller.cache.Get(testcase.JobInfo.Job.UID)
+			if err != nil {
+				t.Error("Error while retrieving value from Cache")
+			}
+
+			if jobInfo.Job.Status.State.Phase != testcase.ExpectedPhase {
+				t.Errorf("Expected Job phase to be %s, but got %s", testcase.ExpectedPhase, jobInfo.Job.Status.State.Phase)
+			}
+			if jobInfo.Job.Status.RetryCount != testcase.ExpectedRetryCount {
+				t.Errorf("Expected RetryCount to be %d, but got %d", testcase.ExpectedRetryCount, jobInfo.Job.Status.RetryCount)
+			}
+		})
+	}
+}
+
+// TestFinishedStateRestartRecovery drives the multi-round state machine that
+// follows a stranded RestartJob on a failed job (issue #3967): the request
+// must re-enter Restarting, and the rounds processed by restartingState must
+// converge to Pending when retries are left, or back to Failed when the
+// retry budget is exhausted, without counting the convergence rounds again.
+func TestFinishedStateRestartRecovery(t *testing.T) {
+	namespace := "test"
+	const maxRetry = int32(3)
+
+	testcases := []struct {
+		Name            string
+		RetryCount      int32
+		ExpectedPhase   v1alpha1.JobPhase
+		ExpectedRetries int32
+	}{
+		{
+			Name:            "Failed job with retries left goes back to Pending",
+			RetryCount:      0,
+			ExpectedPhase:   v1alpha1.Pending,
+			ExpectedRetries: 1,
+		},
+		{
+			Name:            "Failed job with exhausted retries ends up Failed again",
+			RetryCount:      3,
+			ExpectedPhase:   v1alpha1.Failed,
+			ExpectedRetries: 4,
+		},
+	}
+
+	for _, testcase := range testcases {
+		t.Run(testcase.Name, func(t *testing.T) {
+			// Round 1: the job failed with one task succeeded and one task
+			// failed, and the in-flight RestartJob request reaches the job
+			// only after it has entered the finished state.
+			failedJob := &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "Job1",
+					Namespace:       namespace,
+					ResourceVersion: "100",
+				},
+				Spec: v1alpha1.JobSpec{
+					MaxRetry: maxRetry,
+					Tasks: []v1alpha1.TaskSpec{
+						{
+							Name:     "task1",
+							Replicas: 1,
+						},
+						{
+							Name:     "task2",
+							Replicas: 1,
+						},
+					},
+				},
+				Status: v1alpha1.JobStatus{
+					RetryCount: testcase.RetryCount,
+					State: v1alpha1.JobState{
+						Phase: v1alpha1.Failed,
+					},
+				},
+			}
+			failedInfo := &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job:       failedJob,
+				Pods: map[string]map[string]*v1.Pod{
+					"task1": {
+						"pod1": buildPod(namespace, "pod1", v1.PodFailed, nil),
+					},
+					"task2": {
+						"pod2": buildPod(namespace, "pod2", v1.PodSucceeded, nil),
+					},
+				},
+			}
+			testJobUID(failedInfo.Job)
+
+			fakecontroller := newFakeController()
+			state.KillJob = fakecontroller.killJob
+
+			_, err := fakecontroller.vcClient.BatchV1alpha1().Jobs(namespace).Create(context.TODO(), failedInfo.Job, metav1.CreateOptions{})
+			if err != nil {
+				t.Error("Error while creating Job")
+			}
+
+			err = fakecontroller.cache.Add(failedInfo.Job)
+			if err != nil {
+				t.Error("Error while adding Job in cache")
+			}
+
+			err = state.NewState(failedInfo).Execute(state.Action{Action: busv1alpha1.RestartJobAction})
+			if err != nil {
+				t.Errorf("Expected Error not to occur but got: %s", err)
+			}
+
+			restartedInfo, err := fakecontroller.cache.Get(failedInfo.Job.UID)
+			if err != nil {
+				t.Error("Error while retrieving value from Cache")
+			}
+			if restartedInfo.Job.Status.State.Phase != v1alpha1.Restarting {
+				t.Errorf("Expected Job phase to be %s after the stranded restart, but got %s",
+					v1alpha1.Restarting, restartedInfo.Job.Status.State.Phase)
+			}
+			if restartedInfo.Job.Status.RetryCount != testcase.RetryCount+1 {
+				t.Errorf("Expected RetryCount to be %d after the stranded restart, but got %d",
+					testcase.RetryCount+1, restartedInfo.Job.Status.RetryCount)
+			}
+			// The kill bumps the job version, so requests from the failed
+			// round cannot interfere with the new round.
+			if restartedInfo.Job.Status.Version != 1 {
+				t.Errorf("Expected job version to be bumped to 1, but got %d", restartedInfo.Job.Status.Version)
+			}
+
+			// Round 2: the killed pods are gone from the informer cache and
+			// the next request is routed to restartingState, which must
+			// converge the restart instead of leaving the job stranded.
+			restartingJob := &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "Job1",
+					Namespace:       namespace,
+					ResourceVersion: "100",
+				},
+				Spec: v1alpha1.JobSpec{
+					MaxRetry: maxRetry,
+					Tasks: []v1alpha1.TaskSpec{
+						{
+							Name:     "task1",
+							Replicas: 1,
+						},
+						{
+							Name:     "task2",
+							Replicas: 1,
+						},
+					},
+				},
+				Status: v1alpha1.JobStatus{
+					RetryCount:   restartedInfo.Job.Status.RetryCount,
+					MinAvailable: 1,
+					Terminating:  0,
+					Version:      restartedInfo.Job.Status.Version,
+					State: v1alpha1.JobState{
+						Phase: v1alpha1.Restarting,
+					},
+				},
+			}
+			restartingInfo := &apis.JobInfo{
+				Namespace: namespace,
+				Name:      "jobinfo1",
+				Job:       restartingJob,
+			}
+			testJobUID(restartingInfo.Job)
+
+			convergeController := newFakeController()
+			state.KillJob = convergeController.killJob
+
+			_, err = convergeController.vcClient.BatchV1alpha1().Jobs(namespace).Create(context.TODO(), restartingInfo.Job, metav1.CreateOptions{})
+			if err != nil {
+				t.Error("Error while creating Job")
+			}
+
+			err = convergeController.cache.Add(restartingInfo.Job)
+			if err != nil {
+				t.Error("Error while adding Job in cache")
+			}
+
+			err = state.NewState(restartingInfo).Execute(state.Action{Action: busv1alpha1.RestartJobAction})
+			if err != nil {
+				t.Errorf("Expected Error not to occur but got: %s", err)
+			}
+
+			convergedInfo, err := convergeController.cache.Get(restartingInfo.Job.UID)
+			if err != nil {
+				t.Error("Error while retrieving value from Cache")
+			}
+			if convergedInfo.Job.Status.State.Phase != testcase.ExpectedPhase {
+				t.Errorf("Expected Job phase to converge to %s, but got %s",
+					testcase.ExpectedPhase, convergedInfo.Job.Status.State.Phase)
+			}
+			if convergedInfo.Job.Status.RetryCount != testcase.ExpectedRetries {
+				t.Errorf("Expected RetryCount to stay %d after convergence, but got %d",
+					testcase.ExpectedRetries, convergedInfo.Job.Status.RetryCount)
 			}
 		})
 	}
