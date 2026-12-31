@@ -46,25 +46,17 @@ func TestHAMICoreFactory_AddPod(t *testing.T) {
 			wantUsedMem:  1000,
 			wantUsedCore: 25,
 		},
+		// Re-adding an already accounted pod is prevented by addResource, see
+		// TestAddSubResourceMultiContainer in device_info_test.go.
 		{
-			name: "duplicate add is a no-op",
+			name: "second container of the same pod accumulates",
 			setup: func(gd *GPUDevice) {
 				gd.UsedNum, gd.UsedMem, gd.UsedCore = 1, 1000, 25
 				gd.PodMap[podUID] = &GPUUsage{UsedMem: 1000, UsedCore: 25}
 			},
-			wantUsedNum:  1,
-			wantUsedMem:  1000,
-			wantUsedCore: 25,
-		},
-		{
-			name: "add after Allocate's TryAddPod and addToPodMap does not double-count",
-			setup: func(gd *GPUDevice) {
-				HAMICoreFactory{}.TryAddPod(gd, 1000, 25)
-				gd.PodMap[podUID] = &GPUUsage{UsedMem: 1000, UsedCore: 25}
-			},
-			wantUsedNum:  1,
-			wantUsedMem:  1000,
-			wantUsedCore: 25,
+			wantUsedNum:  2,
+			wantUsedMem:  2000,
+			wantUsedCore: 50,
 		},
 	}
 	for _, tc := range testCases {
@@ -121,5 +113,37 @@ func TestHAMICoreFactory_SubPodRemovesEntry(t *testing.T) {
 	}
 	if gd.UsedNum != 1 || gd.UsedMem != 1000 {
 		t.Errorf("re-AddPod after SubPod: got %d/%d, want 1/1000", gd.UsedNum, gd.UsedMem)
+	}
+}
+
+func TestHAMICoreFactory_SubPodTwoContainers(t *testing.T) {
+	const podUID = "pod-a"
+	f := HAMICoreFactory{}
+	gd := newHAMITestDevice()
+
+	for i := 0; i < 2; i++ {
+		if err := f.AddPod(gd, 1000, 25, podUID, gd.UUID); err != nil {
+			t.Fatalf("AddPod container %d: %v", i, err)
+		}
+	}
+	if err := f.SubPod(gd, 1000, 25, podUID, gd.UUID); err != nil {
+		t.Fatalf("SubPod first container: %v", err)
+	}
+	usage, ok := gd.PodMap[podUID]
+	if !ok {
+		t.Fatalf("PodMap entry removed while a container is still accounted")
+	}
+	if usage.UsedMem != 1000 || usage.UsedCore != 25 || gd.UsedNum != 1 || gd.UsedMem != 1000 {
+		t.Errorf("after first SubPod: entry %d/%d device %d/%d, want 1000/25 and 1/1000",
+			usage.UsedMem, usage.UsedCore, gd.UsedNum, gd.UsedMem)
+	}
+	if err := f.SubPod(gd, 1000, 25, podUID, gd.UUID); err != nil {
+		t.Fatalf("SubPod second container: %v", err)
+	}
+	if _, ok := gd.PodMap[podUID]; ok {
+		t.Errorf("SubPod left a stale PodMap entry")
+	}
+	if gd.UsedNum != 0 || gd.UsedMem != 0 || gd.UsedCore != 0 {
+		t.Errorf("after both SubPods: got %d/%d/%d, want 0/0/0", gd.UsedNum, gd.UsedMem, gd.UsedCore)
 	}
 }

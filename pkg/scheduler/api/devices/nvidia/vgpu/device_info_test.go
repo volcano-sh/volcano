@@ -199,6 +199,147 @@ func TestAddResourceSetsPodGroupKey(t *testing.T) {
 	}
 }
 
+// TestAddSubResourceMultiContainer covers pods whose containers share one
+// vGPU. Every container holds its own sharing slot, so UsedNum, UsedMem and
+// UsedCore count each container, and SubResource must return the device to
+// zero whichever path (Allocate or AddResource) accounted the pod.
+func TestAddSubResourceMultiContainer(t *testing.T) {
+	type usage struct {
+		num, mem, core uint
+	}
+	const twoOnSameGPU = "GPU-aaaa,NVIDIA,6000,50:;GPU-aaaa,NVIDIA,6000,50:"
+	testCases := []struct {
+		name string
+		ids  string
+		// allocated simulates Allocate: TryAddPod per container device, then
+		// addToPodMap, before the informer calls AddResource.
+		allocated bool
+		addTimes  int
+		wantAdded map[string]usage
+	}{
+		{
+			name:      "two containers on the same GPU",
+			ids:       twoOnSameGPU,
+			addTimes:  1,
+			wantAdded: map[string]usage{"GPU-aaaa": {2, 12000, 100}, "GPU-bbbb": {}},
+		},
+		{
+			name:      "AddResource twice does not double-count",
+			ids:       twoOnSameGPU,
+			addTimes:  2,
+			wantAdded: map[string]usage{"GPU-aaaa": {2, 12000, 100}, "GPU-bbbb": {}},
+		},
+		{
+			name:      "AddResource after Allocate does not double-count",
+			ids:       twoOnSameGPU,
+			allocated: true,
+			addTimes:  1,
+			wantAdded: map[string]usage{"GPU-aaaa": {2, 12000, 100}, "GPU-bbbb": {}},
+		},
+		{
+			name:      "release after Allocate without AddResource",
+			ids:       twoOnSameGPU,
+			allocated: true,
+			addTimes:  0,
+			wantAdded: map[string]usage{"GPU-aaaa": {2, 12000, 100}, "GPU-bbbb": {}},
+		},
+		{
+			name:      "memory-only and cores-only containers on the same GPU",
+			ids:       "GPU-aaaa,NVIDIA,6000,0:;GPU-aaaa,NVIDIA,0,50:",
+			addTimes:  1,
+			wantAdded: map[string]usage{"GPU-aaaa": {2, 6000, 50}, "GPU-bbbb": {}},
+		},
+		{
+			name:      "two containers on different GPUs",
+			ids:       "GPU-aaaa,NVIDIA,6000,50:;GPU-bbbb,NVIDIA,6000,50:",
+			addTimes:  1,
+			wantAdded: map[string]usage{"GPU-aaaa": {1, 6000, 50}, "GPU-bbbb": {1, 6000, 50}},
+		},
+		{
+			name:      "single container",
+			ids:       "GPU-aaaa,NVIDIA,6000,50:",
+			addTimes:  1,
+			wantAdded: map[string]usage{"GPU-aaaa": {1, 6000, 50}, "GPU-bbbb": {}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := &GPUDevices{
+				Name: "node-a",
+				Device: map[int]*GPUDevice{
+					0: {ID: 0, UUID: "GPU-aaaa", Number: 10, Memory: 24000, PodMap: map[string]*GPUUsage{}},
+					1: {ID: 1, UUID: "GPU-bbbb", Number: 10, Memory: 24000, PodMap: map[string]*GPUUsage{}},
+				},
+				Sharing: sharingRegistry[vGPUControllerHAMICore],
+			}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:         types.UID("pod-multi"),
+					Name:        "multi",
+					Namespace:   "default",
+					Annotations: map[string]string{AssignedIDsAnnotations: tc.ids},
+				},
+			}
+			podUID := string(pod.UID)
+			byUUID := func(uuid string) *GPUDevice {
+				for _, d := range gs.Device {
+					if d.UUID == uuid {
+						return d
+					}
+				}
+				t.Fatalf("device %s not found", uuid)
+				return nil
+			}
+
+			if tc.allocated {
+				for _, ctr := range DecodePodDevices(tc.ids) {
+					for _, cd := range ctr {
+						gs.Sharing.TryAddPod(byUUID(cd.UUID), cd.Usedmem, cd.Usedcores)
+					}
+				}
+				gs.addToPodMap(pod.Annotations, pod)
+			}
+			for i := 0; i < tc.addTimes; i++ {
+				gs.AddResource(pod)
+			}
+
+			for uuid, want := range tc.wantAdded {
+				d := byUUID(uuid)
+				got := usage{d.UsedNum, d.UsedMem, d.UsedCore}
+				if got != want {
+					t.Errorf("%s after add: got num/mem/core %v, want %v", uuid, got, want)
+				}
+				entry, ok := d.PodMap[podUID]
+				if want.num == 0 {
+					if ok {
+						t.Errorf("%s: unexpected PodMap entry %+v", uuid, *entry)
+					}
+					continue
+				}
+				if !ok {
+					t.Errorf("%s: PodMap entry missing after add", uuid)
+				} else if entry.UsedMem != want.mem || entry.UsedCore != want.core {
+					t.Errorf("%s: PodMap entry mem/core %d/%d, want %d/%d",
+						uuid, entry.UsedMem, entry.UsedCore, want.mem, want.core)
+				}
+			}
+
+			gs.SubResource(pod)
+
+			for uuid := range tc.wantAdded {
+				d := byUUID(uuid)
+				if got := (usage{d.UsedNum, d.UsedMem, d.UsedCore}); got != (usage{}) {
+					t.Errorf("%s after sub: got num/mem/core %v, want all zero", uuid, got)
+				}
+				if _, ok := d.PodMap[podUID]; ok {
+					t.Errorf("%s: PodMap entry left after SubResource", uuid)
+				}
+			}
+		})
+	}
+}
+
 func podWithVGPUAnnotations(phase string) *v1.Pod {
 	return &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

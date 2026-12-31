@@ -127,7 +127,7 @@ func (gs *GPUDevices) SubPodMetrics(index int, podUID, podName string) {
 	}
 	VGPUPodMemoryAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedMem))
 	VGPUPodCoreAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedCore))
-	if usage.UsedMem == 0 {
+	if usage.UsedMem == 0 && usage.UsedCore == 0 {
 		delete(gs.Device[index].PodMap, podUID)
 		VGPUPodMemoryAllocated.DeleteLabelValues(UUID, NodeName, podName)
 		VGPUPodCoreAllocated.DeleteLabelValues(UUID, NodeName, podName)
