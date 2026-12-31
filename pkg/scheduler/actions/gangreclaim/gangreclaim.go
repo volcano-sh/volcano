@@ -216,7 +216,7 @@ func (gr *Action) selectDomainBundles(ssn *framework.Session, lessQueueFn func(l
 	candidatesByJob := map[api.JobID][]*api.TaskInfo{}
 	for _, n := range domainNodes {
 		for _, taskOnNode := range n.Tasks {
-			if taskOnNode.Status != api.Running || !taskOnNode.Preemptable {
+			if !api.PreemptableStatus(taskOnNode.Status) || !taskOnNode.Preemptable {
 				continue
 			}
 			victimJob, found := ssn.Jobs[taskOnNode.Job]
