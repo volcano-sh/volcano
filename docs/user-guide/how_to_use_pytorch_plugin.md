@@ -25,6 +25,9 @@ The Pytorch Plugin will do the following:
 | 4    | wait-master-enabled  | bool   | false              | No       | Enable init container to wait for master                                             | --wait-master-enabled=true             |
 | 5    | wait-master-timeout  | int    | 300                | No       | Timeout in seconds for waiting master (only effective when wait-master-enabled=true) | --wait-master-timeout=600              |
 | 6    | wait-master-image    | string | busybox:1.36.1     | No       | Image for wait-for-master init container (only effective when wait-master-enabled=true) | --wait-master-image=busybox:latest  |
+| 7    | workers              | string |                    | No       | Comma separated list of worker role task names; takes precedence over worker when set | --workers=worker-a,worker-b           |
+| 8    | accelerator-resources | string |                   | No       | Comma separated extra accelerator resource names counted into WORLD_SIZE when using gpus mode | --accelerator-resources=example.com/xpu |
+| 9    | world-size-calculation | string | pods             | No       | How WORLD_SIZE is calculated: pods counts master and worker pods, gpus counts accelerator cards | --world-size-calculation=gpus         |
 
 ## Examples
 
@@ -72,6 +75,8 @@ spec:
 
 ## Notes
 
+* `--workers` takes precedence over `--worker` when both are set, and duplicate task names are ignored
+* `--world-size-calculation=gpus` counts accelerator cards in the master and worker containers; `--accelerator-resources` adds extra accelerator resource names to the defaults. If no accelerator cards are found, it falls back to counting pods
 * The `wait-for-master` init container feature is **disabled by default**. Enable it by setting `--wait-master-enabled=true`
 * When enabled, an init container will be added to worker pods to ensure the master is ready before starting workers
 * Default init container image is `busybox:1.36.1`, can be customized via `--wait-master-image`
