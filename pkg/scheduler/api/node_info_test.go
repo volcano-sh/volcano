@@ -21,6 +21,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -523,5 +525,94 @@ func TestNodeInfoClonePreservesUnassignedNumaPods(t *testing.T) {
 	clone.UnassignedNumaPods[PodMeta{UID: "uid-2", Name: "p2", Namespace: "ns1"}] = ResNumaSets{"cpu": cpuset.New(9)}
 	if !ni.UnassignedNumaPods[PodMeta{UID: "uid-2", Name: "p2", Namespace: "ns1"}]["cpu"].Equals(cpuset.New(0, 1)) {
 		t.Errorf("Clone mutation leaked back into original: %v", ni.UnassignedNumaPods)
+	}
+}
+
+func TestNodeInfoOversubscriptionAnnotations(t *testing.T) {
+	tests := []struct {
+		name            string
+		cpuAnnotation   string
+		memAnnotation   string
+		wantOversubCPU  float64
+		wantOversubMem  float64
+		wantIdleFitsPod bool
+	}{
+		{
+			name:            "valid oversubscription is added to the node",
+			cpuAnnotation:   "2000",
+			memAnnotation:   "2000000000",
+			wantOversubCPU:  2000,
+			wantOversubMem:  2000000000,
+			wantIdleFitsPod: true,
+		},
+		{
+			name:            "value out of float64 range is ignored",
+			cpuAnnotation:   "1e400",
+			memAnnotation:   "1e400",
+			wantOversubCPU:  0,
+			wantOversubMem:  0,
+			wantIdleFitsPod: false,
+		},
+		{
+			name:            "not a number is ignored",
+			cpuAnnotation:   "NaN",
+			memAnnotation:   "NaN",
+			wantOversubCPU:  0,
+			wantOversubMem:  0,
+			wantIdleFitsPod: false,
+		},
+		{
+			name:            "infinity is ignored",
+			cpuAnnotation:   "+Inf",
+			memAnnotation:   "Inf",
+			wantOversubCPU:  0,
+			wantOversubMem:  0,
+			wantIdleFitsPod: false,
+		},
+		{
+			name:            "negative value is ignored",
+			cpuAnnotation:   "-4000",
+			memAnnotation:   "-4000000000",
+			wantOversubCPU:  0,
+			wantOversubMem:  0,
+			wantIdleFitsPod: false,
+		},
+		{
+			name:            "unparsable value is ignored",
+			cpuAnnotation:   "4000m",
+			memAnnotation:   "4Gi",
+			wantOversubCPU:  0,
+			wantOversubMem:  0,
+			wantIdleFitsPod: false,
+		},
+	}
+
+	// The node offers 1 CPU and 1G of memory, so a 2 CPU request fits only
+	// when the oversubscription annotations really add capacity.
+	oversubscribedPod := buildPod("c1", "p1", "n1", v1.PodPending, BuildResourceList("2", "2G"), []metav1.OwnerReference{}, make(map[string]string))
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := buildNode("n1", nil, BuildResourceList("1", "1G", []ScalarResource{{Name: "pods", Value: "10"}}...))
+			node.Annotations = map[string]string{
+				OversubscriptionNode:   "true",
+				OversubscriptionCPU:    tt.cpuAnnotation,
+				OversubscriptionMemory: tt.memAnnotation,
+			}
+
+			ni := NewNodeInfo(node)
+			require.NotNil(t, ni.OversubscriptionResource)
+
+			assert.Equal(t, tt.wantOversubCPU, ni.OversubscriptionResource.MilliCPU)
+			assert.Equal(t, tt.wantOversubMem, ni.OversubscriptionResource.Memory)
+			assert.Equal(t, 1000+tt.wantOversubCPU, ni.Idle.MilliCPU)
+			assert.Equal(t, 1000+tt.wantOversubCPU, ni.Allocatable.MilliCPU)
+			assert.Equal(t, 1000+tt.wantOversubCPU, ni.Capacity.MilliCPU)
+			assert.Equal(t, tt.wantOversubCPU, NewNodeAllocatable(node).MilliCPU-1000)
+
+			// Resource comparisons decide whether a task may run on the node,
+			// so the accepted annotations must be the only ones that widen Idle.
+			assert.Equal(t, tt.wantIdleFitsPod, NewTaskInfo(oversubscribedPod).Resreq.LessEqual(ni.Idle, Zero))
+		})
 	}
 }

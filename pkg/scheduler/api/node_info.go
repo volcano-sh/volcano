@@ -18,6 +18,7 @@ package api
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -325,13 +326,29 @@ func nodeOversubscriptionResource(node *v1.Node) *Resource {
 	if node == nil {
 		return resource
 	}
-	if value, found := node.Annotations[OversubscriptionCPU]; found {
-		resource.MilliCPU, _ = strconv.ParseFloat(value, 64)
-	}
-	if value, found := node.Annotations[OversubscriptionMemory]; found {
-		resource.Memory, _ = strconv.ParseFloat(value, 64)
-	}
+	resource.MilliCPU = oversubscriptionQuantity(node, OversubscriptionCPU)
+	resource.Memory = oversubscriptionQuantity(node, OversubscriptionMemory)
 	return resource
+}
+
+// oversubscriptionQuantity reads one oversubscription annotation and drops any
+// value that is not a finite, non-negative number. A kubelet may write its own
+// Node annotations, and strconv.ParseFloat reports "1e400" as +Inf and accepts
+// "NaN", so an unchecked value lands in the node's Idle, Allocatable and
+// Capacity and then poisons every resource comparison made against that node:
+// +Inf makes any request fit, and NaN makes each comparison false.
+func oversubscriptionQuantity(node *v1.Node, annotation string) float64 {
+	value, found := node.Annotations[annotation]
+	if !found {
+		return 0
+	}
+	quantity, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(quantity) || math.IsInf(quantity, 0) || quantity < 0 {
+		klog.V(3).Infof("Ignored oversubscription annotation %s of node %s: %q is not a finite non-negative number",
+			annotation, node.Name, value)
+		return 0
+	}
+	return quantity
 }
 
 func (ni *NodeInfo) setNodeState(node *v1.Node) {
