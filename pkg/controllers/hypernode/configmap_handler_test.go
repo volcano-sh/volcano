@@ -142,13 +142,20 @@ func TestUpdateConfigMap(t *testing.T) {
 			Namespace: "test-namespace",
 		},
 		Data: map[string]string{
-			"key1": "value1",
+			config.DefaultConfigKey: "value1",
+			"key1":                  "value1",
 		},
 	}
 
-	newConfigMap := oldConfigMap.DeepCopy()
-	newConfigMap.Data["key2"] = "value2"
+	// An unrelated data change should not enqueue the ConfigMap.
+	unrelatedConfigMap := oldConfigMap.DeepCopy()
+	unrelatedConfigMap.Data["key2"] = "value2"
+	controller.updateConfigMap(oldConfigMap, unrelatedConfigMap)
+	assert.Equal(t, 0, controller.configMapQueue.Len())
 
+	// A change to the network topology config should enqueue the ConfigMap.
+	newConfigMap := oldConfigMap.DeepCopy()
+	newConfigMap.Data[config.DefaultConfigKey] = "value2"
 	controller.updateConfigMap(oldConfigMap, newConfigMap)
 
 	// Verify the ConfigMap was added to the queue
@@ -240,7 +247,7 @@ func TestIntegrationConfigMapHandling(t *testing.T) {
 			Namespace: "test-namespace",
 		},
 		Data: map[string]string{
-			"config": "initial",
+			config.DefaultConfigKey: "initial",
 		},
 	}
 
@@ -265,7 +272,7 @@ func TestIntegrationConfigMapHandling(t *testing.T) {
 	controller.configMapQueue.Done(key)
 
 	updatedConfigMap := configMap.DeepCopy()
-	updatedConfigMap.Data["config"] = "updated"
+	updatedConfigMap.Data[config.DefaultConfigKey] = "updated"
 
 	_, err = controller.kubeClient.CoreV1().ConfigMaps("test-namespace").Update(
 		context.Background(), updatedConfigMap, metav1.UpdateOptions{})

@@ -59,7 +59,6 @@ func (hn *hyperNodeController) setupConfigMapInformer() {
 		return filteredInformer
 	})
 	hn.configMapInformer = hn.informerFactory.Core().V1().ConfigMaps()
-	// TODO: Only trigger handler when networkTopologyDiscovery config changed.
 	hn.configMapInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    hn.addConfigMap,
 		UpdateFunc: hn.updateConfigMap,
@@ -81,6 +80,16 @@ func (hn *hyperNodeController) updateConfigMap(oldObj, newObj interface{}) {
 	cm, ok := newObj.(*v1.ConfigMap)
 	if !ok {
 		klog.ErrorS(nil, "Cannot convert to *v1.ConfigMap", "obj", newObj)
+		return
+	}
+	oldCM, ok := oldObj.(*v1.ConfigMap)
+	if !ok {
+		klog.ErrorS(nil, "Cannot convert old object to *v1.ConfigMap", "obj", oldObj)
+		hn.enqueueConfigMap(cm)
+		return
+	}
+	if oldCM.Data[config.DefaultConfigKey] == cm.Data[config.DefaultConfigKey] {
+		klog.V(4).InfoS("Network topology config unchanged, skipping ConfigMap update", "namespace", cm.Namespace, "name", cm.Name)
 		return
 	}
 	klog.V(3).InfoS("Update ConfigMap", "namespace", cm.Namespace, "name", cm.Name)

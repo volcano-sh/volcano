@@ -254,13 +254,24 @@ func TestManager_syncHandler(t *testing.T) {
 		t.Fatal("Test timed out waiting for initial discovery result")
 	}
 
+	// Re-syncing the same config should not restart the discoverer.
+	mgr := m.(*manager)
+	mgr.discovererMutex.RLock()
+	firstDiscoverer := mgr.discoverers["testSource"]
+	mgr.discovererMutex.RUnlock()
+	queue.Add("test-namespace/test-config")
+	time.Sleep(100 * time.Millisecond)
+	mgr.discovererMutex.RLock()
+	gotDiscoverer := mgr.discoverers["testSource"]
+	mgr.discovererMutex.RUnlock()
+	assert.Same(t, firstDiscoverer, gotDiscoverer, "Unchanged config should not restart the discoverer")
+
 	//// Update the config with V2 version that disables the discoverer
 	loader.SetConfig(discoveryConfigV2)
 	// Enqueue the key again to trigger the sync handler with the updated config
 	queue.Add("test-namespace/test-config")
 
 	// Assert that the discoverer has been stopped
-	mgr := m.(*manager)
 	assert.Eventually(t, func() bool {
 		mgr.discovererMutex.RLock()
 		defer mgr.discovererMutex.RUnlock()
