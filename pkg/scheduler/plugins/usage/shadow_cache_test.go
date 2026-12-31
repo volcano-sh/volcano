@@ -335,3 +335,33 @@ func TestShadowLoadCache_AllocateDeallocateExactMatch(t *testing.T) {
 		t.Errorf("Expected memEst≈0 after exact match, got %v", memEst)
 	}
 }
+
+func TestShadowLoadCache_CleanAfterEstimatesRemovedOrMoved(t *testing.T) {
+	t.Run("all estimates subtracted", func(t *testing.T) {
+		cache := NewShadowLoadCache()
+		cache.AddEstimate("node1", "task-a", 1234.5678, 9876543.21)
+		cache.SubEstimateBySnapshot("task-a")
+
+		if !cache.IsClean() {
+			t.Error("cache with all estimates subtracted should be clean")
+		}
+	})
+
+	t.Run("estimate moved to another node", func(t *testing.T) {
+		cache := NewShadowLoadCache()
+		cache.AddEstimate("node1", "task-a", 100, 200)
+		cache.AddEstimate("node2", "task-a", 300, 400)
+
+		if cpu, mem := cache.GetNodeEst("node1"); cpu != 0 || mem != 0 {
+			t.Errorf("old node should have no estimate after the task moved, got cpu=%v mem=%v", cpu, mem)
+		}
+		if cpu, mem := cache.GetNodeEst("node2"); cpu != 300 || mem != 400 {
+			t.Errorf("new node estimate = (%v, %v), want (300, 400)", cpu, mem)
+		}
+
+		cache.SubEstimateBySnapshot("task-a")
+		if !cache.IsClean() {
+			t.Error("cache with the moved estimate subtracted should be clean")
+		}
+	})
+}
