@@ -151,6 +151,20 @@ func (gs *GPUDevices) GetIgnoredDevices() []string {
 	return []string{}
 }
 
+// logMissingAssignedIDsAnnotation reports a Pod without an allocation
+// annotation. Most Pods on a vGPU node never request a vGPU (DaemonSets, CSI
+// plugins, CPU workloads); for them the missing annotation is the normal
+// state and must not be logged as an error on every scheduling session. A Pod
+// that does request vGPU resources but has no allocation annotation is a real
+// anomaly and stays at error level.
+func logMissingAssignedIDsAnnotation(pod *v1.Pod) {
+	if checkVGPUResourcesInPod(pod) {
+		klog.Errorf("pod %s requests vGPU but has no annotation %s", pod.Name, AssignedIDsAnnotations)
+	} else {
+		klog.V(4).Infof("pod %s does not request vGPU, skip", pod.Name)
+	}
+}
+
 func (gs *GPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	if gs == nil {
 		return map[string]float64{}
@@ -159,7 +173,7 @@ func (gs *GPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	res := map[string]float64{}
 	ids, ok := pod.Annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAssignedIDsAnnotation(pod)
 		return res
 	}
 	podDev := DecodePodDevices(ids)
@@ -189,7 +203,7 @@ func (gs *GPUDevices) AddResource(pod *v1.Pod) {
 func (gs *GPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAssignedIDsAnnotation(pod)
 		return
 	}
 	podDev := DecodePodDevices(ids)
@@ -216,7 +230,7 @@ func (gs *GPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 func (gs *GPUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation volcano.sh/devices-to-allocate", pod.Name)
+		logMissingAssignedIDsAnnotation(pod)
 		return
 	}
 	podDev := DecodePodDevices(ids)

@@ -17,7 +17,10 @@ limitations under the License.
 package vgpu
 
 import (
+	"bytes"
 	"context"
+	"flag"
+	"strings"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -25,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/klog/v2"
 
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
@@ -268,5 +272,104 @@ func TestReleaseKeepsCommittedAnnotations(t *testing.T) {
 	got, _ := client.CoreV1().Pods("default").Get(context.Background(), "worker-0", metav1.GetOptions{})
 	if got.Annotations[AssignedIDsAnnotations] == "" {
 		t.Errorf("committed pod's vgpu-ids-new must be preserved on apiserver")
+	}
+}
+
+// TestMissingAssignedIDsAnnotationLogging covers issue #6566: a Pod that never
+// requested a vGPU has no allocation annotation as its normal state and must
+// not produce an error log on every scheduling session, while a Pod that does
+// request vGPU resources but has no allocation annotation is a real anomaly
+// and must stay at error level.
+func TestMissingAssignedIDsAnnotationLogging(t *testing.T) {
+	testCases := []struct {
+		name         string
+		pod          *v1.Pod
+		wantErrorLog bool
+	}{
+		{
+			name: "Pod without vGPU request and without annotation",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:  types.UID("pod-cpu"),
+					Name: "cpu-pod",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{Name: "main"}},
+				},
+			},
+			wantErrorLog: false,
+		},
+		{
+			name: "Pod requesting vGPU without annotation",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:  types.UID("pod-vgpu"),
+					Name: "vgpu-pod",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "main",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									config.VolcanoVGPUNumber: resource.MustParse("1"),
+									config.VolcanoVGPUMemory: resource.MustParse("3000"),
+								},
+							},
+						},
+					},
+				},
+			},
+			wantErrorLog: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := &GPUDevices{
+				Device: map[int]*GPUDevice{
+					0: {
+						UUID:   "GPU-1234",
+						PodMap: map[string]*GPUUsage{},
+					},
+				},
+				Sharing: sharingRegistry["hami-core"],
+			}
+
+			var buf bytes.Buffer
+			var fs flag.FlagSet
+			klog.InitFlags(&fs)
+			state := klog.CaptureState()
+			defer state.Restore()
+			if err := fs.Set("logtostderr", "false"); err != nil {
+				t.Fatalf("set logtostderr: %v", err)
+			}
+			if err := fs.Set("alsologtostderr", "false"); err != nil {
+				t.Fatalf("set alsologtostderr: %v", err)
+			}
+			if err := fs.Set("stderrthreshold", "FATAL"); err != nil {
+				t.Fatalf("set stderrthreshold: %v", err)
+			}
+			klog.SetOutput(&buf)
+
+			res := gs.AddQueueResource(tc.pod)
+			gs.addResource(tc.pod.Annotations, tc.pod)
+			gs.addToPodMap(tc.pod.Annotations, tc.pod)
+			klog.Flush()
+
+			if len(res) != 0 {
+				t.Errorf("expected empty queue resource, got: %v", res)
+			}
+			for _, d := range gs.Device {
+				if _, ok := d.PodMap[string(tc.pod.UID)]; ok {
+					t.Errorf("pod without allocation annotation must not be added to PodMap")
+				}
+			}
+
+			gotErrorLog := strings.Contains(buf.String(), "has no annotation "+AssignedIDsAnnotations)
+			if gotErrorLog != tc.wantErrorLog {
+				t.Errorf("expected error log: %v, got log output: %q", tc.wantErrorLog, buf.String())
+			}
+		})
 	}
 }
