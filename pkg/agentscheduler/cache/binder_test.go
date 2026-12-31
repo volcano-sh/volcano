@@ -468,9 +468,9 @@ func mockForTest() (*SchedulerCache, k8sschedulingqueue.SchedulingQueue) {
 		Less,
 		cache.informerFactory,
 		k8sschedulingqueue.WithClock(defaultSchedulerOptions.clock),
-		k8sschedulingqueue.WithPodInitialBackoffDuration(time.Duration(defaultSchedulerOptions.podInitialBackoffSeconds)*time.Second),
-		k8sschedulingqueue.WithPodMaxBackoffDuration(time.Duration(defaultSchedulerOptions.podMaxBackoffSeconds)*time.Second),
-		k8sschedulingqueue.WithPodMaxInUnschedulablePodsDuration(defaultSchedulerOptions.podMaxInUnschedulablePodsDuration),
+		k8sschedulingqueue.WithPodInitialBackoffDuration(k8sschedulingqueue.DefaultPodInitialBackoffDuration),
+		k8sschedulingqueue.WithPodMaxBackoffDuration(k8sschedulingqueue.DefaultPodMaxBackoffDuration),
+		k8sschedulingqueue.WithPodMaxInUnschedulablePodsDuration(k8sschedulingqueue.DefaultPodMaxInUnschedulablePodsDuration),
 		k8sschedulingqueue.WithMetricsRecorder(metricsRecorder),
 		k8sschedulingqueue.WithQueueingHintMapPerProfile(queueingHintMapPerProfile),
 	)

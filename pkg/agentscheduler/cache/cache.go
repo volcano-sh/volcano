@@ -90,8 +90,8 @@ var _ Cache = &SchedulerCache{}
 var generation int64
 
 // New returns a Cache implementation.
-func New(config *rest.Config, opt *options.ServerOption) Cache {
-	return newSchedulerCache(config, opt)
+func New(config *rest.Config, opt *options.ServerOption, queueConf SchedulingQueueConfig) Cache {
+	return newSchedulerCache(config, opt, queueConf)
 }
 
 //TODO: abstract common field and functions for volcano and agent scheduler, so each scheduler only depend on common part and customized part
@@ -315,7 +315,7 @@ func (sc *SchedulerCache) setBatchBindParallel() {
 	}
 }
 
-func newSchedulerCache(config *rest.Config, opt *options.ServerOption) *SchedulerCache {
+func newSchedulerCache(config *rest.Config, opt *options.ServerOption, queueConf SchedulingQueueConfig) *SchedulerCache {
 	kubeClient, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		panic(fmt.Sprintf("failed init kubeClient, with err: %v", err))
@@ -384,9 +384,9 @@ func newSchedulerCache(config *rest.Config, opt *options.ServerOption) *Schedule
 		ctx, sc.schedulerName,
 		sc.informerFactory,
 		k8sschedulingqueue.WithClock(defaultSchedulerOptions.clock),
-		k8sschedulingqueue.WithPodInitialBackoffDuration(time.Duration(defaultSchedulerOptions.podInitialBackoffSeconds)*time.Second),
-		k8sschedulingqueue.WithPodMaxBackoffDuration(time.Duration(defaultSchedulerOptions.podMaxBackoffSeconds)*time.Second),
-		k8sschedulingqueue.WithPodMaxInUnschedulablePodsDuration(defaultSchedulerOptions.podMaxInUnschedulablePodsDuration),
+		k8sschedulingqueue.WithPodInitialBackoffDuration(time.Duration(queueConf.PodInitialBackoffSeconds)*time.Second),
+		k8sschedulingqueue.WithPodMaxBackoffDuration(time.Duration(queueConf.PodMaxBackoffSeconds)*time.Second),
+		k8sschedulingqueue.WithPodMaxInUnschedulablePodsDuration(queueConf.PodMaxInUnschedulablePodsDuration),
 		k8sschedulingqueue.WithMetricsRecorder(metricsRecorder),
 	)
 
