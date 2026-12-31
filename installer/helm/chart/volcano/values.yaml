@@ -30,6 +30,30 @@ basic:
 custom:
   go_memlimit_enable: false
   metrics_enable: false
+  # Opt-in ServiceMonitor (monitoring.coreos.com/v1) CRs for prometheus-operator
+  # scraping. The component Services rely on prometheus.io/scrape annotations,
+  # which prometheus operator ignores; each monitor below renders only when its
+  # switch is on AND its component plus <component>_metrics_enable are on.
+  # Requires the monitoring.coreos.com/v1 CRD (kube-prometheus-stack clusters).
+  scheduler_service_monitor_enable: false
+  controller_service_monitor_enable: false
+  agent_scheduler_service_monitor_enable: false
+  # Extra labels stamped on every ServiceMonitor by default, e.g.
+  # release: kube-prometheus-stack when the Prometheus CR selects
+  # ServiceMonitors by release label.
+  service_monitor_labels: {}
+  # Per-component label overrides; unset/empty falls back to
+  # service_monitor_labels above.
+  scheduler_service_monitor_labels: ~
+  controller_service_monitor_labels: ~
+  agent_scheduler_service_monitor_labels: ~
+  # Namespace for the ServiceMonitors; defaults to the release namespace.
+  service_monitor_namespace: ~
+  # Optional scrape tuning applied to every ServiceMonitor endpoint; unset
+  # keeps the prometheus-operator global defaults (operator clamps
+  # scrapeTimeout to interval, so timeout must be <= interval when both set).
+  service_monitor_interval: ~
+  service_monitor_scrape_timeout: ~
   admission_enable: true
   admission_replicas: 1
   admission_init_ttl: 3600
