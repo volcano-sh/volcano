@@ -761,6 +761,9 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 	for index, volume := range job.Spec.Volumes {
 		vcName := volume.VolumeClaimName
 		if len(vcName) == 0 {
+			if volume.VolumeClaim == nil {
+				return job, fmt.Errorf("volumeClaim must be set if volumeClaimName is empty")
+			}
 			// NOTE(k82cn): Ensure never have duplicated generated names.
 			for {
 				vcName = jobhelpers.GenPVCName(job.Name)
@@ -775,11 +778,8 @@ func (cc *jobcontroller) createJobIOIfNotExist(job *batch.Job) (*batch.Job, erro
 				needUpdate = true
 				break
 			}
-			// TODO: check VolumeClaim must be set if VolumeClaimName is empty
-			if volume.VolumeClaim != nil {
-				if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
-					return job, err
-				}
+			if err := cc.createPVC(job, vcName, volume.VolumeClaim); err != nil {
+				return job, err
 			}
 		} else {
 			exist, err := cc.checkPVCExist(job, vcName)

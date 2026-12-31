@@ -676,6 +676,24 @@ func TestCreateJobIOIfNotExistFunc(t *testing.T) {
 			},
 			ExpextVal: errors.New("pvc pvc1 is not found, the job will be in the Pending state until the PVC is created"),
 		},
+		{
+			Name: "Create Job IO case without VolumeClaim and VolumeClaimName",
+			Job: &v1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "job2",
+					Namespace:       namespace,
+					ResourceVersion: "100",
+				},
+				Spec: v1alpha1.JobSpec{
+					Volumes: []v1alpha1.VolumeSpec{
+						{
+							MountPath: "/data",
+						},
+					},
+				},
+			},
+			ExpextVal: errors.New("volumeClaim must be set if volumeClaimName is empty"),
+		},
 	}
 
 	for i, testcase := range testcases {
