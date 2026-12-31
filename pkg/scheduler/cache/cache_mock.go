@@ -27,6 +27,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -204,4 +205,15 @@ func (sc *SchedulerCache) initMockInformers() {
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
 	}
+}
+
+// WaitForDeviceClassHandlerSync waits until the DeviceClass event handler has processed the initial
+// DeviceClass list, so that nodes have their DRA extended resources (KEP-5004) before a session opens.
+// The real scheduler gets the same guarantee from WaitForHandlerSync.
+func (sc *SchedulerCache) WaitForDeviceClassHandlerSync(stopCh <-chan struct{}) bool {
+	handler, ok := sc.registeredHandlers["deviceClass"]
+	if !ok {
+		return true
+	}
+	return cache.WaitForCacheSync(stopCh, handler.HasSynced)
 }

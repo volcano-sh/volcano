@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -39,12 +40,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
 	kcache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
+	"k8s.io/utils/ptr"
 	vcv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	vcclient "volcano.sh/apis/pkg/client/clientset/versioned"
 	vcclientfake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
@@ -475,6 +479,95 @@ func TestBindTasks(t *testing.T) {
 	r := sc.Recorder.(*record.FakeRecorder)
 	if len(r.Events) != 1 {
 		t.Fatalf("successfully binding task should have 1 event")
+	}
+}
+
+// TestRefreshDRAExtendedResources checks that, as DeviceClasses are created and deleted, nodes get the
+// placeholder only for the extended resources that the DRA manager's DeviceClassResolver maps to a
+// DeviceClass (KEP-5004), so that Volcano and the DRA plugin agree on them.
+func TestRefreshDRAExtendedResources(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DynamicResourceAllocation, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DRAExtendedResource, true)
+
+	const sharedGPU v1.ResourceName = "example.com/gpu"
+	gpuClass := func(name string) *resourcev1.DeviceClass {
+		return &resourcev1.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       resourcev1.DeviceClassSpec{ExtendedResourceName: ptr.To(string(sharedGPU))},
+		}
+	}
+	implicitName := func(className string) v1.ResourceName {
+		return v1.ResourceName(resourcev1.ResourceDeviceClassPrefix + className)
+	}
+
+	tests := []struct {
+		name           string
+		classes        []*resourcev1.DeviceClass
+		deleteClasses  []string
+		expectMapped   []v1.ResourceName
+		expectUnmapped []v1.ResourceName
+	}{
+		{
+			name:         "DeviceClass maps its extendedResourceName and its implicit name",
+			classes:      []*resourcev1.DeviceClass{gpuClass("gpu-a")},
+			expectMapped: []v1.ResourceName{sharedGPU, implicitName("gpu-a")},
+		},
+		{
+			name:           "deleting the only DeviceClass removes its names",
+			classes:        []*resourcev1.DeviceClass{gpuClass("gpu-a")},
+			deleteClasses:  []string{"gpu-a"},
+			expectUnmapped: []v1.ResourceName{sharedGPU, implicitName("gpu-a")},
+		},
+		{
+			// The resolver drops a shared extendedResourceName when any class that lists it is
+			// deleted, although the remaining class still lists it. Volcano must follow the resolver,
+			// otherwise the pod passes Volcano's checks and is bound without a ResourceClaim.
+			name:           "deleting one of two DeviceClasses that share an extendedResourceName drops the shared name",
+			classes:        []*resourcev1.DeviceClass{gpuClass("gpu-a"), gpuClass("gpu-b")},
+			deleteClasses:  []string{"gpu-a"},
+			expectUnmapped: []v1.ResourceName{sharedGPU, implicitName("gpu-a")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sc := NewDefaultMockSchedulerCache("mock-scheduler")
+			for _, class := range tt.classes {
+				_, err := sc.kubeClient.ResourceV1().DeviceClasses().Create(ctx, class, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			sc.Run(ctx.Done())
+			sc.WaitForCacheSync(ctx.Done())
+			require.True(t, sc.WaitForDeviceClassHandlerSync(ctx.Done()))
+			require.NoError(t, sc.AddOrUpdateNode(buildNode("n1", api.BuildResourceList("2", "4Gi"))))
+
+			for _, name := range tt.deleteClasses {
+				require.NoError(t, sc.kubeClient.ResourceV1().DeviceClasses().Delete(ctx, name, metav1.DeleteOptions{}))
+			}
+
+			// The DeviceClass event handler runs asynchronously after a delete.
+			var allocatable *api.Resource
+			err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+				sc.Mutex.Lock()
+				defer sc.Mutex.Unlock()
+				allocatable = sc.Nodes["n1"].Allocatable.Clone()
+				for _, name := range tt.expectMapped {
+					if allocatable.Get(name) == 0 {
+						return false, nil
+					}
+				}
+				for _, name := range tt.expectUnmapped {
+					if allocatable.Get(name) != 0 {
+						return false, nil
+					}
+				}
+				return true, nil
+			})
+			require.NoError(t, err, "node allocatable %v, want mapped %v and unmapped %v", allocatable, tt.expectMapped, tt.expectUnmapped)
+		})
 	}
 }
 
