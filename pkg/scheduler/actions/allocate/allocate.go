@@ -42,10 +42,10 @@ import (
 )
 
 type allocateContext struct {
-	queuesNominated      *util.PriorityQueue                 // queue of *api.QueueInfo for jobs with NominatedHyperNode
-	queuesRegular        *util.PriorityQueue                 // queue of *api.QueueInfo for jobs without NominatedHyperNode
-	jobsByQueueNominated map[api.QueueID]*util.PriorityQueue // queue of *api.JobInfo for jobs with NominatedHyperNode
-	jobsByQueueRegular   map[api.QueueID]*util.PriorityQueue // queue of *api.JobInfo for jobs without NominatedHyperNode
+	queuesNominated      *util.PriorityQueue                 // queue of *api.QueueInfo for jobs with a nomination
+	queuesRegular        *util.PriorityQueue                 // queue of *api.QueueInfo for jobs without a nomination
+	jobsByQueueNominated map[api.QueueID]*util.PriorityQueue // queue of *api.JobInfo for jobs with a nomination
+	jobsByQueueRegular   map[api.QueueID]*util.PriorityQueue // queue of *api.JobInfo for jobs without a nomination
 	jobWorksheet         map[api.JobID]*JobWorksheet
 	tasksNoHardTopology  map[api.JobID]*util.PriorityQueue // queue of *api.TaskInfo, job without any hard network topology policy use this queue
 }
@@ -56,6 +56,22 @@ func hasNominatedHyperNode(job *api.JobInfo) bool {
 	}
 	for _, subJob := range job.SubJobs {
 		if subJob != nil && subJob.NominatedHyperNode != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNominatedTask reports whether a pending task of the job still fits the node nominated for it,
+// i.e. other tasks were evicted for it in an earlier session and it is waiting for their resources.
+// A nomination whose node is gone or no longer fits gives no precedence.
+func hasNominatedTask(job *api.JobInfo, nodes map[string]*api.NodeInfo) bool {
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		nominated := task.Pod.Status.NominatedNodeName
+		if nominated == "" {
+			continue
+		}
+		if node, found := nodes[nominated]; found && task.InitResreq.LessEqual(node.FutureIdle(), api.Zero) {
 			return true
 		}
 	}
@@ -267,7 +283,8 @@ func (alloc *Action) buildAllocateContext() *allocateContext {
 			continue
 		}
 
-		// jobs with NominatedHyperNode go into the nominated phase; everything else into the regular phase.
+		// Jobs with a nomination go into the nominated phase, so that the resources freed for them are
+		// not taken by other jobs; everything else goes into the regular phase.
 		queues, jobsByQueue := actx.queuesRegular, actx.jobsByQueueRegular
 		phase := "regular"
 		if hasNominatedHyperNode(job) {
@@ -278,6 +295,9 @@ func (alloc *Action) buildAllocateContext() *allocateContext {
 			// SchedulerCache, otherwise the stale NominatedHyperNode is retried next
 			// cycle.
 			ssn.MarkJobDirty(job.UID)
+		} else if hasNominatedTask(job, ssn.Nodes) {
+			queues, jobsByQueue = actx.queuesNominated, actx.jobsByQueueNominated
+			phase = "nominated"
 		}
 		if _, found := jobsByQueue[job.Queue]; !found {
 			jobsByQueue[job.Queue] = util.NewPriorityQueue(ssn.JobOrderFn)
@@ -383,30 +403,25 @@ func (alloc *Action) organizeJobWorksheet(job *api.JobInfo) *JobWorksheet {
 }
 
 func (alloc *Action) allocateResources(actx *allocateContext) {
-	var nominatedCommitted bool
 	if !actx.queuesNominated.Empty() {
-		klog.V(3).InfoS("Allocating jobs with NominatedHyperNode",
+		klog.V(3).InfoS("Allocating jobs with a nomination",
 			"queues", actx.queuesNominated.Len())
-		nominatedCommitted = alloc.allocateResourcesForQueues(actx.queuesNominated, actx.jobsByQueueNominated, actx)
+		alloc.allocateResourcesForQueues(actx.queuesNominated, actx.jobsByQueueNominated, actx)
+		// The nominated phase may have changed queues' share/allocated state, also when a job is only
+		// pipelined. Re-heapify to force the regular phase to honor the current QueueOrderFn.
+		actx.queuesRegular.Reheapify()
 	}
 	if !actx.queuesRegular.Empty() {
-		klog.V(3).InfoS("Allocating jobs without NominatedHyperNode",
+		klog.V(3).InfoS("Allocating jobs without a nomination",
 			"queues", actx.queuesRegular.Len())
-		// Commits from the nominated phase may have changed queues' share/allocated state
-		// re-heapify to force the regular phase to honor the current QueueOrderFn.
-		if nominatedCommitted {
-			actx.queuesRegular.Reheapify()
-		}
 		alloc.allocateResourcesForQueues(actx.queuesRegular, actx.jobsByQueueRegular, actx)
 	}
 }
 
 // allocateResourcesForQueues allocates resources for jobs in the given queues and jobsByQueue.
-// Called once for jobs with NominatedHyperNode and again for everything else.
-// Returns true if at least one statement was committed.
-func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobsByQueue map[api.QueueID]*util.PriorityQueue, actx *allocateContext) bool {
+// Called once for jobs with a nomination and again for everything else.
+func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobsByQueue map[api.QueueID]*util.PriorityQueue, actx *allocateContext) {
 	ssn := alloc.session
-	var committed bool
 
 	for {
 		if queues.Empty() {
@@ -437,7 +452,6 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 			stmt := alloc.allocateForJob(job, jobWorksheet, ssn.HyperNodes[framework.ClusterTopHyperNode])
 			if stmt != nil && ssn.JobReady(job) { // do not commit stmt when job is pipelined
 				stmt.Commit()
-				committed = true
 				ssn.MarkJobDirty(job.UID)
 				alloc.recorder.UpdateDecisionToJob(job, ssn.HyperNodes)
 
@@ -467,7 +481,6 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 
 				if stmt != nil && ssn.JobReady(job) { // do not commit stmt when job is pipelined
 					stmt.Commit()
-					committed = true
 
 					// Mirror recorder.UpdateDecisionToJob: clear the redeemed nomination.
 					if subJob.NominatedHyperNode != "" {
@@ -491,8 +504,6 @@ func (alloc *Action) allocateResourcesForQueues(queues *util.PriorityQueue, jobs
 		// To ensure that the priority of the queue is calculated based on the latest resource allocation situation.
 		queues.Push(queue)
 	}
-
-	return committed
 }
 
 func (alloc *Action) allocateForJob(job *api.JobInfo, jobWorksheet *JobWorksheet, hyperNodeToAllocate *api.HyperNodeInfo) *framework.Statement {

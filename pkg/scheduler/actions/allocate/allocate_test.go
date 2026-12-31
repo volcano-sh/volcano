@@ -58,6 +58,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/binpack"
+	"volcano.sh/volcano/pkg/scheduler/plugins/capacity"
 	"volcano.sh/volcano/pkg/scheduler/plugins/drf"
 	"volcano.sh/volcano/pkg/scheduler/plugins/gang"
 	networktopologyaware "volcano.sh/volcano/pkg/scheduler/plugins/network-topology-aware"
@@ -6796,6 +6797,84 @@ func checkNominationOrder(t *testing.T, age time.Duration, wantPod string) {
 	assert.Empty(t, nominatedSubJob.NominatedHyperNode)
 	assert.True(t, nominatedSubJob.NominatedAt.IsZero())
 	assert.True(t, ssn.DirtyJobs.Has(nominatedJob.UID))
+}
+
+// TestAllocateNominatedTaskFirst verifies that a job for which other tasks were evicted gets the freed
+// resources before the evicted job, whose queue is ordered first because its share dropped.
+func TestAllocateNominatedTaskFirst(t *testing.T) {
+	trueValue := true
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+		{Name: gang.PluginName, EnabledJobOrder: &trueValue, EnabledJobReady: &trueValue, EnabledJobPipelined: &trueValue},
+		{Name: predicates.PluginName, EnabledPredicate: &trueValue},
+		{Name: capacity.PluginName, EnabledQueueOrder: &trueValue, EnabledAllocatable: &trueValue},
+	}}}
+	cpu := func(num string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(num)}
+	}
+
+	tests := []struct {
+		name            string
+		nominatedNode   string
+		reclaimerCPU    string
+		reclaimerCap    string
+		terminating     bool
+		expectBindMap   map[string]string
+		expectPipelined bool
+	}{
+		{name: "no nomination", reclaimerCPU: "4", reclaimerCap: "5", expectBindMap: map[string]string{"c1/evicted": "n1"}},
+		{name: "nominated", nominatedNode: "n1", reclaimerCPU: "4", reclaimerCap: "5", expectBindMap: map[string]string{"c1/reclaimer": "n1"}},
+		{name: "nominated while the victim is terminating", nominatedNode: "n1", reclaimerCPU: "4", reclaimerCap: "5", terminating: true, expectPipelined: true},
+		{name: "nominated node is gone", nominatedNode: "deleted", reclaimerCPU: "4", reclaimerCap: "5", expectBindMap: map[string]string{"c1/evicted": "n1"}},
+		{name: "nominated node no longer fits", nominatedNode: "n1", reclaimerCPU: "5", reclaimerCap: "6", expectBindMap: map[string]string{"c1/evicted": "n1"}},
+		{name: "queue capability still applies", nominatedNode: "n1", reclaimerCPU: "4", reclaimerCap: "4", expectBindMap: map[string]string{"c1/evicted": "n1"}},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			test := uthelper.TestCommonStruct{
+				Name: tt.name,
+				Plugins: map[string]framework.PluginBuilder{
+					gang.PluginName:       gang.New,
+					predicates.PluginName: predicates.New,
+					capacity.PluginName:   capacity.New,
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-evicted", "c1", "q1", 1, nil, schedulingv1.PodGroupInqueue),
+					util.BuildPodGroup("pg-running", "c1", "q2", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg-reclaimer", "c1", "q2", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					util.BuildPod("c1", "evicted", "", v1.PodPending, cpu("4"), "pg-evicted", nil, nil),
+					util.BuildPod("c1", "running", "n1", v1.PodRunning, cpu("1"), "pg-running", nil, nil),
+					util.BuildPodWithNominatedNodeName("c1", "reclaimer", "", v1.PodPending, cpu(tt.reclaimerCPU), "pg-reclaimer", tt.nominatedNode, nil, nil),
+				},
+				Nodes: []*v1.Node{
+					util.BuildNode("n1", api.BuildResourceList("5", "10Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil),
+				},
+				Queues: []*schedulingv1.Queue{
+					util.BuildQueueWithResourcesQuantity("q1", cpu("3"), cpu("8")),
+					util.BuildQueueWithResourcesQuantity("q2", cpu("5"), cpu(tt.reclaimerCap)),
+				},
+				ExpectBindMap:  tt.expectBindMap,
+				ExpectBindsNum: len(tt.expectBindMap),
+			}
+			if tt.terminating {
+				victim := util.BuildPod("c1", "victim", "n1", v1.PodRunning, cpu("4"), "", nil, nil)
+				victim.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				test.Pods = append(test.Pods, victim)
+			}
+
+			ssn := test.RegisterSession(tiers, nil)
+			defer test.Close()
+			test.Run([]framework.Action{New()})
+			if err := test.CheckBind(i); err != nil {
+				t.Fatal(err)
+			}
+			if tt.expectPipelined {
+				assert.Len(t, ssn.Jobs["c1/pg-reclaimer"].TaskStatusIndex[api.Pipelined], 1)
+				assert.Len(t, ssn.Jobs["c1/pg-evicted"].TaskStatusIndex[api.Pending], 1)
+			}
+		})
+	}
 }
 
 func TestAllocateTopologyRejections(t *testing.T) {
