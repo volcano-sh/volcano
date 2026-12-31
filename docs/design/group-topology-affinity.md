@@ -546,6 +546,17 @@ The following rules apply:
 6. Preferred policies do not make a domain illegal and are not, by themselves, a reason to select eviction victims.
 7. `NominatedHyperNode` is a planning hint, not an authorization to bypass current constraints. Allocation validates only domains that cover the nominated Nodes, requiring a common eligible domain across plugins. The topology plugins provide an optional candidate-filter fast path equivalent to their allocation gradients; other plugins retain full-gradient evaluation. The existing Job and SubJob gradient callbacks are unchanged. A stale nomination is cleared before normal gradient search resumes.
 8. A successful nomination path updates task, SubJob, and Job placement consistently and clears the fulfilled nomination.
+9. The `allocate` action expires gangpreempt and gangreclaim nominations after 600 seconds by default. The timer belongs to the SubJob’s nominated HyperNode. Reusing that HyperNode across scheduling sessions, even with different worker nodes, keeps the original start time. Nominating a different HyperNode starts a new timer. Set `nominationTTLSeconds: 0` to disable expiry. For example, to reconsider placement after 30 seconds:
+
+```yaml
+configurations:
+- name: allocate
+  arguments:
+    nominationTTLSeconds: 30
+```
+
+At the first allocation cycle at or after the deadline, the scheduler clears the SubJob pin and its pending Pods' node hints before queue selection. A Job with no other active pins returns to ordinary queue order. Normal allocation can select another node or nominate the same placement again. Expiration leaves committed evictions and pipelined resource accounting intact. The timestamp lives in scheduler memory and does not cover standalone `preempt` nominations.
+
 
 ### 6.7 Failure Handling and Diagnostics
 

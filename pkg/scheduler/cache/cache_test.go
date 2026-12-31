@@ -33,9 +33,11 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -544,8 +546,27 @@ func TestExecutePreBinds(t *testing.T) {
 	}
 }
 
+func TestExecutePreBindRollsBackFailedPreBinder(t *testing.T) {
+	bindContext := &BindContext{TaskInfo: api.NewTaskInfo(buildPod("test-ns", "test-pod", "node", v1.PodPending, nil, nil, nil))}
+
+	for _, preBindErr := range []error{nil, fmt.Errorf("prebind failed")} {
+		preBinder := &mockPreBinder{preBindFn: func(context.Context, *BindContext) error { return preBindErr }}
+		sc := &SchedulerCache{}
+
+		err := sc.executePreBind(context.Background(), bindContext, map[string]PreBinder{"prebinder": preBinder})
+
+		assert.Equal(t, preBindErr, err)
+		wantRollbacks := 0
+		if preBindErr != nil {
+			wantRollbacks = 1
+		}
+		assert.Equal(t, wantRollbacks, preBinder.rollbacks)
+	}
+}
+
 type mockPreBinder struct {
 	preBindFn func(context.Context, *BindContext) error
+	rollbacks int
 }
 
 func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error {
@@ -553,7 +574,7 @@ func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error
 }
 
 func (m *mockPreBinder) PreBindRollBack(ctx context.Context, bindCtx *BindContext) {
-	// do nothing
+	m.rollbacks++
 }
 
 func TestNewDefaultAndRootQueue(t *testing.T) {
@@ -1031,6 +1052,7 @@ func TestUpdateJobInfo_PropagatesNominatedHyperNode(t *testing.T) {
 		},
 	}
 
+	sessionView.SubJobs[subID].NominatedAt = time.Now()
 	sc.updateJobInfo(sessionView)
 
 	assert.Equal(t, "hn-allocated", cached.AllocatedHyperNode)
@@ -1038,6 +1060,7 @@ func TestUpdateJobInfo_PropagatesNominatedHyperNode(t *testing.T) {
 	assert.Equal(t, "hn-allocated", cached.SubJobs[subID].AllocatedHyperNode)
 	assert.Equal(t, "hn-nominated", cached.SubJobs[subID].NominatedHyperNode,
 		"cache must persist NominatedHyperNode so the next cycle honors the gang-eviction pin")
+	assert.Equal(t, sessionView.SubJobs[subID].NominatedAt, cached.SubJobs[subID].NominatedAt)
 }
 
 // TestUpdateJobInfo_PropagatesNominationClear ensures that when allocate
@@ -1065,10 +1088,12 @@ func TestUpdateJobInfo_PropagatesNominationClear(t *testing.T) {
 		},
 	}
 
+	cached.SubJobs[subID].NominatedAt = time.Now()
 	sc.updateJobInfo(sessionView)
 
 	assert.Equal(t, "", cached.SubJobs[subID].NominatedHyperNode,
 		"cache must mirror allocate's clear-on-commit so the next cycle does not retry the consumed nomination")
+	assert.True(t, cached.SubJobs[subID].NominatedAt.IsZero())
 }
 
 // TestTaskUnschedulable_SyncsNominatedNodeNameToCache locks in that a
@@ -1130,6 +1155,15 @@ func TestTaskUnschedulable_DoesNotSyncWhenNominatedNodeNameEmpty(t *testing.T) {
 		"cache pod pointer must not be swapped when nominatedNodeName is empty")
 	assert.Equal(t, "n-previous", sc.Jobs[task.Job].Tasks[task.UID].Pod.Status.NominatedNodeName,
 		"previously written NominatedNodeName must remain intact")
+	// Expiration explicitly supersedes the normal preserve-on-empty rule.
+	sessionTask := task.Clone()
+	sessionTask.Pod = pod.DeepCopy()
+	sessionTask.Pod.Status.NominatedNodeName = ""
+	sessionTask.ExpiredNominatedNode = pod.Status.NominatedNodeName
+	err = sc.taskUnschedulable(sessionTask, api.PodReasonUnschedulable, "still pending", "")
+	assert.NoError(t, err)
+	assert.Empty(t, sc.Jobs[task.Job].Tasks[task.UID].Pod.Status.NominatedNodeName)
+	assert.Equal(t, "n-previous", pod.Status.NominatedNodeName)
 }
 
 // addDRAResource accumulates a user-controlled device count. A pod with two
@@ -1190,4 +1224,94 @@ func TestUpdateJobInfoPreservesNewerTaskPlacement(t *testing.T) {
 	session.AllocatedHyperNodeDirty = false
 	sc.updateJobInfo(session)
 	assert.False(t, cached.AllocatedHyperNodeDirty)
+}
+
+func pendingNominationFixture() (*api.JobInfo, *SchedulerCache, *api.TaskInfo) {
+	pod := buildPod("ns", "worker", "", v1.PodPending, api.BuildResourceList("1", "1G"), nil, nil)
+	pod.Annotations = map[string]string{vcv1beta1.KubeGroupNameAnnotationKey: "pg"}
+	task := api.NewTaskInfo(pod)
+	job := api.NewJobInfo(task.Job, task)
+	job.PodGroup = &api.PodGroup{}
+	sc := &SchedulerCache{
+		Jobs:     map[api.JobID]*api.JobInfo{task.Job: job},
+		Recorder: record.NewFakeRecorder(4),
+	}
+	return job, sc, task
+}
+
+func TestNominationSurvivesPendingPodUpdate(t *testing.T) {
+	job, sc, task := pendingNominationFixture()
+	pod := task.Pod
+	sj := job.SubJobs[job.TaskToSubJob[task.UID]]
+	require.NotNil(t, sj)
+	start := time.Unix(10, 0)
+	sj.NominatedHyperNode, sj.NominatedAt = "hn", start
+	updated := pod.DeepCopy()
+	updated.Status.NominatedNodeName = "node-a"
+	require.NoError(t, sc.updatePod(pod, updated))
+	sj = job.SubJobs[job.TaskToSubJob[task.UID]]
+	require.NotNil(t, sj)
+	assert.Equal(t, "hn", sj.NominatedHyperNode)
+	assert.Equal(t, start, sj.NominatedAt)
+
+	moved := updated.DeepCopy()
+	moved.Status.NominatedNodeName = "node-b"
+	require.NoError(t, sc.updatePod(updated, moved))
+	assert.Equal(t, start, sj.NominatedAt, "changing workers in the same domain must not renew the pin")
+
+	job.UpdateTaskStatus(job.Tasks[task.UID], api.Pipelined)
+	job.UpdateTaskStatus(job.Tasks[task.UID], api.Pending)
+	assert.Equal(t, start, sj.NominatedAt)
+	require.NoError(t, sc.deletePod(moved))
+	assert.Empty(t, sj.NominatedHyperNode)
+	assert.True(t, sj.NominatedAt.IsZero())
+}
+
+type conflictingNominationUpdater struct {
+	util.FakeStatusUpdater
+}
+
+func (*conflictingNominationUpdater) UpdatePodStatus(pod *v1.Pod) (*v1.Pod, error) {
+	return nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, fmt.Errorf("status changed"))
+}
+
+func TestExpiredNominationSurvivesStatusConflict(t *testing.T) {
+	job, sc, task := pendingNominationFixture()
+	pod := task.Pod
+	pod.Status.NominatedNodeName = "node-a"
+	sc.StatusUpdater = &conflictingNominationUpdater{}
+	sessionTask := task.Clone()
+	sessionTask.Pod = pod.DeepCopy()
+	sessionTask.Pod.Status.NominatedNodeName = ""
+	sessionTask.ExpiredNominatedNode = pod.Status.NominatedNodeName
+	err := sc.taskUnschedulable(sessionTask, api.PodReasonUnschedulable, "waiting", "")
+	require.True(t, apierrors.IsConflict(err))
+
+	// A status-only informer update can interleave with the next snapshot.
+	updated := pod.DeepCopy()
+	updated.ResourceVersion = "2"
+	require.NoError(t, sc.updatePod(pod, updated))
+	next := job.Clone().Tasks[task.UID]
+	require.NotNil(t, next)
+	require.Equal(t, "node-a", next.ExpiredNominatedNode)
+	assert.Empty(t, next.Pod.Status.NominatedNodeName)
+	assert.Equal(t, "node-a", updated.Status.NominatedNodeName)
+
+	sc.StatusUpdater = &util.FakeStatusUpdater{}
+	require.NoError(t, sc.taskUnschedulable(next, api.PodReasonUnschedulable, "waiting", ""))
+	assert.Empty(t, job.Tasks[task.UID].Pod.Status.NominatedNodeName)
+	assert.Empty(t, job.Tasks[task.UID].ExpiredNominatedNode)
+}
+
+func TestNominationConflictDoesNotClearNewHint(t *testing.T) {
+	job, sc, task := pendingNominationFixture()
+	task.Pod.Status.NominatedNodeName = "node-a"
+	task.ExpiredNominatedNode = "node-a"
+	updated := task.Pod.DeepCopy()
+	updated.Status.NominatedNodeName = "node-b"
+	require.NoError(t, sc.updatePod(task.Pod, updated))
+	sc.retryNominationClear(task)
+	next := job.Tasks[task.UID].Clone()
+	assert.Empty(t, next.ExpiredNominatedNode)
+	assert.Equal(t, "node-b", next.Pod.Status.NominatedNodeName)
 }

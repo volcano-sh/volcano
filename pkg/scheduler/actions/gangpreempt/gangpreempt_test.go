@@ -831,3 +831,57 @@ func TestExecute_ZeroVictimCapacityFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectDomainVictims_AllocatedTask(t *testing.T) {
+	preemptorJobID := api.JobID("ns/preemptor")
+	victimJobID := api.JobID("ns/victim")
+	nodeName := "n1"
+
+	preemptor := testTask(preemptorJobID, "preemptor", nodeName, api.Pending, 100, 1000)
+	victim := testTask(victimJobID, "victim", nodeName, api.Allocated, 10, 1000)
+
+	preemptorJob := api.NewJobInfo(preemptorJobID, preemptor)
+	preemptorJob.Queue = "q1"
+	preemptorJob.Priority = 100
+	victimJob := api.NewJobInfo(victimJobID, victim)
+	victimJob.Queue = "q1"
+	victimJob.Priority = 10
+	// Unset podgroup-level preemptability defaults to allowed for gang actions.
+	victimJob.Preemptable = false
+	victimJob.PodGroup = &api.PodGroup{
+		PodGroup: schedulingapi.PodGroup{},
+	}
+
+	ssn := &framework.Session{
+		Jobs: map[api.JobID]*api.JobInfo{
+			preemptorJobID: preemptorJob,
+			victimJobID:    victimJob,
+		},
+		Queues: map[api.QueueID]*api.QueueInfo{
+			"q1": {UID: "q1", Name: "q1"},
+		},
+		Tiers: []conf.Tier{
+			{
+				Plugins: []conf.PluginOption{
+					{Name: "test-preempt"},
+				},
+			},
+		},
+	}
+	ssn.AddUnifiedEvictableFn("test-preempt", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		return candidates, 1
+	})
+
+	node := &api.NodeInfo{Name: nodeName, Tasks: map[api.TaskID]*api.TaskInfo{api.PodKey(victim.Pod): victim}}
+	ssn.RealNodesList = map[string][]*api.NodeInfo{
+		"d1": {node},
+	}
+	action := New()
+	action.allowWholeBundle = true
+
+	pending := []*api.TaskInfo{preemptor}
+	jobNeed := utils.SumInitResreq(pending)
+	victims := utils.FlattenBundles(action.selectDomainBundles(ssn, preemptorJob, pending, jobNeed, "d1"))
+	assert.Len(t, victims, 1)
+	assert.Equal(t, api.TaskID(victim.UID), victims[0].UID)
+}

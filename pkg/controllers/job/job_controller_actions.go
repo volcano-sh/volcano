@@ -166,6 +166,11 @@ func (cc *jobcontroller) killPods(jobInfo *apis.JobInfo, podRetainPhase state.Ph
 	} else {
 		// Job version is bumped only when job is killed
 		job.Status.Version++
+		// An exempt restart still needs to replace failed workers even
+		// when only one failure retry remains.
+		if !jobInfo.Preempted && job.Status.RetryCount >= job.Spec.MaxRetry-1 {
+			podRetainPhase = state.PodRetainPhaseSoft
+		}
 		for _, pods := range jobInfo.Pods {
 			for _, pod := range pods {
 				total++
@@ -175,19 +180,7 @@ func (cc *jobcontroller) killPods(jobInfo *apis.JobInfo, podRetainPhase state.Ph
 					continue
 				}
 
-				maxRetry := job.Spec.MaxRetry
-				lastRetry := false
-				if job.Status.RetryCount >= maxRetry-1 {
-					lastRetry = true
-				}
-
-				// Only retain the Failed and Succeeded pods at the last retry.
-				// If it is not the last retry, kill pod as defined in `podRetainPhase`.
-				retainPhase := podRetainPhase
-				if lastRetry {
-					retainPhase = state.PodRetainPhaseSoft
-				}
-				_, retain := retainPhase[pod.Status.Phase]
+				_, retain := podRetainPhase[pod.Status.Phase]
 
 				if !retain {
 					podsToKill[pod.Name] = pod

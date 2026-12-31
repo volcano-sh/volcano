@@ -22,10 +22,13 @@ limitations under the License.
 package allocate
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -34,9 +37,12 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
@@ -2664,6 +2670,9 @@ func TestAllocateWithPVC(t *testing.T) {
 
 func TestAllocateWithDRA(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+	// Shared devices with consumable capacity need the claim tracker to see
+	// the feature, too.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, true)
 
 	plugins := map[string]framework.PluginBuilder{
 		gang.PluginName:       gang.New,
@@ -2705,6 +2714,62 @@ func TestAllocateWithDRA(t *testing.T) {
 	gangClaim2 := util.BuildResourceClaim("c1", "claim2",
 		[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
 	gangClaim2.UID = types.UID("claim2")
+
+	// A pod which is being deleted still holds the only device.
+	terminatingPod := util.BuildPodWithResourceClaim("c1", "terminating", "n1", v1.PodRunning, nil, "pg-terminating", nil, nil,
+		[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-terminating")}})
+	terminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
+	terminatingClaim := util.BuildResourceClaim("c1", "claim-terminating",
+		[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
+	terminatingClaim.UID = types.UID("claim-terminating")
+	terminatingClaim.Status.Allocation = &resourcev1.AllocationResult{
+		Devices: resourcev1.DeviceAllocationResult{Results: []resourcev1.DeviceRequestAllocationResult{
+			{Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-worker", Device: "gpu-1"},
+		}},
+	}
+	terminatingClaim.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{
+		{Resource: "pods", Name: terminatingPod.Name, UID: terminatingPod.UID},
+	}
+
+	// A shared device whose capacity is consumed by claims. The terminating
+	// pod holds one share, the pending pod needs the whole capacity.
+	sharedCapacityName := resourcev1.QualifiedName("memory")
+	sharedDevice := util.BuildDevice("gpu-1", nil, map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
+		sharedCapacityName: {Value: resource.MustParse("8Gi")},
+	})
+	sharedDevice.AllowMultipleAllocations = ptr.To(true)
+	sharedRequest := func(capacity string) []resourcev1.DeviceRequest {
+		request := util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)
+		request.Exactly.Capacity = &resourcev1.CapacityRequirements{
+			Requests: map[resourcev1.QualifiedName]resource.Quantity{sharedCapacityName: resource.MustParse(capacity)},
+		}
+		return []resourcev1.DeviceRequest{request}
+	}
+	sharedTerminatingPod := util.BuildPodWithResourceClaim("c1", "terminating", "n1", v1.PodRunning, nil, "pg-terminating", nil, nil,
+		[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-shared-terminating")}})
+	sharedTerminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
+	sharedTerminatingClaim := util.BuildResourceClaim("c1", "claim-shared-terminating", sharedRequest("4Gi"), nil, nil)
+	sharedTerminatingClaim.UID = types.UID("claim-shared-terminating")
+	sharedTerminatingClaim.Status.Allocation = &resourcev1.AllocationResult{
+		Devices: resourcev1.DeviceAllocationResult{Results: []resourcev1.DeviceRequestAllocationResult{{
+			Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-worker", Device: "gpu-1",
+			ShareID: ptr.To(types.UID("share-terminating")),
+			ConsumedCapacity: map[resourcev1.QualifiedName]resource.Quantity{
+				sharedCapacityName: resource.MustParse("4Gi"),
+			},
+		}}},
+	}
+	sharedTerminatingClaim.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{
+		{Resource: "pods", Name: sharedTerminatingPod.Name, UID: sharedTerminatingPod.UID},
+	}
+	sharedPendingClaim := util.BuildResourceClaim("c1", "claim-shared-pending", sharedRequest("8Gi"), nil, nil)
+	sharedPendingClaim.UID = types.UID("claim-shared-pending")
+
+	// A pod which is being deleted still holds the CPU, but no device. The
+	// device of the pending pod is free, so the DRA filter passes and the
+	// pipeline has to wait for the CPU only.
+	cpuTerminatingPod := util.BuildPodWithResourceClaim("c1", "cpu-terminating", "n1", v1.PodRunning, api.BuildResourceList("7", "1G"), "pg-cpu-terminating", nil, nil, nil, nil)
+	cpuTerminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
 
 	tests := []struct {
 		uthelper.TestCommonStruct
@@ -2842,6 +2907,83 @@ func TestAllocateWithDRA(t *testing.T) {
 			},
 			checkBackfill: true,
 		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Pipeline the pod while the holder of the only device terminates",
+				ResourceClaims: []*resourcev1.ResourceClaim{terminatingClaim, gangClaim1.DeepCopy()},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					terminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, nil, "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectPipeLined:      map[string][]string{"c1/pg1": {"n1"}},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pipelined: 1}},
+			},
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Pipeline the pod which waits for the release of a share",
+				ResourceClaims: []*resourcev1.ResourceClaim{sharedTerminatingClaim, sharedPendingClaim},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{sharedDevice}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					sharedTerminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, nil, "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim-shared-pending")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("2", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectPipeLined:      map[string][]string{"c1/pg1": {"n1"}},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pipelined: 1}},
+			},
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:           "Do not keep the claim of a pipelined pod in flight when only the CPU is still releasing",
+				ResourceClaims: []*resourcev1.ResourceClaim{gangClaim1.DeepCopy()},
+				ResourceSlices: []*resourcev1.ResourceSlice{
+					util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+						[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+				},
+				DeviceClasses: []*resourcev1.DeviceClass{
+					util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+				},
+				PodGroups: []*schedulingv1.PodGroup{
+					util.BuildPodGroup("pg-cpu-terminating", "c1", "c1", 1, nil, schedulingv1.PodGroupRunning),
+					util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
+				},
+				Pods: []*v1.Pod{
+					cpuTerminatingPod,
+					util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, api.BuildResourceList("2", "1G"), "pg1", nil, nil,
+						[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+				},
+				Queues:               []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+				Nodes:                []*v1.Node{util.BuildNode("n1", api.BuildResourceList("8", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+				ExpectTaskStatusNums: map[api.JobID]map[api.TaskStatus]int{"c1/pg1": {api.Pending: 1}},
+			},
+		},
 	}
 
 	for i, test := range tests {
@@ -2870,6 +3012,134 @@ func TestAllocateWithDRA(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAllocateReleasesDRAReservation verifies that a device reserved for a task that does not end up
+// bound is released, so that it does not stay occupied in later sessions.
+func TestAllocateReleasesDRAReservation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+
+	options.ServerOpts = &options.ServerOption{
+		MinNodesToFind:             100,
+		MinPercentageOfNodesToFind: 5,
+		PercentageOfNodesToFind:    100,
+	}
+
+	trueValue := true
+	tiers := []conf.Tier{{
+		Plugins: []conf.PluginOption{
+			{
+				Name:                gang.PluginName,
+				EnabledJobReady:     &trueValue,
+				EnabledJobPipelined: &trueValue,
+			},
+			{
+				Name:             predicates.PluginName,
+				EnabledPredicate: &trueValue,
+				Arguments:        framework.Arguments{predicates.DynamicResourceAllocationEnable: trueValue},
+			},
+		},
+	}}
+
+	claimUID := types.UID("claim1")
+	newTest := func(minMember int32, extraPods ...*v1.Pod) *uthelper.TestCommonStruct {
+		claim := util.BuildResourceClaim("c1", "claim1",
+			[]resourcev1.DeviceRequest{util.BuildDeviceRequest("gpu", "gpu.example.com", nil, nil, nil)}, nil, nil)
+		claim.UID = claimUID
+		return &uthelper.TestCommonStruct{
+			Plugins: map[string]framework.PluginBuilder{
+				gang.PluginName:       gang.New,
+				predicates.PluginName: predicates.New,
+			},
+			ResourceClaims: []*resourcev1.ResourceClaim{claim},
+			ResourceSlices: []*resourcev1.ResourceSlice{
+				util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1", resourcev1.ResourcePool{Name: "gpu-worker", Generation: 1, ResourceSliceCount: 1},
+					[]resourcev1.Device{util.BuildDevice("gpu-1", nil, nil)}),
+			},
+			DeviceClasses: []*resourcev1.DeviceClass{
+				util.BuildDeviceClass("gpu.example.com", []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == 'gpu.example.com'`}}}, nil),
+			},
+			PodGroups: []*schedulingv1.PodGroup{util.BuildPodGroup("pg1", "c1", "c1", minMember, nil, schedulingv1.PodGroupInqueue)},
+			Pods: append([]*v1.Pod{
+				util.BuildPodWithResourceClaim("c1", "p1", "", v1.PodPending, api.BuildResourceList("1", "1G"), "pg1", nil, nil,
+					[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim1")}}),
+			}, extraPods...),
+			Queues: []*schedulingv1.Queue{util.BuildQueue("c1", 1, nil)},
+			Nodes:  []*v1.Node{util.BuildNode("n1", api.BuildResourceList("3", "8Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+		}
+	}
+
+	t.Run("gang left pipelined at session close", func(t *testing.T) {
+		// p2 only fits once the terminating Pod is gone, so the gang is pipelined and its statement
+		// is neither committed nor discarded.
+		terminating := util.BuildPod("c1", "terminating", "n1", v1.PodRunning, api.BuildResourceList("2", "1G"), "", nil, nil)
+		terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		test := newTest(2, terminating,
+			util.BuildPod("c1", "p2", "", v1.PodPending, api.BuildResourceList("2", "1G"), "pg1", nil, nil))
+
+		ssn := test.RegisterSession(tiers, nil)
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		test.Run([]framework.Action{New()})
+		assert.NotEmpty(t, ssn.Jobs["c1/pg1"].TaskStatusIndex[api.Pipelined])
+		assert.Empty(t, ssn.Jobs["c1/pg1"].TaskStatusIndex[api.Pending])
+		assert.NotNil(t, claims.GetPendingAllocation(claimUID))
+
+		test.Close()
+		assert.Nil(t, claims.GetPendingAllocation(claimUID))
+	})
+
+	t.Run("session closes while PreBind is in progress", func(t *testing.T) {
+		test := newTest(1)
+		ssn := test.RegisterSession(tiers, nil)
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		kubeClient := ssn.KubeClient()
+		started, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		kubeClient.(*fake.Clientset).PrependReactor("update", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+			return false, nil, nil
+		})
+
+		test.Run([]framework.Action{New()})
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("PreBind did not start")
+		}
+
+		// The device must stay reserved: nothing else records that it is taken yet.
+		test.Close()
+		assert.NotNil(t, claims.GetPendingAllocation(claimUID))
+
+		close(release)
+		assert.Eventually(t, func() bool {
+			return claims.GetPendingAllocation(claimUID) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+		claim, err := kubeClient.ResourceV1().ResourceClaims("c1").Get(context.Background(), "claim1", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotNil(t, claim.Status.Allocation)
+	})
+
+	t.Run("PreBind fails after commit", func(t *testing.T) {
+		test := newTest(1)
+		ssn := test.RegisterSession(tiers, nil)
+		defer test.Close()
+		claims := ssn.SharedDRAManager().ResourceClaims()
+		var updates atomic.Int32
+		ssn.KubeClient().(*fake.Clientset).PrependReactor("update", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+			updates.Add(1)
+			return true, nil, fmt.Errorf("injected claim update failure")
+		})
+
+		test.Run([]framework.Action{New()})
+		assert.Eventually(t, func() bool {
+			return updates.Load() > 0 && claims.GetPendingAllocation(claimUID) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 }
 
 func lessFn(a, b interface{}) bool {
@@ -5885,6 +6155,74 @@ func newMinimalSession(jobID api.JobID, job *api.JobInfo, queue *api.QueueInfo, 
 	}
 }
 
+func TestNominationTTLSeconds(t *testing.T) {
+	alloc := New()
+	for _, tc := range []struct {
+		name string
+		args map[string]interface{}
+		want time.Duration
+	}{
+		{"custom", map[string]interface{}{"nominationTTLSeconds": 15}, 15 * time.Second},
+		{"disabled", map[string]interface{}{"nominationTTLSeconds": 0}, 0},
+		{"default after reload", nil, 10 * time.Minute},
+		{"negative", map[string]interface{}{"nominationTTLSeconds": -1}, 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alloc.parseArguments(&framework.Session{Configurations: []conf.Configuration{{Name: "allocate", Arguments: tc.args}}})
+			assert.Equal(t, tc.want, alloc.nominationTTL)
+		})
+	}
+}
+
+func TestExpireNominations(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name     string
+		age, ttl time.Duration
+		expired  bool
+	}{
+		{"before deadline", time.Minute - time.Nanosecond, time.Minute, false},
+		{"at deadline", time.Minute, time.Minute, true},
+		{"past deadline", time.Hour, time.Minute, true},
+		{"disabled", time.Hour, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newPendingTask("job", "pending", "n1", 1000)
+			cachedPod := task.Pod
+			pipelined := newPendingTask("job", "pipelined", "n2", 1000)
+			pipelined.Status = api.Pipelined
+			sj := &api.SubJobInfo{
+				UID:                "sub",
+				NominatedHyperNode: "hn",
+				NominatedAt:        now.Add(-tc.age),
+				TaskStatusIndex: map[api.TaskStatus]api.TasksMap{
+					api.Pending:   {task.UID: task},
+					api.Pipelined: {pipelined.UID: pipelined},
+				},
+			}
+			job := &api.JobInfo{UID: "job", SubJobs: map[api.SubJobID]*api.SubJobInfo{sj.UID: sj}}
+			job.Skip.Allocate = true
+			job.Skip.Tasks = map[api.TaskID]struct{}{task.UID: {}}
+			alloc := &Action{nominationTTL: tc.ttl}
+			assert.Equal(t, tc.expired, alloc.expireNominations(job, now))
+			assert.Equal(t, !tc.expired, hasNominatedHyperNode(job))
+			assert.Equal(t, !tc.expired, job.Skip.Allocate)
+			assert.Equal(t, !tc.expired, job.Skip.SkipTask(task.UID))
+			assert.Equal(t, tc.expired, task.ExpiredNominatedNode != "")
+			assert.Equal(t, tc.expired, sj.NominatedAt.IsZero())
+			assert.Equal(t, "n1", cachedPod.Status.NominatedNodeName)
+			assert.Equal(t, "n2", pipelined.Pod.Status.NominatedNodeName)
+			assert.Equal(t, api.Pipelined, pipelined.Status)
+			if tc.expired {
+				assert.Empty(t, task.Pod.Status.NominatedNodeName)
+			} else {
+				assert.Equal(t, "n1", task.Pod.Status.NominatedNodeName)
+			}
+			assert.False(t, alloc.expireNominations(job, now))
+		})
+	}
+}
+
 // TestInvalidateSubJobNomination covers both the nil-worksheet early return
 // and the worksheet-iteration branch.
 func TestInvalidateSubJobNomination(t *testing.T) {
@@ -5920,6 +6258,7 @@ func TestInvalidateSubJobNomination(t *testing.T) {
 func TestAllocateFromNomination_FallsBackWhenHyperNodeMissing(t *testing.T) {
 	jobID := api.JobID("ns/job-missing-hn")
 	task := newPendingTask(jobID, "t1", "n1", 1000)
+	originalPod := task.Pod
 	job := api.NewJobInfo(jobID, task)
 	job.Queue = "q1"
 	queue := &api.QueueInfo{UID: "q1", Name: "q1"}
@@ -5944,6 +6283,8 @@ func TestAllocateFromNomination_FallsBackWhenHyperNodeMissing(t *testing.T) {
 	// defer invalidate cleared both the subJob-level and per-task nominations.
 	assert.Equal(t, "", subJob.NominatedHyperNode)
 	assert.Equal(t, "", task.Pod.Status.NominatedNodeName)
+	assert.Equal(t, "n1", task.ExpiredNominatedNode, "request a status clear for the invalid nomination")
+	assert.Equal(t, "n1", originalPod.Status.NominatedNodeName, "leave the shared Pod untouched")
 }
 
 // TestValidateNomination_MissBranches covers negative cases of validateNomination.
@@ -6342,6 +6683,22 @@ func TestHasNominatedHyperNode(t *testing.T) {
 // two-phase loop schedules the nominated job even though the default
 // JobOrderFn would otherwise pick the regular job first.
 func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		wantPod string
+	}{
+		{"fresh nomination wins", time.Second, "c1/p2"},
+		{"expired nomination loses priority", time.Hour, "c1/p1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkNominationOrder(t, tc.age, tc.wantPod)
+		})
+	}
+}
+
+func checkNominationOrder(t *testing.T, age time.Duration, wantPod string) {
+	t.Helper()
 	plugins := map[string]framework.PluginBuilder{
 		drf.PluginName:        drf.New,
 		proportion.PluginName: proportion.New,
@@ -6357,7 +6714,7 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 	nominatedPod.Status.NominatedNodeName = "n1"
 
 	test := uthelper.TestCommonStruct{
-		Name:    "two-phase allocate: nominated job wins despite legacy ordering preferring the regular job",
+		Name:    "nomination order: " + wantPod,
 		Plugins: plugins,
 		PodGroups: []*schedulingv1.PodGroup{
 			util.BuildPodGroup("pg1", "c1", "c1", 1, nil, schedulingv1.PodGroupInqueue),
@@ -6370,7 +6727,7 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 		Queues: []*schedulingv1.Queue{
 			util.BuildQueue("c1", 1, nil),
 		},
-		ExpectBindMap:  map[string]string{"c1/p2": "n1"},
+		ExpectBindMap:  map[string]string{wantPod: "n1"},
 		ExpectBindsNum: 1,
 	}
 
@@ -6427,14 +6784,18 @@ func TestAllocate_NominatedJobWinsOverRegularJob(t *testing.T) {
 		t.Fatalf("default sub-job missing from job c1/pg2")
 	}
 	nominatedSubJob.NominatedHyperNode = framework.ClusterTopHyperNode
+	nominatedSubJob.NominatedAt = time.Now().Add(-age)
+	nominatedJob.CreationTimestamp = metav1.NewTime(time.Now())
+	ssn.Jobs[api.JobID("c1/pg1")].CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
 
 	test.Run([]framework.Action{New()})
 
 	if err := test.CheckAll(0); err != nil {
 		t.Fatal(err)
 	}
-	assert.Equal(t, "", nominatedSubJob.NominatedHyperNode,
-		"flat-path commit must clear subJob.NominatedHyperNode after binding")
+	assert.Empty(t, nominatedSubJob.NominatedHyperNode)
+	assert.True(t, nominatedSubJob.NominatedAt.IsZero())
+	assert.True(t, ssn.DirtyJobs.Has(nominatedJob.UID))
 }
 
 func TestAllocateTopologyRejections(t *testing.T) {

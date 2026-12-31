@@ -294,36 +294,45 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	// record that we are evicting the pod
 	de.recorder.AnnotatedEventf(p, annotations, v1.EventTypeWarning, "Evict", "%s", evictMsg)
 
+	ctx := context.TODO()
+	pods := de.kubeclient.CoreV1().Pods(p.Namespace)
 	pod := p.DeepCopy()
-	condition := &v1.PodCondition{
-		Type:    v1.PodReady,
-		Status:  v1.ConditionFalse,
-		Reason:  "Evict",
-		Message: evictMsg,
-	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
+	// An asynchronous bind can advance the resource version before eviction.
+	// Refresh only on conflict and never follow a reused name to a new Pod.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if pod == nil {
+			current, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != p.UID {
+				// The original Pod is already gone.
+				return nil
+			}
+			pod = current
+		}
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.PodReady, Status: v1.ConditionFalse, Reason: "Evict", Message: evictMsg,
+		})
+		podutil.UpdatePodCondition(&pod.Status, &v1.PodCondition{
+			Type: v1.DisruptionTarget, Status: v1.ConditionTrue,
+			Reason:  v1.PodReasonPreemptionByScheduler,
+			Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
+		})
+		_, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			pod = nil
+		}
+		return err
+	})
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
-
-	condition = &v1.PodCondition{
-		Type:    v1.DisruptionTarget,
-		Status:  v1.ConditionTrue,
-		Reason:  v1.PodReasonPreemptionByScheduler,
-		Message: fmt.Sprintf("%s: preempting to accommodate a higher priority pod", pod.Spec.SchedulerName),
-	}
-	if !podutil.UpdatePodCondition(&pod.Status, condition) {
-		klog.V(1).Infof("UpdatePodCondition: existed condition, not update")
-		klog.V(1).Infof("%+v", pod.Status.Conditions)
-		return nil
-	}
-
-	if _, err := de.kubeclient.CoreV1().Pods(p.Namespace).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
-		klog.Errorf("Failed to update pod <%v/%v> status: %v", pod.Namespace, pod.Name, err)
+	if err != nil || pod == nil {
 		return err
 	}
-	if err := de.kubeclient.CoreV1().Pods(p.Namespace).Delete(context.TODO(), p.Name, metav1.DeleteOptions{}); err != nil {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}
+	if err := pods.Delete(ctx, p.Name, opts); err != nil && !apierrors.IsNotFound(err) {
 		klog.Errorf("Failed to evict pod <%v/%v>: %#v", p.Namespace, p.Name, err)
 		return err
 	}
@@ -1219,12 +1228,11 @@ func (sc *SchedulerCache) taskUnschedulable(task *schedulingapi.TaskInfo, reason
 
 	updateCond := podConditionHaveUpdate(&pod.Status, condition)
 
-	// only update pod's nominatedNodeName when nominatedNodeName is not empty
-	// consider this situation:
-	// 1. at session 1, the pod A preempt another lower priority pod B, and we updated A's nominatedNodeName
-	// 2. at session 2, the pod B is still terminating, so the pod A is still pipelined, but it preempt none, so
-	// the nominatedNodeName is empty, but we should not override the A's nominatedNodeName to empty
-	updateNomiNode := len(nominatedNodeName) > 0 && podNominatedNodeNameNeedUpdate(&pod.Status, nominatedNodeName)
+	// A pipelined task may be waiting on an earlier eviction. Preserve its
+	// hint on empty results unless allocate explicitly expired the nomination.
+	// The session copy already has an empty hint, so force the status write.
+	updateNomiNode := task.ExpiredNominatedNode != "" ||
+		(len(nominatedNodeName) > 0 && podNominatedNodeNameNeedUpdate(&pod.Status, nominatedNodeName))
 
 	if updateCond || updateNomiNode {
 		pod = pod.DeepCopy()
@@ -1246,6 +1254,9 @@ func (sc *SchedulerCache) taskUnschedulable(task *schedulingapi.TaskInfo, reason
 		sc.Recorder.Eventf(pod, v1.EventTypeWarning, "FailedScheduling", "%s", message)
 		updatedPod, err := sc.StatusUpdater.UpdatePodStatus(pod)
 		if err != nil {
+			if task.ExpiredNominatedNode != "" && nominatedNodeName == "" {
+				sc.retryNominationClear(task)
+			}
 			return err
 		}
 
@@ -1259,6 +1270,19 @@ func (sc *SchedulerCache) taskUnschedulable(task *schedulingapi.TaskInfo, reason
 	}
 
 	return nil
+}
+
+// The SubJob pin may already be cleared when the Pod status write conflicts.
+// Keep the retry tied to the original Pod and hint, even if the informer raced us.
+func (sc *SchedulerCache) retryNominationClear(task *schedulingapi.TaskInfo) {
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	if job := sc.Jobs[task.Job]; job != nil {
+		cached := job.Tasks[task.UID]
+		if cached != nil && cached.Status == schedulingapi.Pending && cached.Pod.Status.NominatedNodeName == task.ExpiredNominatedNode {
+			cached.ExpiredNominatedNode = task.ExpiredNominatedNode
+		}
+	}
 }
 
 // syncTaskPodToCache swaps the cache task's Pod pointer to updatedPod
@@ -1275,6 +1299,7 @@ func (sc *SchedulerCache) syncTaskPodToCache(task *schedulingapi.TaskInfo, updat
 		return
 	}
 	taskInCache.Pod = updatedPod
+	taskInCache.ExpiredNominatedNode = ""
 }
 
 func (sc *SchedulerCache) deleteJob(job *schedulingapi.JobInfo) {
@@ -1573,13 +1598,14 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 			continue
 		}
 
+		// Record the PreBinder before running it: a failed PreBind may be partially done and
+		// still holds what was reserved during allocation, so it has to be rolled back as well.
+		executedPreBinders = append(executedPreBinders, preBinder)
+
 		start := time.Now()
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
-				if executedPreBinders[i] != nil {
-					executedPreBinders[i].PreBindRollBack(ctx, bindContext)
-				}
+				executedPreBinders[i].PreBindRollBack(ctx, bindContext)
 			}
 			return err
 		}
@@ -1587,7 +1613,6 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 		if bindContext.TaskInfo != nil && bindContext.TaskInfo.Pod != nil {
 			metrics.UpdateTaskScheduleDuration(metrics.TaskStagePreBound, metrics.Duration(bindContext.TaskInfo.Pod.CreationTimestamp.Time))
 		}
-		executedPreBinders = append(executedPreBinders, preBinder)
 	}
 
 	return nil
@@ -1952,6 +1977,7 @@ func (sc *SchedulerCache) updateJobInfo(job *schedulingapi.JobInfo) {
 					subJobInCache.AllocatedHyperNode = subJob.AllocatedHyperNode
 				}
 				subJobInCache.NominatedHyperNode = subJob.NominatedHyperNode
+				subJobInCache.NominatedAt = subJob.NominatedAt
 			}
 		}
 	}

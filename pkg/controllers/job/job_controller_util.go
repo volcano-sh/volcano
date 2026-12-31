@@ -193,6 +193,7 @@ func applyPolicies(job *batch.Job, req *apis.Request) (delayAct *delayAction) {
 		jobUID:     job.UID,
 		jobVersion: job.Status.Version,
 		event:      req.Event,
+		preempted:  req.Preempted,
 		taskName:   req.TaskName,
 		podName:    req.PodName,
 		podUID:     req.PodUID,
@@ -440,7 +441,7 @@ func isInternalAction(action v1alpha1.Action) bool {
 }
 
 func GetStateAction(delayAct *delayAction) state.Action {
-	action := state.Action{Action: delayAct.action}
+	action := state.Action{Action: delayAct.action, Preempted: delayAct.preempted}
 
 	if delayAct.action == v1alpha1.RestartTaskAction {
 		action.Target = state.Target{TaskName: delayAct.taskName, Type: state.TargetTypeTask}

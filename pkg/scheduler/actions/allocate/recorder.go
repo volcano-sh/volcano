@@ -95,7 +95,7 @@ func (d *Recorder) UpdateDecisionToJob(job *api.JobInfo, hyperNodes api.HyperNod
 		if subJob.NominatedHyperNode != "" {
 			klog.V(3).InfoS("clear nominated hyperNode for committed subJob",
 				"subJob", subJob.UID, "old", subJob.NominatedHyperNode)
-			subJob.NominatedHyperNode = ""
+			subJob.ClearNomination()
 		}
 	}
 }

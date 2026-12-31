@@ -28,18 +28,8 @@ type pendingState struct {
 
 func (ps *pendingState) Execute(action Action) error {
 	switch action.Action {
-	case v1alpha1.RestartJobAction:
-		return KillJob(ps.job, PodRetainPhaseNone, func(status *vcbatch.JobStatus) bool {
-			status.RetryCount++
-			status.State.Phase = vcbatch.Restarting
-			return true
-		})
-	case v1alpha1.RestartTaskAction, v1alpha1.RestartPodAction, v1alpha1.RestartPartitionAction:
-		return KillTarget(ps.job, action.Target, func(status *vcbatch.JobStatus) bool {
-			status.RetryCount++
-			status.State.Phase = vcbatch.Restarting
-			return true
-		})
+	case v1alpha1.RestartJobAction, v1alpha1.RestartTaskAction, v1alpha1.RestartPodAction, v1alpha1.RestartPartitionAction:
+		return action.restart(ps.job)
 	case v1alpha1.AbortJobAction:
 		return KillJob(ps.job, PodRetainPhaseSoft, func(status *vcbatch.JobStatus) bool {
 			status.State.Phase = vcbatch.Aborting

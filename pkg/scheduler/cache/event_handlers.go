@@ -175,7 +175,36 @@ func (sc *SchedulerCache) syncTask(oldTask *schedulingapi.TaskInfo) error {
 	return sc.updateTask(oldTask, newTask)
 }
 
+// Pod updates temporarily remove the last task of a single-Pod SubJob.
+// Restore its pin only if the same pending Pod returns to the same SubJob.
+func (sc *SchedulerCache) preservePendingNomination(old *schedulingapi.TaskInfo) func() {
+	job := sc.Jobs[old.Job]
+	if job == nil {
+		return nil
+	}
+	task := job.Tasks[old.UID]
+	sj := job.SubJobs[job.TaskToSubJob[old.UID]]
+	if task == nil || task.Status != schedulingapi.Pending || sj == nil ||
+		(sj.NominatedHyperNode == "" && task.ExpiredNominatedNode == "") {
+		return nil
+	}
+	domain, since := sj.NominatedHyperNode, sj.NominatedAt
+	return func() {
+		current := job.Tasks[old.UID]
+		if current == nil || current.Status != schedulingapi.Pending || job.TaskToSubJob[old.UID] != sj.UID {
+			return
+		}
+		sj.NominatedHyperNode, sj.NominatedAt = domain, since
+		if current.Pod.Status.NominatedNodeName == task.ExpiredNominatedNode {
+			current.ExpiredNominatedNode = task.ExpiredNominatedNode
+		}
+	}
+}
+
 func (sc *SchedulerCache) updateTask(oldTask, newTask *schedulingapi.TaskInfo) error {
+	if restore := sc.preservePendingNomination(oldTask); restore != nil {
+		defer restore()
+	}
 	if err := sc.deleteTask(oldTask); err != nil {
 		klog.Warningf("Failed to delete task from cache: %v", err)
 	}
@@ -211,6 +240,9 @@ func (sc *SchedulerCache) updatePod(oldPod, newPod *v1.Pod) error {
 		if cached := job.Tasks[oldTask.UID]; cached != nil {
 			oldTask = cached
 		}
+	}
+	if restore := sc.preservePendingNomination(oldTask); restore != nil {
+		defer restore()
 	}
 	if err := sc.deletePod(oldPod); err != nil {
 		return err

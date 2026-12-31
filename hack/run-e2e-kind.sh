@@ -42,7 +42,7 @@ if [[ "${HYPERNODE_E2E_PROFILE:-full}" == "ownership-transition" ]]; then
   # restarts admission and can transiently reject an unrelated reconciliation.
   export VOLCANO_ADMISSION_ENABLE=false
 fi
-DRA_GINKGO_FOCUS=${DRA_GINKGO_FOCUS:-"DRA (Quota )?E2E Test"}
+DRA_GINKGO_FOCUS=${DRA_GINKGO_FOCUS:-"DRA (Quota |Preempt And Reclaim )?E2E Test"}
 mkdir -p "$ARTIFACTS_PATH"
 
 NAMESPACE=${NAMESPACE:-volcano-system}
@@ -541,7 +541,7 @@ case ${E2E_TYPE} in
     ;;
 "CSI")
     echo "Running csi e2e suite..."
-    KUBECONFIG=${KUBECONFIG} ./hack/install-csi-hostpath.sh
+    KUBECONFIG=${KUBECONFIG} ./hack/install-csi-hostpath.sh &&
     KUBECONFIG=${KUBECONFIG} GOOS=${OS} ginkgo -v -r --slow-spec-threshold='30s' --progress ./test/e2e/csi/
     ;;
 "ADMISSION_POLICY")
