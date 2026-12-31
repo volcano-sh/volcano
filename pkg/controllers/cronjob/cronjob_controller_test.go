@@ -139,6 +139,41 @@ func getEventsFromRecorder(recorder *record.FakeRecorder) []string {
 	}
 	return events
 }
+func TestSyncCronJobReusesExistingScheduledJob(t *testing.T) {
+	created := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
+	start := created.Add(10 * time.Second)
+	cronJob := createTestCronJob(cjSpec{
+		schedule:     "@every 10s",
+		creationTime: metav1.Time{Time: created},
+	})
+	legacyJob := createTestJob(cronJob, jobSpec{time: start})
+	legacyJob.Name = fmt.Sprintf("%s-%d", cronJob.Name, getTimeHashInMinutes(start))
+	require.Equal(t, start.Format(time.RFC3339), legacyJob.Annotations[batchv1.CronJobScheduledTimestampAnnotation])
+
+	controller, _ := setupTestController()
+	fakeJobClient := setupFakeJobClient(controller, nil, nil)
+	controller.cronjobClient.(*fakeCronjobClient).CronJob = cronJob
+	controller.now = func() time.Time { return start.Add(time.Second) }
+
+	_, updateStatus, err := controller.syncCronJob(cronJob, []*batchv1.Job{legacyJob})
+	require.NoError(t, err)
+	assert.True(t, updateStatus)
+	require.NotNil(t, cronJob.Status.LastScheduleTime)
+	assert.True(t, cronJob.Status.LastScheduleTime.Equal(&metav1.Time{Time: start}))
+	require.Len(t, cronJob.Status.Active, 1)
+	assert.Equal(t, legacyJob.UID, cronJob.Status.Active[0].UID)
+	assert.Empty(t, fakeJobClient.Jobs, "the existing scheduled Job must be reused")
+
+	nextStart := start.Add(10 * time.Second)
+	controller.now = func() time.Time { return nextStart.Add(time.Second) }
+	_, updateStatus, err = controller.syncCronJob(cronJob, []*batchv1.Job{legacyJob})
+	require.NoError(t, err)
+	assert.True(t, updateStatus)
+	require.Len(t, fakeJobClient.Jobs, 1, "a different start in the same minute needs a new Job")
+	assert.Equal(t, getJobName(cronJob, nextStart), fakeJobClient.Jobs[0].Name)
+	assert.NotEqual(t, legacyJob.Name, fakeJobClient.Jobs[0].Name)
+}
+
 func TestSyncCronJob(t *testing.T) {
 	testCases := []struct {
 		name             string
