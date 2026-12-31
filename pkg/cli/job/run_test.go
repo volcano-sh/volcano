@@ -19,76 +19,104 @@ package job
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
-	"time"
-	"volcano.sh/volcano/pkg/cli/util"
 
 	"github.com/spf13/cobra"
 
 	"volcano.sh/apis/pkg/apis/batch/v1alpha1"
+	"volcano.sh/volcano/pkg/cli/util"
 )
 
-func TestCreateJob(t *testing.T) {
-	response := v1alpha1.Job{}
-
+func TestRunJobNamespace(t *testing.T) {
+	var gotPath string
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		val, err := json.Marshal(response)
-		if err == nil {
-			w.Write(val)
+		val, err := json.Marshal(&v1alpha1.Job{})
+		if err != nil {
+			t.Errorf("failed to marshal response: %v", err)
+			return
 		}
-
+		_, _ = w.Write(val)
 	})
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	fileName := time.Now().Format("20060102150405999") + "testCreateJob.yaml"
-	val, err := json.Marshal(response)
-	if err != nil {
-		panic(err)
-	}
-	err = os.WriteFile(fileName, val, os.ModePerm)
-	if err != nil {
-		panic(err)
-	}
-	defer os.Remove(fileName)
+	const withNamespace = `apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: demo
+  namespace: team-a
+`
+	const withoutNamespace = `apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: demo
+`
 
 	testCases := []struct {
-		Name        string
-		ExpectValue error
-		FileName    string
+		name          string
+		flagNamespace string
+		fileContent   string
+		wantNamespace string
 	}{
 		{
-			Name:        "CreateJob",
-			ExpectValue: nil,
+			name:          "file namespace is honored",
+			flagNamespace: "default",
+			fileContent:   withNamespace,
+			wantNamespace: "team-a",
 		},
 		{
-			Name:        "CreateJobWithFile",
-			FileName:    fileName,
-			ExpectValue: nil,
+			name:          "flag namespace is the fallback when the file omits it",
+			flagNamespace: "team-b",
+			fileContent:   withoutNamespace,
+			wantNamespace: "team-b",
+		},
+		{
+			name:          "flag namespace is used without a file",
+			flagNamespace: "team-c",
+			wantNamespace: "team-c",
 		},
 	}
 
-	for i, testcase := range testCases {
-		launchJobFlags = &runFlags{
-			CommonFlags: util.CommonFlags{
-				Master: server.URL,
-			},
-			Name:      "test",
-			Namespace: "test",
-			Requests:  "cpu=1000m,memory=100Mi",
-		}
+	for _, testcase := range testCases {
+		t.Run(testcase.name, func(t *testing.T) {
+			fileName := ""
+			if testcase.fileContent != "" {
+				fileName = filepath.Join(t.TempDir(), "job.yaml")
+				if err := os.WriteFile(fileName, []byte(testcase.fileContent), 0o600); err != nil {
+					t.Fatalf("failed to write job file: %v", err)
+				}
+			}
 
-		err := RunJob(context.TODO())
-		if err != nil {
-			t.Errorf("case %d (%s): expected: %v, got %v ", i, testcase.Name, testcase.ExpectValue, err)
-		}
+			launchJobFlags = &runFlags{
+				CommonFlags: util.CommonFlags{
+					Master: server.URL,
+				},
+				Name:      "demo",
+				Namespace: testcase.flagNamespace,
+				Requests:  "cpu=1000m,memory=100Mi",
+				Limits:    "cpu=1000m,memory=100Mi",
+				FileName:  fileName,
+			}
+
+			gotPath = ""
+			if err := RunJob(context.TODO()); err != nil {
+				t.Fatalf("RunJob() error = %v", err)
+			}
+
+			wantPath := fmt.Sprintf("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs", testcase.wantNamespace)
+			if gotPath != wantPath {
+				t.Errorf("request path = %q, want %q", gotPath, wantPath)
+			}
+		})
 	}
-
 }
 
 func TestInitRunFlags(t *testing.T) {
