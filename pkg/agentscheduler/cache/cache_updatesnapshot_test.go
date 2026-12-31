@@ -136,6 +136,34 @@ func TestUpdateSnapshot(t *testing.T) {
 			wantAbsent:  []string{"deleted-node"},
 		},
 		{
+			name: "remove deleted node from snapshot when a pod event recreates it as a placeholder",
+			setup: func(sc *SchedulerCache) {
+				sc.ConflictAwareBinder = NewConflictAwareBinder(sc, sc.schedulingQueue)
+				addReadyNode(t, sc, "alive-node")
+				addReadyNode(t, sc, "deleted-node")
+			},
+			prepareSnapshot: func(sc *SchedulerCache, snapshot *k8sutil.Snapshot) {
+				pod := util.BuildPod("default", "pod-on-deleted-node", "deleted-node",
+					v1.PodRunning, schedulingapi.BuildResourceList("100m", "128Mi"), "", nil, nil)
+				sc.AddPodToCache(pod)
+				if err := sc.UpdateSnapshot(snapshot); err != nil {
+					t.Fatalf("seed UpdateSnapshot failed: %v", err)
+				}
+				if err := sc.RemoveNode("deleted-node"); err != nil {
+					t.Fatalf("RemoveNode(deleted-node) failed: %v", err)
+				}
+				// PodGC marks the pods of a deleted node Failed before deleting them.
+				failed := pod.DeepCopy()
+				failed.Status.Phase = v1.PodFailed
+				sc.UpdatePodInCache(pod, failed)
+				if node, ok := sc.Nodes["deleted-node"]; !ok || node.info.Ready() {
+					t.Fatal("expected deleted-node to be a placeholder in cache")
+				}
+			},
+			wantPresent: []string{"alive-node"},
+			wantAbsent:  []string{"deleted-node"},
+		},
+		{
 			name: "empty cache keeps empty snapshot",
 		},
 	}
