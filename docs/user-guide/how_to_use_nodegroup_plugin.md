@@ -20,20 +20,20 @@ Create queue and bind nodegroup to it.
    kind: Queue
    metadata:
      name: default
-     spec:
-       reclaimable: true
-       weight: 1
-       affinity:            # added field
-         nodeGroupAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - <groupname>
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - <groupname>
-         nodeGroupAntiAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - <groupname>
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - <groupname>
+   spec:
+     reclaimable: true
+     weight: 1
+     affinity:            # added field
+       nodeGroupAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - <groupname>
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - <groupname>
+       nodeGroupAntiAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - <groupname>
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - <groupname>
    ```
 
 ### Configure queue resource limits for each nodegroup
@@ -331,22 +331,22 @@ spec:
    kind: Queue
    metadata:
      name: default
-     spec:
-       reclaimable: true
-       weight: 1
-       affinity:            # added field
-         nodeGroupAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-           - groupname2
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-         nodeGroupAntiAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname3
-           - groupname4
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname3
+   spec:
+     reclaimable: true
+     weight: 1
+     affinity:            # added field
+       nodeGroupAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+         - groupname2
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+       nodeGroupAntiAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname3
+         - groupname4
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname3
    ```
    This implies that tasks in the "default" queue will be scheduled on "groupname1" and "groupname2", with a preference for "groupname1" to run first. Tasks are restricted from running on "groupname3" and "groupname4". However, if the resources in other node groups are insufficient, the task can run on "nodegroup3".
 
@@ -356,20 +356,20 @@ spec:
    kind: Queue
    metadata:
      name: default
-     spec:
-       reclaimable: true
-       weight: 1
-       affinity:            # added field
-         nodeGroupAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname2
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-         nodeGroupAntiAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname4
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname3
+   spec:
+     reclaimable: true
+     weight: 1
+     affinity:            # added field
+       nodeGroupAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname2
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+       nodeGroupAntiAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname4
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname3
    ```
 
 3. If there is a conflict between nodeGroupAffinity and nodeGroupAntiAffinity, nodeGroupAntiAffinity takes higher priority.
@@ -378,21 +378,21 @@ spec:
    kind: Queue
    metadata:
      name: default
-     spec:
-       reclaimable: true
-       weight: 1
-       affinity:            # added field
-         nodeGroupAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-           - groupname2
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-         nodeGroupAntiAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname2
+   spec:
+     reclaimable: true
+     weight: 1
+     affinity:            # added field
+       nodeGroupAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+         - groupname2
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+       nodeGroupAntiAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname2
    ```
    This implies that tasks in the "default" queue can only run on "groupname2".
 
@@ -402,22 +402,22 @@ spec:
    kind: Queue
    metadata:
      name: default
-     spec:
-       reclaimable: true
-       weight: 1
-       affinity:            # added field
-         nodeGroupAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-           - groupname2
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname1
-         nodeGroupAntiAffinity:
-           requiredDuringSchedulingIgnoredDuringExecution:
-           - groupname3
-           - groupname4
-           preferredDuringSchedulingIgnoredDuringExecution:
-           - groupname3
+   spec:
+     reclaimable: true
+     weight: 1
+     affinity:            # added field
+       nodeGroupAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+         - groupname2
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname1
+       nodeGroupAntiAffinity:
+         requiredDuringSchedulingIgnoredDuringExecution:
+         - groupname3
+         - groupname4
+         preferredDuringSchedulingIgnoredDuringExecution:
+         - groupname3
    ```
 
 ## Troubleshooting Hierarchical Queues
