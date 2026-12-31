@@ -20,6 +20,7 @@ import (
 	"log"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -305,12 +306,13 @@ func TestHyperNodesInfo_UpdateHyperNode_WithCycle(t *testing.T) {
 				}
 			}
 
-			assert.Equal(t, false, hni.Ready())
+			assert.True(t, hni.Ready())
 
 			log.Println("begin update...")
 			// update and resolve dependency.
 			err := hni.UpdateHyperNode(s11)
 			assert.NoError(t, err)
+			assert.NoError(t, hni.UpdateHyperNode(s3))
 			actualHyperNodes := hni.HyperNodesInfo()
 			assert.Equal(t, tt.expectedHyperNodesInfo, actualHyperNodes)
 			assert.Equal(t, tt.expectedRealNodesSet, hni.realNodesSet)
@@ -382,7 +384,7 @@ func TestHyperNodesInfo_UpdateHyperNode_MultipleParents(t *testing.T) {
 					focusedErr = err
 				}
 			}
-			assert.Equal(t, false, hni.Ready())
+			assert.True(t, hni.Ready())
 			log.Println("begin update...")
 			// update and resolve multi parents.
 			err := hni.UpdateHyperNode(s22)
@@ -398,6 +400,145 @@ func TestHyperNodesInfo_UpdateHyperNode_MultipleParents(t *testing.T) {
 			if !errOccurred && tt.expectError {
 				t.Errorf("expect error but got none")
 			}
+		})
+	}
+}
+
+func TestHyperNodesInfo_RejectInvalidTopologyWithoutChangingCache(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		parent    string
+		child     string
+		wantError string
+	}{
+		{name: "second parent", parent: "duplicate-spine", child: "rack-b", wantError: "already has a parent"},
+		{name: "cycle", parent: "rack-b", child: "spine", wantError: "cyclic dependency"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(factory.Core().V1().Nodes().Lister())
+			rackA := BuildHyperNode("rack-a", 1, []MemberConfig{
+				{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			rackB := BuildHyperNode("rack-b", 1, []MemberConfig{
+				{Name: "node-b", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+			})
+			spine := BuildHyperNode("spine", 2, []MemberConfig{
+				{Name: "rack-a", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+				{Name: "rack-b", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			})
+			spine.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+			for _, node := range []*topologyv1alpha1.HyperNode{rackA, rackB, spine} {
+				assert.NoError(t, hni.UpdateHyperNode(node))
+			}
+
+			generation := hni.Generation()
+			nodesBefore := hni.RealNodesSet()
+			tiersBefore := hni.HyperNodesSetByTier()
+			topologyBefore := hni.HyperNodesInfo()
+			invalid := BuildHyperNode(tc.parent, 3, []MemberConfig{
+				{Name: tc.child, Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+			})
+			invalid.CreationTimestamp = metav1.NewTime(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
+
+			assert.ErrorContains(t, hni.UpdateHyperNode(invalid), tc.wantError)
+			assert.True(t, hni.Ready())
+			assert.Equal(t, generation, hni.Generation())
+			assert.Equal(t, nodesBefore, hni.RealNodesSet())
+			assert.Equal(t, tiersBefore, hni.HyperNodesSetByTier())
+			assert.Equal(t, topologyBefore, hni.HyperNodesInfo())
+			assert.Equal(t, rackB, hni.HyperNode("rack-b"))
+			assert.Nil(t, hni.HyperNode("duplicate-spine"))
+		})
+	}
+}
+
+func TestHyperNodesInfo_MultipleParentWinnerIsOrderIndependent(t *testing.T) {
+	createdAt := func(day int) metav1.Time {
+		return metav1.NewTime(time.Date(2026, time.January, day, 0, 0, 0, 0, time.UTC))
+	}
+	child := BuildHyperNode("rack", 1, []MemberConfig{
+		{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"},
+	})
+	older := BuildHyperNode("spine-a", 2, []MemberConfig{
+		{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+	})
+	newer := BuildHyperNode("spine-z", 2, []MemberConfig{
+		{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"},
+	})
+	for _, tc := range []struct {
+		name      string
+		olderTime int
+		newerTime int
+	}{
+		{name: "creation timestamp", olderTime: 1, newerTime: 2},
+		{name: "name breaks timestamp tie", olderTime: 1, newerTime: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older.CreationTimestamp = createdAt(tc.olderTime)
+			newer.CreationTimestamp = createdAt(tc.newerTime)
+			for _, order := range [][]*topologyv1alpha1.HyperNode{
+				{child, older, newer},
+				{child, newer, older},
+			} {
+				factory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+				hni := NewHyperNodesInfo(factory.Core().V1().Nodes().Lister())
+				for _, hn := range order {
+					_ = hni.UpdateHyperNode(hn.DeepCopy())
+				}
+
+				assert.Equal(t, "spine-a", hni.hyperNodes["rack"].Parent)
+				assert.True(t, hni.hyperNodes["spine-a"].Children.Has("rack"))
+				if loser := hni.hyperNodes["spine-z"]; loser != nil {
+					assert.False(t, loser.Children.Has("rack"))
+					assert.Empty(t, hni.realNodesSet["spine-z"])
+				}
+			}
+		})
+	}
+}
+
+func TestHyperNodesInfo_NestedMultipleParentWinnerIsOrderIndependent(t *testing.T) {
+	createdAt := func(day int) metav1.Time {
+		return metav1.NewTime(time.Date(2026, time.January, day, 0, 0, 0, 0, time.UTC))
+	}
+	makeTopology := func() []*topologyv1alpha1.HyperNode {
+		rack := BuildHyperNode("rack", 1, []MemberConfig{{Name: "node-a", Type: topologyv1alpha1.MemberTypeNode, Selector: "exact"}})
+		spineZ := BuildHyperNode("spine-z", 2, []MemberConfig{{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		spineA := BuildHyperNode("spine-a", 2, []MemberConfig{{Name: "rack", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		root := BuildHyperNode("root", 3, []MemberConfig{{Name: "spine-z", Type: topologyv1alpha1.MemberTypeHyperNode, Selector: "exact"}})
+		rack.CreationTimestamp = createdAt(4)
+		spineA.CreationTimestamp = createdAt(2)
+		spineZ.CreationTimestamp = createdAt(3)
+		root.CreationTimestamp = createdAt(1)
+		return []*topologyv1alpha1.HyperNode{rack, spineZ, root, spineA}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		order []int
+	}{
+		{name: "nested parent arrives first", order: []int{0, 1, 2, 3}},
+		{name: "preferred parent arrives first", order: []int{3, 0, 1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := makeTopology()
+			factory := informers.NewSharedInformerFactory(fakeclientset.NewClientset(), 0)
+			hni := NewHyperNodesInfo(factory.Core().V1().Nodes().Lister())
+			for _, index := range tc.order {
+				hni.hyperNodes[nodes[index].Name] = NewHyperNodeInfo(nodes[index])
+			}
+			assert.NoError(t, hni.rebuildAllCache(nil))
+			hni.setReady(true)
+
+			assert.True(t, hni.Ready())
+			assert.Equal(t, "spine-a", hni.hyperNodes["rack"].Parent)
+			assert.True(t, hni.hyperNodes["spine-a"].Children.Has("rack"))
+			assert.False(t, hni.hyperNodes["spine-z"].Children.Has("rack"))
+			assert.Equal(t, sets.New("node-a"), hni.realNodesSet["rack"])
+			assert.Equal(t, sets.New("node-a"), hni.realNodesSet["spine-a"])
+			assert.Empty(t, hni.realNodesSet["spine-z"])
+			assert.Empty(t, hni.realNodesSet["root"])
 		})
 	}
 }
