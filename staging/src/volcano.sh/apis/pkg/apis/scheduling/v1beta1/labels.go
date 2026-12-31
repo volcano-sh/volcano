@@ -51,6 +51,18 @@ const QueueNameAnnotationKey = GroupName + "/queue-name"
 // gate management and the name of the scheduling gate that controls queue admission.
 const QueueAllocationGateKey = GroupName + "/queue-allocation-gate"
 
+// PodGroupPolicyRevisionAnnotationKey identifies the policy revision currently
+// observed by the scheduler for a PodGroup.
+const PodGroupPolicyRevisionAnnotationKey = GroupName + "/podgroup-policy-revision"
+
+// PodGroupPolicyRequiredRevisionAnnotationKey identifies the PodGroup policy
+// revision required by a Pod before it can be scheduled.
+const PodGroupPolicyRequiredRevisionAnnotationKey = GroupName + "/podgroup-policy-required-revision"
+
+// PodGroupPolicySyncGateKey is the scheduling gate used while a Pod waits for
+// Volcano to observe its required PodGroup policy revision.
+const PodGroupPolicySyncGateKey = GroupName + "/podgroup-policy-sync"
+
 // NodeGroupNameKey is the label key of Node to identify which nodegroup it belongs to.
 const NodeGroupNameKey = AnnotationPrefix + "nodegroup-name"
 

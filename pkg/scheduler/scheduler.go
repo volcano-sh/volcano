@@ -115,7 +115,8 @@ func (pc *Scheduler) Run(stopCh <-chan struct{}) {
 	}
 
 	// Start the gate manager (if the feature gate is enabled).
-	if utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) {
+	if utilfeature.DefaultFeatureGate.Enabled(features.SchedulingGatesQueueAdmission) ||
+		utilfeature.DefaultFeatureGate.Enabled(features.PodGroupPolicySync) {
 		pc.schGateManager = gate.NewSchGateManager(pc.cache.Client(), options.ServerOpts.GateRemovalWorkerNum)
 		pc.schGateManager.Start()
 		go func() {

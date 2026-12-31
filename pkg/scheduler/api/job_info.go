@@ -46,6 +46,7 @@ import (
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	"volcano.sh/apis/pkg/apis/scheduling"
 	"volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	volcanofeatures "volcano.sh/volcano/pkg/features"
 )
 
 type subJobCondition func(*SubJobInfo) bool
@@ -161,6 +162,9 @@ type TaskInfo struct {
 	BestEffort                  bool
 	HasRestartableInitContainer bool
 	SchGated                    bool
+	// PolicySyncBlocked is true while the task requires a PodGroup policy
+	// revision that is not yet available in the scheduler session.
+	PolicySyncBlocked bool
 
 	// RevocableZone supports setting volcano.sh/revocable-zone annotation or label for pod/podgroup
 	// we only support empty value or * value for this version and we will support specify revocable zone name for future releases
@@ -328,6 +332,16 @@ func (ti *TaskInfo) ClearLastTxContext() {
 // Return if the pod of a task is scheduling gated by checking if length of sch gates is zero
 // When the Pod is not yet created or sch gates field not set, return false
 func calSchedulingGated(pod *v1.Pod) bool {
+	// Volcano's policy synchronization gate is interpreted by Volcano even
+	// when Kubernetes PodSchedulingReadiness is disabled. It is a workload
+	// contract used to prevent stale policy decisions from being scheduled.
+	if utilfeature.DefaultFeatureGate.Enabled(volcanofeatures.PodGroupPolicySync) && pod != nil {
+		for _, gate := range pod.Spec.SchedulingGates {
+			if gate.Name == v1beta1.PodGroupPolicySyncGateKey {
+				return true
+			}
+		}
+	}
 	// Only enable if features.PodSchedulingReadiness feature gate is enabled
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodSchedulingReadiness) {
 		return pod != nil && pod.Spec.SchedulingGates != nil && len(pod.Spec.SchedulingGates) != 0
@@ -397,6 +411,7 @@ func (ti *TaskInfo) Clone() *TaskInfo {
 		RevocableZone:               ti.RevocableZone,
 		NumaInfo:                    ti.NumaInfo.Clone(),
 		SchGated:                    ti.SchGated,
+		PolicySyncBlocked:           ti.PolicySyncBlocked,
 		TransactionContext: TransactionContext{
 			NodeName:           ti.NodeName,
 			Status:             ti.Status,
@@ -756,17 +771,18 @@ func (ji *JobInfo) GetMinResources() *Resource {
 	return NewResource(*ji.PodGroup.Spec.MinResources)
 }
 
-// Get the total resources of tasks whose pod is scheduling gated
+// Get the total resources of tasks whose pod is scheduling gated or waiting
+// for a PodGroup policy revision
 // By definition, if a pod is scheduling gated, it's status is Pending
 // Note: Tasks that are only Volcano scheduling gated (scheduling.volcano.sh/queue-allocation-gate)
 // are excluded from this calculation, as they should be counted in inqueue resources.
 func (ji *JobInfo) GetSchGatedPodResources() *Resource {
 	res := EmptyResource()
 	for _, task := range ji.Tasks {
-		if task.SchGated {
+		if task.SchGated || task.IsPolicySyncBlocked() {
 			// Exclude tasks that are only Volcano scheduling gated
 			// These should be counted in inqueue resources, not deducted
-			if HasOnlyVolcanoSchedulingGate(task.Pod) {
+			if task.SchGated && !task.IsPolicySyncBlocked() && HasOnlyVolcanoSchedulingGate(task.Pod) {
 				continue
 			}
 			res.Add(task.Resreq)
@@ -1097,7 +1113,7 @@ func (ji *JobInfo) WaitingTaskNum() int32 {
 func (ji *JobInfo) PendingBestEffortTaskNum() int32 {
 	count := 0
 	for _, task := range ji.TaskStatusIndex[Pending] {
-		if !task.HasSchedulingResourceRequests() {
+		if !task.IsPolicySyncBlocked() && !task.HasSchedulingResourceRequests() {
 			count++
 		}
 	}
@@ -1216,7 +1232,7 @@ func (ji *JobInfo) getJobAllocatedRoles() map[string]int32 {
 
 		if status == Pending {
 			for _, task := range tasks {
-				if !task.HasSchedulingResourceRequests() {
+				if !task.IsPolicySyncBlocked() && !task.HasSchedulingResourceRequests() {
 					occupiedMap[task.TaskRole]++
 				}
 			}
@@ -1290,7 +1306,7 @@ func (ji *JobInfo) CheckTaskPipelined() bool {
 
 		if status == Pending {
 			for _, task := range tasks {
-				if !task.HasSchedulingResourceRequests() {
+				if !task.IsPolicySyncBlocked() && !task.HasSchedulingResourceRequests() {
 					occupiedMap[task.TaskRole]++
 				}
 			}

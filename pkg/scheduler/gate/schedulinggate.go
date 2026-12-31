@@ -18,7 +18,9 @@ package gate
 
 import (
 	"sync"
+	"sync/atomic"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
@@ -47,11 +49,15 @@ type SchGateManager struct {
 	stopCh       chan struct{}
 	workerNum    int
 	shutdownOnce sync.Once
+	stopped      atomic.Bool
 }
 
 type gateRemovalOp struct {
-	namespace string
-	name      string
+	namespace        string
+	name             string
+	policySync       bool
+	expectedUID      types.UID
+	expectedRevision string
 }
 
 // NewSchGateManager creates a new gate manager with the given client and worker count.
@@ -81,11 +87,9 @@ func (m *SchGateManager) Start() {
 // Stop shuts down all workers and waits for them to finish.
 func (m *SchGateManager) Stop() {
 	m.shutdownOnce.Do(func() {
+		m.stopped.Store(true)
 		close(m.stopCh)
 		m.workersWg.Wait()
-		if m.opCh != nil {
-			close(m.opCh)
-		}
 		klog.V(3).Infof("Async gate removal workers shut down")
 	})
 }
@@ -98,7 +102,13 @@ func (m *SchGateManager) worker() {
 			klog.V(4).Infof("Scheduling gate operation worker shutting down")
 			return
 		case op := <-m.opCh:
-			if err := cache.RemoveVolcanoSchGate(m.kubeClient, op.namespace, op.name); err != nil {
+			var err error
+			if op.policySync {
+				err = cache.RemoveVolcanoPolicySyncGate(m.kubeClient, op.namespace, op.name, op.expectedUID, op.expectedRevision)
+			} else {
+				err = cache.RemoveVolcanoSchGate(m.kubeClient, op.namespace, op.name)
+			}
+			if err != nil {
 				klog.Errorf("Failed to remove gate from %s/%s: %v", op.namespace, op.name, err)
 			} else {
 				klog.V(3).Infof("Removed Volcano scheduling gate from pod %s/%s", op.namespace, op.name)
@@ -118,12 +128,40 @@ func (m *SchGateManager) Enqueue(task *api.TaskInfo) bool {
 		namespace: task.Namespace,
 		name:      task.Name,
 	}
+	return m.enqueue(op)
+}
+
+// EnqueuePolicySync queues removal of the policy synchronization gate after
+// the scheduler has observed the required PodGroup policy revision.
+func (m *SchGateManager) EnqueuePolicySync(task *api.TaskInfo) bool {
+	if task == nil || !api.HasPodGroupPolicySyncGate(task.Pod) {
+		return false
+	}
+	revision := api.PodGroupPolicyRequiredRevision(task.Pod)
+	if revision == "" {
+		return false
+	}
+	return m.enqueue(gateRemovalOp{
+		namespace:        task.Namespace,
+		name:             task.Name,
+		policySync:       true,
+		expectedUID:      task.Pod.UID,
+		expectedRevision: revision,
+	})
+}
+
+func (m *SchGateManager) enqueue(op gateRemovalOp) bool {
+	if m.opCh == nil || m.stopped.Load() {
+		return false
+	}
 	select {
+	case <-m.stopCh:
+		return false
 	case m.opCh <- op:
-		klog.V(3).Infof("Queued gate removal for %s/%s", task.Namespace, task.Name)
+		klog.V(3).Infof("Queued gate removal for %s/%s", op.namespace, op.name)
 		return true
 	default:
-		klog.Warningf("Gate operation queue full, skipping gate removal for %s/%s", task.Namespace, task.Name)
+		klog.Warningf("Gate operation queue full, skipping gate removal for %s/%s", op.namespace, op.name)
 		return false
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -179,7 +180,6 @@ func RemoveVolcanoSchGate(kubeClient kubernetes.Interface, namespace, name strin
 			},
 		},
 	}
-
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {
 		return err
@@ -192,5 +192,52 @@ func RemoveVolcanoSchGate(kubeClient kubernetes.Interface, namespace, name strin
 		patchBytes,
 		metav1.PatchOptions{})
 
+	return err
+}
+
+// RemoveVolcanoPolicySyncGate removes the policy synchronization gate only
+// when the Pod still represents the revision that caused the operation to be
+// queued. This prevents a delayed worker from changing a replacement Pod or a
+// Pod that has already moved to another policy revision.
+func RemoveVolcanoPolicySyncGate(kubeClient kubernetes.Interface, namespace, name string, expectedUID types.UID, expectedRevision string) error {
+	if expectedRevision == "" {
+		return nil
+	}
+	pod, err := kubeClient.CoreV1().Pods(namespace).Get(context.Background(), name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if expectedUID != "" && pod.UID != expectedUID {
+		return fmt.Errorf("pod %s/%s was replaced while removing policy sync gate", namespace, name)
+	}
+	if schedulingapi.PodGroupPolicyRequiredRevision(pod) != expectedRevision || !schedulingapi.HasPodGroupPolicySyncGate(pod) {
+		return nil
+	}
+
+	patch := map[string]interface{}{
+		"spec": map[string]interface{}{
+			"schedulingGates": []map[string]interface{}{{
+				"name":   scheduling.PodGroupPolicySyncGateKey,
+				"$patch": "delete",
+			}},
+		},
+	}
+	if pod.ResourceVersion != "" {
+		// The GET above is part of the safety check. Including its resource
+		// version makes the gate removal fail instead of applying to a Pod that
+		// changed after the check.
+		patch["metadata"] = map[string]interface{}{
+			"resourceVersion": pod.ResourceVersion,
+		}
+	}
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = kubeClient.CoreV1().Pods(namespace).Patch(
+		context.Background(), name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
 	return err
 }

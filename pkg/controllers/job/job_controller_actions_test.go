@@ -124,6 +124,85 @@ func TestGetJobForwardingQueue(t *testing.T) {
 	}
 }
 
+func TestSyncJobPodGroupPolicyRevision(t *testing.T) {
+	const key = schedulingapi.PodGroupPolicyRevisionAnnotationKey
+	const revision = "expansion-2"
+	other := v1.PodSchedulingGate{Name: "example.com/other"}
+	policy := v1.PodSchedulingGate{Name: schedulingapi.PodGroupPolicySyncGateKey}
+	for _, tt := range []struct {
+		name              string
+		enabled           bool
+		jobRevision       string
+		oldRevision       string
+		templateScheduler string
+		templateGated     bool
+		wantPG            string
+		wantPod           string
+	}{
+		{name: "opt in during scale up", enabled: true, jobRevision: revision, wantPG: revision, wantPod: revision},
+		{name: "new revision with existing gate", enabled: true, oldRevision: "initial", jobRevision: revision, templateGated: true, wantPG: revision, wantPod: revision},
+		{name: "feature disabled", jobRevision: revision},
+		{name: "no revision", enabled: true},
+		{name: "opt out", enabled: true, oldRevision: "initial"},
+		{name: "different task scheduler", enabled: true, jobRevision: revision, templateScheduler: v1.DefaultSchedulerName, wantPG: revision},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodGroupPolicySync, tt.enabled)
+			c, _ := hotfixController(t)
+			job := hotfixJob("job-uid")
+			job.Spec.SchedulerName = "volcano"
+			job.Spec.MinAvailable = 2
+			job.Spec.Tasks[0].Replicas = 2
+			template := &job.Spec.Tasks[0].Template
+			template.Spec.SchedulerName = tt.templateScheduler
+			template.Spec.SchedulingGates = []v1.PodSchedulingGate{other}
+			if tt.templateGated {
+				template.Spec.SchedulingGates = append(template.Spec.SchedulingGates, policy)
+			}
+			if tt.jobRevision != "" {
+				job.Annotations = map[string]string{key: tt.jobRevision}
+			}
+			setupHotfixJob(t, c, job)
+			// Keep the lister at the old policy while syncJob updates the API.
+			groups := c.vcClient.SchedulingV1beta1().PodGroups(job.Namespace)
+			pg, err := groups.Get(t.Context(), c.generateRelatedPodGroupName(job), metav1.GetOptions{})
+			require.NoError(t, err)
+			if tt.oldRevision != "" {
+				pg.Annotations = map[string]string{key: tt.oldRevision}
+				pg, err = groups.Update(t.Context(), pg, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.pgInformer.Informer().GetIndexer().Update(pg))
+			}
+
+			pods := c.kubeClient.CoreV1().Pods(job.Namespace)
+			existing := hotfixPod(job, "existing")
+			existing.Status.Phase = v1.PodPending
+			existing, err = pods.Create(t.Context(), existing, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, c.cache.AddPod(existing))
+			info, err := c.cache.Get(job.UID)
+			require.NoError(t, err)
+			require.NoError(t, c.syncJob(info, nil))
+
+			updated, err := groups.Get(t.Context(), pg.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, job.Spec.MinAvailable, updated.Spec.MinMember)
+			require.Equal(t, tt.wantPG, updated.Annotations[key])
+			pod, err := pods.Get(t.Context(), MakePodName(job.Name, job.Spec.Tasks[0].Name, 1), metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tt.wantPod, pod.Annotations[schedulingapi.PodGroupPolicyRequiredRevisionAnnotationKey])
+			wantGates := []v1.PodSchedulingGate{other}
+			if tt.wantPod != "" {
+				wantGates = append(wantGates, policy)
+			}
+			require.Equal(t, wantGates, pod.Spec.SchedulingGates)
+			unchanged, err := pods.Get(t.Context(), existing.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, existing, unchanged)
+		})
+	}
+}
+
 func TestSyncJobWithNamespaceQueue(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NamespaceQueue, true)
 

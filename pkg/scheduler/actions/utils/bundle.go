@@ -104,7 +104,7 @@ func CreateJobBundles(job *api.JobInfo, localTasks []*api.TaskInfo) []*Bundle {
 				}
 			case status == api.Pending:
 				for _, t := range tasks {
-					if !t.HasSchedulingResourceRequests() {
+					if !t.IsPolicySyncBlocked() && !t.HasSchedulingResourceRequests() {
 						roleReady[t.TaskRole]++
 					}
 				}

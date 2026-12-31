@@ -150,3 +150,39 @@ func HasQueueAllocationGateAnnotation(pod *v1.Pod) bool {
 	return pod.Annotations != nil &&
 		pod.Annotations[schedulingv1beta1.QueueAllocationGateKey] == "true"
 }
+
+// PodGroupPolicyRevision returns the revision advertised by a PodGroup.
+func PodGroupPolicyRevision(pg *PodGroup) string {
+	if pg == nil || pg.Annotations == nil {
+		return ""
+	}
+	return pg.Annotations[schedulingv1beta1.PodGroupPolicyRevisionAnnotationKey]
+}
+
+// PodGroupPolicyRequiredRevision returns the policy revision required by a Pod.
+func PodGroupPolicyRequiredRevision(pod *v1.Pod) string {
+	if pod == nil || pod.Annotations == nil {
+		return ""
+	}
+	return pod.Annotations[schedulingv1beta1.PodGroupPolicyRequiredRevisionAnnotationKey]
+}
+
+// HasPodGroupPolicySyncGate reports whether the Pod has Volcano's policy
+// synchronization gate.
+func HasPodGroupPolicySyncGate(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, gate := range pod.Spec.SchedulingGates {
+		if gate.Name == schedulingv1beta1.PodGroupPolicySyncGateKey {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPolicySyncBlocked reports whether the scheduler has withheld this task
+// because its required PodGroup policy is not available in the session.
+func (ti *TaskInfo) IsPolicySyncBlocked() bool {
+	return ti != nil && ti.PolicySyncBlocked
+}
