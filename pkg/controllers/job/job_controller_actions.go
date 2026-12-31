@@ -589,13 +589,21 @@ func (cc *jobcontroller) syncJob(jobInfo *apis.JobInfo, updateStatus state.Updat
 
 	waitCreationGroup.Wait()
 
+	// A failed creation (e.g. rejected by a ResourceQuota) is returned for retry, but only
+	// after the status of the pods that do exist has been written below. Otherwise the job
+	// phase never moves on while other pods run or complete.
+	var createErr error
 	if len(creationErrs) != 0 {
 		cc.recorder.Event(job, v1.EventTypeWarning, FailedCreatePodReason,
 			fmt.Sprintf("Error creating pods: %+v", creationErrs))
-		return fmt.Errorf("failed to create %d pods of %d", len(creationErrs), len(podToCreate))
-	}
-
-	if waitingForPods.Load() {
+		createErr = fmt.Errorf("failed to create %d pods of %d", len(creationErrs), len(podToCreate))
+		if waitingForPods.Load() {
+			// Some pods are not counted yet, so the counts are incomplete.
+			return createErr
+		}
+		// Keep deferring scale-down deletions until all pods can be created.
+		podToDelete = nil
+	} else if waitingForPods.Load() {
 		return errWaitForPods
 	}
 
@@ -651,7 +659,7 @@ func (cc *jobcontroller) syncJob(jobInfo *apis.JobInfo, updateStatus state.Updat
 
 	if reflect.DeepEqual(job.Status, newStatus) {
 		klog.V(3).Infof("Job <%s/%s> has not updated for no changing", job.Namespace, job.Name)
-		return nil
+		return createErr
 	}
 	job.Status = newStatus
 	job.Status.State.LastTransitionTime = metav1.Now()
@@ -669,7 +677,7 @@ func (cc *jobcontroller) syncJob(jobInfo *apis.JobInfo, updateStatus state.Updat
 		return e
 	}
 
-	return nil
+	return createErr
 }
 
 func (cc *jobcontroller) waitDependsOnTaskMeetCondition(taskIndex int, job *batch.Job) bool {

@@ -720,3 +720,53 @@ func TestPodReplacementKeepsPartitionIndex(t *testing.T) {
 		t.Fatalf("partition index mixed Pod instances: %v", partition)
 	}
 }
+
+// A failed pod creation (for example a ResourceQuota rejection) must not stop
+// the observed pod counts and the phase from being written to the job status.
+func TestStatusPersistedWhenPodCreationFails(t *testing.T) {
+	c, _ := hotfixController(t)
+	job := hotfixJob("b")
+	job.Spec.Tasks[0].Replicas = 2
+	job.Status.State.Phase = batch.Pending
+	setupHotfixJob(t, c, job)
+	done := hotfixPod(job, "p0")
+	done.Status.Phase = v1.PodSucceeded
+	if err := c.cache.AddPod(done); err != nil {
+		t.Fatal(err)
+	}
+	c.kubeClient.(*kubefake.Clientset).PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		p := action.(ktesting.CreateAction).GetObject().(*v1.Pod)
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, p.Name, errors.New("exceeded quota"))
+	})
+	info, err := c.cache.Get(job.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.syncJob(info, func(status *batch.JobStatus) bool {
+		status.State.Phase = batch.Running
+		return true
+	})
+	if err == nil || errors.Is(err, errWaitForPods) {
+		t.Fatalf("create error must still be returned for retry: %v", err)
+	}
+	got, err := c.vcClient.BatchV1alpha1().Jobs(job.Namespace).Get(context.TODO(), job.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.State.Phase != batch.Running || got.Status.Succeeded != 1 {
+		t.Fatalf("status not persisted: phase=%s succeeded=%d", got.Status.State.Phase, got.Status.Succeeded)
+	}
+
+	// The retry sees an unchanged status but must still report the create error.
+	info, err = c.cache.Get(job.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.syncJob(info, func(status *batch.JobStatus) bool {
+		status.State.Phase = batch.Running
+		return true
+	})
+	if err == nil || errors.Is(err, errWaitForPods) {
+		t.Fatalf("retry lost the create error: %v", err)
+	}
+}
