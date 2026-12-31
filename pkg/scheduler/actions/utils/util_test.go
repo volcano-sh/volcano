@@ -18,6 +18,7 @@ package utils
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -177,8 +178,20 @@ func TestApplySubJobNominations_SetsNominationAndMarksJobDirty(t *testing.T) {
 		subB: "hn-b",
 	})
 
+	assert.False(t, job.SubJobs[subA].NominatedAt.IsZero())
+	// Use a fixed timestamp to make any renewal observable without sleeping.
+	first := time.Unix(10, 0)
+	job.SubJobs[subA].NominatedAt = first
+	snapshot := &api.SubJobInfo{}
+	snapshot.CloneStatusFrom(job.SubJobs[subA])
+	assert.Equal(t, first, snapshot.NominatedAt)
+	ApplySubJobNominations(ssn, job, map[api.SubJobID]string{subA: "hn-a"})
+	assert.Equal(t, first, job.SubJobs[subA].NominatedAt, "reuse must not renew the nomination")
 	assert.Equal(t, "hn-a", job.SubJobs[subA].NominatedHyperNode)
 	assert.Equal(t, "hn-b", job.SubJobs[subB].NominatedHyperNode)
+	ApplySubJobNominations(ssn, job, map[api.SubJobID]string{subA: "hn-c"})
+	assert.Equal(t, "hn-c", job.SubJobs[subA].NominatedHyperNode)
+	assert.True(t, job.SubJobs[subA].NominatedAt.After(first))
 	assert.True(t, ssn.DirtyJobs.Has(jobID),
 		"job must be marked dirty so cache.updateJobInfo propagates NominatedHyperNode")
 }

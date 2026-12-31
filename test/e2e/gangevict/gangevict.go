@@ -584,6 +584,99 @@ func verifyPodsInSameTier1Domain(ctx *e2eutil.TestContext, job *batchv1alpha1.Jo
 
 // ── gangpreempt ────────────────────────────────────────────────────────
 
+var _ = Describe("GangPreempt nomination TTL", func() {
+	It("reconsiders an idle node while the original victim is still terminating", func() {
+		const queue, high, low = "ttl-q", "ttl-high", "ttl-low"
+		cmc := e2eutil.NewConfigMapCase("volcano-system", "integration-scheduler-configmap")
+		const ttlSeconds = 20
+		config := gangEvictConfig + fmt.Sprintf(`configurations:
+- name: allocate
+  arguments:
+    nominationTTLSeconds: %d
+`, ttlSeconds)
+		Expect(cmc.ChangeBy(applySchedulerConfig(config))).To(Succeed())
+		DeferCleanup(cmc.UndoChanged)
+		ctx := e2eutil.InitTestContext(e2eutil.Options{
+			Queues:             []string{queue},
+			NodesNumLimit:      2,
+			NodesResourceLimit: e2eutil.CPU1Mem1,
+			DeservedResource: map[string]v1.ResourceList{
+				queue: deservedCPU(2),
+			},
+			PriorityClasses: map[string]int32{
+				high: 100,
+				low:  10,
+			},
+		})
+		DeferCleanup(e2eutil.CleanupTestContext, ctx)
+
+		By("Filling both nodes, leaving just one preemptable worker")
+		blocker := createGangJob(ctx, "ttl-blocker", queue, high, e2eutil.CPU1Mem1, 1, 1, false)
+		Expect(e2eutil.WaitTasksReady(ctx, blocker, 1)).To(Succeed())
+		victim := e2eutil.CreateJob(ctx, &e2eutil.JobSpec{
+			Name: "ttl-victim", Queue: queue, Pri: low, Min: 1,
+			Tasks: []e2eutil.TaskSpec{{
+				Img: e2eutil.DefaultNginxImage, Req: e2eutil.CPU1Mem1, Min: 1, Rep: 1,
+				Labels: map[string]string{schedulingv1beta1.PodPreemptable: "true"},
+				// Ignore SIGTERM to keep a real releasing-resource window until
+				// kubelet enforces the grace period; a grace period alone does not
+				// stop nginx from exiting immediately on SIGTERM.
+				Command:               "trap '' TERM; while true; do sleep 1; done",
+				DefaultGracefulPeriod: ptr.To(int64(90)),
+			}},
+		})
+		Expect(e2eutil.WaitTasksReady(ctx, victim, 1)).To(Succeed())
+		original := e2eutil.GetTasksOfJob(ctx, victim)
+		Expect(original).To(HaveLen(1))
+		pods := ctx.Kubeclient.CoreV1().Pods(victim.Namespace)
+		// Do not keep the suite waiting for the full grace period during cleanup.
+		DeferCleanup(func() {
+			err := pods.Delete(context.TODO(), original[0].Name, metav1.DeleteOptions{
+				GracePeriodSeconds: ptr.To(int64(0)), Preconditions: &metav1.Preconditions{UID: &original[0].UID},
+			})
+			if !apierrors.IsNotFound(err) {
+				Expect(err).NotTo(HaveOccurred())
+			}
+		})
+		blockerPods := e2eutil.GetTasksOfJob(ctx, blocker)
+		Expect(blockerPods).To(HaveLen(1))
+		spareNode := blockerPods[0].Spec.NodeName
+		Expect(spareNode).NotTo(Equal(original[0].Spec.NodeName))
+		// The scheduler cannot have nominated the requester before it was submitted.
+		earliestExpiry := time.Now().Add(ttlSeconds * time.Second)
+		requester := createGangJob(ctx, "ttl-requester", queue, high, e2eutil.CPU1Mem1, 1, 1, false)
+		nomination := func(g Gomega) {
+			workers := e2eutil.GetTasksOfJob(ctx, requester)
+			g.Expect(workers).To(HaveLen(1))
+			g.Expect(workers[0].Status.NominatedNodeName).To(Equal(original[0].Spec.NodeName))
+			g.Expect(workers[0].Spec.NodeName).To(BeEmpty())
+		}
+		Eventually(nomination, 45*time.Second, 200*time.Millisecond).Should(Succeed())
+		By("Freeing the other node while the nomination is still valid")
+		e2eutil.DeleteJob(ctx, blocker)
+		Eventually(func() bool {
+			_, err := pods.Get(context.TODO(), blockerPods[0].Name, metav1.GetOptions{})
+			return apierrors.IsNotFound(err)
+		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
+		// Leave one polling interval of slack at the expiry boundary.
+		hold := time.Until(earliestExpiry) - 500*time.Millisecond
+		Expect(hold).To(BeNumerically(">", 2*time.Second), "spare node became free too late to verify the pin")
+		Consistently(nomination, hold, 500*time.Millisecond).Should(Succeed())
+
+		By("After expiry the requester can bind elsewhere before the victim exits")
+		Eventually(func(g Gomega) {
+			workers := e2eutil.GetTasksOfJob(ctx, requester)
+			g.Expect(workers).To(HaveLen(1))
+			g.Expect(workers[0].Spec.NodeName).To(Equal(spareNode))
+			g.Expect(workers[0].Status.Phase).To(Equal(v1.PodRunning))
+		}, 50*time.Second, time.Second).Should(Succeed())
+		terminating, err := pods.Get(context.TODO(), original[0].Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(terminating.UID).To(Equal(original[0].UID))
+		Expect(terminating.DeletionTimestamp).NotTo(BeNil())
+	})
+})
+
 var _ = Describe("GangPreempt E2E Test", func() {
 	const (
 		gpHighPri    = "gp-high-pri"

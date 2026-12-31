@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,6 +58,8 @@ type SubJobInfo struct {
 	// clears it on commit. Held in the in-memory SchedulerCache; not persisted
 	// across restarts.
 	NominatedHyperNode string
+	// NominatedAt is the first commit time of the current gang nomination.
+	NominatedAt time.Time
 
 	NetworkTopology *scheduling.NetworkTopologySpec
 }
@@ -156,11 +159,6 @@ func (sji *SubJobInfo) deleteTask(ti *TaskInfo) {
 				sji.Priority = sji.getTaskHighestPriority()
 			}
 		}
-	}
-
-	// Clear NominatedHyperNode if the subJob scaled down to 0
-	if len(sji.Tasks) == 0 {
-		sji.NominatedHyperNode = ""
 	}
 }
 
@@ -283,9 +281,16 @@ func (sji *SubJobInfo) AllocatedTaskNum() int32 {
 	return int32(count)
 }
 
+// ClearNomination drops the gang placement hint without changing resource accounting.
+func (sji *SubJobInfo) ClearNomination() {
+	sji.NominatedHyperNode = ""
+	sji.NominatedAt = time.Time{}
+}
+
 func (sji *SubJobInfo) CloneStatusFrom(source *SubJobInfo) {
 	sji.AllocatedHyperNode = source.AllocatedHyperNode
 	sji.NominatedHyperNode = source.NominatedHyperNode
+	sji.NominatedAt = source.NominatedAt
 }
 
 // GetMinResources returns a conservative lower bound for the pending resources
