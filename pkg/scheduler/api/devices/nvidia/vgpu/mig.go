@@ -274,8 +274,11 @@ func addMigUsed(gd *GPUDevice, groupName string, position int) uint {
 	for groupIndex, group := range gd.MigTemplate {
 		if group.Group == groupName {
 			klog.V(4).Infoln("add mig used: ", group.Group, groupIndex)
-			gd.MigUsage.Index = groupIndex
 			instanceIndex, resourceIndex := findPosition(group, position)
+			if instanceIndex < 0 || resourceIndex < 0 {
+				return 0
+			}
+			gd.MigUsage.Index = groupIndex
 			migName := group.Instances[instanceIndex].Name
 			klog.V(4).Infoln("add mig: ", migName, gd.MigUsage.UsageList)
 			for i := range gd.MigUsage.UsageList {
@@ -299,24 +302,32 @@ func addMigUsed(gd *GPUDevice, groupName string, position int) uint {
 
 func subMigUsed(gd *GPUDevice, groupName string, position int) uint {
 	for groupIndex, group := range gd.MigTemplate {
-		if group.Group == groupName {
-			gd.MigUsage.Index = groupIndex
-			instanceIndex, resourceIndex := findPosition(group, position)
-			migName := group.Instances[instanceIndex].Name
-			for i := range gd.MigUsage.UsageList {
-				if gd.MigUsage.UsageList[i].Name != migName {
-					continue
-				}
-				gd.MigUsage.UsageList[i].UsedIndex = remove(gd.MigUsage.UsageList[i].UsedIndex, resourceIndex)
-				klog.V(4).Infoln("sub mig used after remove:", gd.MigUsage.UsageList[i].UsedIndex)
-				mem := gd.MigUsage.UsageList[i].Memory
-				if len(gd.MigUsage.UsageList[i].UsedIndex) == 0 {
-					gd.MigUsage.UsageList = append(gd.MigUsage.UsageList[:i], gd.MigUsage.UsageList[i+1:]...)
-				}
-				return mem
-			}
+		if group.Group != groupName {
+			continue
+		}
+		instanceIndex, resourceIndex := findPosition(group, position)
+		if instanceIndex < 0 || resourceIndex < 0 {
 			return 0
 		}
+		migName := group.Instances[instanceIndex].Name
+		for i := range gd.MigUsage.UsageList {
+			if gd.MigUsage.UsageList[i].Name != migName {
+				continue
+			}
+			gd.MigUsage.UsageList[i].UsedIndex = remove(gd.MigUsage.UsageList[i].UsedIndex, resourceIndex)
+			klog.V(4).Infoln("sub mig used after remove:", gd.MigUsage.UsageList[i].UsedIndex)
+			mem := gd.MigUsage.UsageList[i].Memory
+			if len(gd.MigUsage.UsageList[i].UsedIndex) == 0 {
+				gd.MigUsage.UsageList = append(gd.MigUsage.UsageList[:i], gd.MigUsage.UsageList[i+1:]...)
+			}
+			if len(gd.MigUsage.UsageList) == 0 {
+				gd.MigUsage.Index = -1
+			} else {
+				gd.MigUsage.Index = groupIndex
+			}
+			return mem
+		}
+		return 0
 	}
 	return 0
 }
