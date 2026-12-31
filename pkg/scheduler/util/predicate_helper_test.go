@@ -19,6 +19,7 @@ package util
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -461,6 +462,103 @@ func TestPredicateNodesFixedTargetAcrossCalls(t *testing.T) {
 			result, _ := helper.PredicateNodes(task, nodes[:tc.candidates], predicate, false, nil)
 			if len(result) != tc.want {
 				t.Fatalf("expected %d feasible nodes, got %d", tc.want, len(result))
+			}
+		})
+	}
+}
+
+func TestBatchPredicateNodes(t *testing.T) {
+	tests := []struct {
+		name                  string
+		nodes                 []*api.NodeInfo
+		batchFn               api.BatchPredicateFn
+		expectedNodes         []string
+		expectedRejectedNodes []string
+		expectedReason        string
+		expectedPlugin        string
+	}{
+		{
+			name:  "batch fn keeps all nodes",
+			nodes: []*api.NodeInfo{{Name: "node1"}, {Name: "node2"}},
+			batchFn: func(_ *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+				return nodes, nil, nil
+			},
+			expectedNodes: []string{"node1", "node2"},
+		},
+		{
+			name:  "batch fn rejects one node with status",
+			nodes: []*api.NodeInfo{{Name: "node1"}, {Name: "node2"}},
+			batchFn: func(_ *api.TaskInfo, nodes []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+				var survivors []*api.NodeInfo
+				for _, node := range nodes {
+					if node.Name == "node2" {
+						survivors = append(survivors, node)
+					}
+				}
+				return survivors, map[string][]*api.Status{
+					"node1": {{Code: api.UnschedulableAndUnresolvable, Reason: "pooled out", Plugin: "extender"}},
+				}, nil
+			},
+			expectedNodes:         []string{"node2"},
+			expectedRejectedNodes: []string{"node1"},
+			expectedReason:        "pooled out",
+			expectedPlugin:        "extender",
+		},
+		{
+			name:  "whole-batch failure rejects all nodes",
+			nodes: []*api.NodeInfo{{Name: "node1"}, {Name: "node2"}},
+			batchFn: func(*api.TaskInfo, []*api.NodeInfo) ([]*api.NodeInfo, map[string][]*api.Status, error) {
+				return nil, nil, fmt.Errorf("extender unreachable")
+			},
+			expectedNodes:         []string{},
+			expectedRejectedNodes: []string{"node1", "node2"},
+			expectedReason:        "batch predicate failed: extender unreachable",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := &api.TaskInfo{
+				Job:       "job1",
+				TaskRole:  "worker",
+				Namespace: "ns",
+				Name:      "task",
+			}
+
+			ph := NewPredicateHelper()
+			result, fitErr := ph.BatchPredicateNodes(task, tt.nodes, tt.batchFn)
+
+			if len(result) != len(tt.expectedNodes) {
+				t.Fatalf("expected %d nodes, got %d", len(tt.expectedNodes), len(result))
+			}
+			for i, node := range result {
+				if node.Name != tt.expectedNodes[i] {
+					t.Fatalf("expected node %s, got %s", tt.expectedNodes[i], node.Name)
+				}
+			}
+
+			if len(fitErr.Error()) == 0 && len(tt.expectedRejectedNodes) != 0 {
+				t.Fatalf("expected fit errors for %v, got none", tt.expectedRejectedNodes)
+			}
+			rejected := sets.New[string]()
+			for nodeName := range fitErr.GetUnschedulableAndUnresolvableNodes() {
+				rejected.Insert(nodeName)
+			}
+			for _, nodeName := range tt.expectedRejectedNodes {
+				if !rejected.Has(nodeName) && tt.expectedPlugin != "" {
+					t.Errorf("expected node %s to be recorded as rejected, fitErrors: %s", nodeName, fitErr.Error())
+				}
+			}
+
+			if tt.expectedReason != "" && !strings.Contains(fitErr.Error(), tt.expectedReason) {
+				t.Fatalf("expected fit error to contain %q, got %q", tt.expectedReason, fitErr.Error())
+			}
+
+			if tt.expectedPlugin != "" {
+				plugins := fitErr.UnschedulablePlugins()
+				if !plugins.Has(tt.expectedPlugin) {
+					t.Fatalf("expected plugin %s in unschedulable plugins, got %v", tt.expectedPlugin, plugins)
+				}
 			}
 		})
 	}

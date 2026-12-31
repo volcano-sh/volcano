@@ -340,6 +340,12 @@ type PredicateFn func(*TaskInfo, *NodeInfo) error
 // Callers must not modify the returned slice, which may be shared within a session.
 type QueueNodeFilterFn func(*QueueInfo, []*NodeInfo) []*NodeInfo
 
+// BatchPredicateFn is the func declaration used to predicate a batch of candidate nodes for
+// task in one call. It returns the surviving nodes, the rejection StatusSets keyed by node
+// name, and a non-nil error when the whole batch evaluation fails (in which case survivors
+// must be ignored).
+type BatchPredicateFn func(*TaskInfo, []*NodeInfo) ([]*NodeInfo, map[string][]*Status, error)
+
 // PrePredicateFn is the func declaration used to pre-predicate node for task.
 type PrePredicateFn func(*TaskInfo) error
 

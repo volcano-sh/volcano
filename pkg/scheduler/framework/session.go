@@ -139,6 +139,7 @@ type Session struct {
 	queueNodeFilterFns  map[string]api.QueueNodeFilterFn
 	predicateFns        map[string]api.PredicateFn
 	prePredicateFns     map[string]api.PrePredicateFn
+	batchPredicateFns   map[string]api.BatchPredicateFn
 	bestNodeFns         map[string]api.BestNodeFn
 	nodeOrderFns        map[string]api.NodeOrderFn
 	batchNodeOrderFns   map[string]api.BatchNodeOrderFn
@@ -228,6 +229,7 @@ func openSession(schedulerCache cache.Cache, unschedulableJobCache unschedulable
 		queueNodeFilterFns:            map[string]api.QueueNodeFilterFn{},
 		predicateFns:                  map[string]api.PredicateFn{},
 		prePredicateFns:               map[string]api.PrePredicateFn{},
+		batchPredicateFns:             map[string]api.BatchPredicateFn{},
 		bestNodeFns:                   map[string]api.BestNodeFn{},
 		nodeOrderFns:                  map[string]api.NodeOrderFn{},
 		batchNodeOrderFns:             map[string]api.BatchNodeOrderFn{},
@@ -561,6 +563,7 @@ func closeSession(ssn *Session) {
 	ssn.queueOrderFns = nil
 	ssn.clusterOrderFns = nil
 	ssn.queueNodeFilterFns = nil
+	ssn.batchPredicateFns = nil
 	ssn.NodeList = nil
 	ssn.TotalResource = nil
 

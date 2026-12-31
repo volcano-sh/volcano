@@ -17,6 +17,8 @@ limitations under the License.
 package extender
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/framework"
 )
 
 func TestMaxBodySizeLimit2(t *testing.T) {
@@ -421,4 +424,175 @@ func TestHasResourcesInList(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBatchPredicateConfigParsing(t *testing.T) {
+	cfg := parseExtenderConfig(framework.Arguments{
+		"extender.urlPrefix":          "http://127.0.0.1",
+		"extender.batchPredicateVerb": "batchPredicate",
+	})
+	if cfg.batchPredicateVerb != "batchPredicate" {
+		t.Errorf("expected batchPredicateVerb to be parsed, got %q", cfg.batchPredicateVerb)
+	}
+
+	cfg = parseExtenderConfig(framework.Arguments{})
+	if cfg.batchPredicateVerb != "" {
+		t.Errorf("expected empty batchPredicateVerb when not configured, got %q", cfg.batchPredicateVerb)
+	}
+}
+
+func TestBatchPredicate(t *testing.T) {
+	task := &api.TaskInfo{Namespace: "ns", Name: "task"}
+	nodes := []*api.NodeInfo{{Name: "node1"}, {Name: "node2"}, {Name: "node3"}}
+	managedGPU := sets.New[string]("nvidia.com/gpu")
+
+	newPlugin := func(server *httptest.Server, ignorable bool, managed sets.Set[string]) *extenderPlugin {
+		return &extenderPlugin{
+			client: http.Client{},
+			config: &extenderConfig{
+				urlPrefix:          server.URL,
+				batchPredicateVerb: "batchPredicate",
+				ignorable:          ignorable,
+				managedResources:   managed,
+			},
+		}
+	}
+
+	t.Run("survivors are recorded and dropped nodes get the default rejection status", func(t *testing.T) {
+		var gotNodes int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req := &BatchPredicateRequest{}
+			if err := json.NewDecoder(r.Body).Decode(req); err != nil {
+				t.Errorf("failed to decode request: %v", err)
+			}
+			gotNodes = len(req.Nodes)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"nodeNames":["node2","node3"],"nodeStatus":{}}`)
+		}))
+		defer server.Close()
+
+		survivors, statusByNode, err := newPlugin(server, false, nil).batchPredicate(task, nodes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotNodes != len(nodes) {
+			t.Errorf("expected extender to receive %d nodes, got %d", len(nodes), gotNodes)
+		}
+		if len(survivors) != 2 || survivors[0].Name != "node2" || survivors[1].Name != "node3" {
+			t.Fatalf("unexpected survivors: %v", survivors)
+		}
+		statuses := statusByNode["node1"]
+		if len(statuses) != 1 {
+			t.Fatalf("expected one status for node1, got %v", statuses)
+		}
+		if statuses[0].Plugin != PluginName || statuses[0].Code != api.Error {
+			t.Errorf("unexpected status: %+v", statuses[0])
+		}
+	})
+
+	t.Run("nodeStatus entries keep reason and get plugin stamped", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"nodeNames":["node2"],"nodeStatus":{"node1":[{"Code":3,"Reason":"insufficient pooled vgpu","Plugin":""}]}}`)
+		}))
+		defer server.Close()
+
+		survivors, statusByNode, err := newPlugin(server, false, nil).batchPredicate(task, nodes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(survivors) != 1 || survivors[0].Name != "node2" {
+			t.Fatalf("unexpected survivors: %v", survivors)
+		}
+		statuses := statusByNode["node1"]
+		if len(statuses) != 1 || statuses[0].Plugin != PluginName || statuses[0].Reason != "insufficient pooled vgpu" {
+			t.Fatalf("unexpected status for node1: %+v", statuses)
+		}
+	})
+
+	t.Run("dropped nodes without status get a default rejection record", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"nodeNames":["nodeX","node2"],"nodeStatus":{}}`)
+		}))
+		defer server.Close()
+
+		survivors, statusByNode, err := newPlugin(server, false, nil).batchPredicate(task, nodes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(survivors) != 1 || survivors[0].Name != "node2" {
+			t.Fatalf("unknown node name must be dropped, got %v", survivors)
+		}
+		for _, nodeName := range []string{"node1", "node3"} {
+			statuses := statusByNode[nodeName]
+			if len(statuses) != 1 || statuses[0].Plugin != PluginName {
+				t.Fatalf("expected default rejection status for %s, got %+v", nodeName, statuses)
+			}
+		}
+	})
+
+	t.Run("http failure is fatal when not ignorable", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		survivors, _, err := newPlugin(server, false, nil).batchPredicate(task, nodes)
+		if err == nil {
+			t.Fatal("expected error for non-ignorable extender failure")
+		}
+		if survivors != nil {
+			t.Fatalf("survivors must be nil on whole-batch failure, got %v", survivors)
+		}
+	})
+
+	t.Run("http failure passes all nodes when ignorable", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		survivors, statusByNode, err := newPlugin(server, true, nil).batchPredicate(task, nodes)
+		if err != nil {
+			t.Fatalf("ignorable extender failure must not surface an error: %v", err)
+		}
+		if len(survivors) != len(nodes) || statusByNode != nil {
+			t.Fatalf("ignorable extender failure must pass all nodes, got %v / %v", survivors, statusByNode)
+		}
+	})
+
+	t.Run("uninterested tasks bypass the extender", func(t *testing.T) {
+		handlerInvoked := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlerInvoked = true
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"nodeNames":[],"nodeStatus":{}}`)
+		}))
+		defer server.Close()
+
+		// The task requests no managed resource, so the extender must not be called.
+		uninterestedTask := &api.TaskInfo{Namespace: "ns", Name: "task", Pod: &corev1.Pod{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{"cpu": resource.MustParse("1")},
+						},
+					},
+				},
+			},
+		}}
+
+		survivors, statusByNode, err := newPlugin(server, false, managedGPU).batchPredicate(uninterestedTask, nodes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if handlerInvoked {
+			t.Error("extender must not be called for uninterested tasks")
+		}
+		if len(survivors) != len(nodes) || statusByNode != nil {
+			t.Fatalf("uninterested tasks must pass all nodes, got %v / %v", survivors, statusByNode)
+		}
+	})
 }
