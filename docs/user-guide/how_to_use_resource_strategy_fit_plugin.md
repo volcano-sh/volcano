@@ -105,7 +105,7 @@ arguments:
     nvidia.com/gpu:
       type: "MostAllocated"
       weight: 5
-    nvidia.com/gpu/*:                     # Wildcard for all GPU types
+    nvidia.com/mig-*:                    # Wildcard for all MIG profiles
       type: "MostAllocated"
       weight: 3
 ```
@@ -332,15 +332,15 @@ arguments:
 
 ### Verify Plugin Configuration
 
-Check the scheduler logs to ensure the plugin is loaded correctly:
+At log level 5, the scheduler prints the loaded configuration in every session (see [Debug Information](#debug-information) to change the level):
 
 ```bash
-kubectl logs -n volcano-system deployment/volcano-scheduler | grep "resource-strategy-fit"
+kubectl logs -n volcano-system deployment/volcano-scheduler | grep "Leaving resourceStrategyFit plugin"
 ```
 
 Expected output:
 ```
-Initialize resource-strategy-fit plugin with configuration: {resourceStrategyFitWeight: 10, resources: {...}}
+Leaving resourceStrategyFit plugin. {"resourceStrategyFitWeight":10,"resources":{...}} ...
 ```
 
 ### Common Issues
@@ -352,14 +352,12 @@ Initialize resource-strategy-fit plugin with configuration: {resourceStrategyFit
 
 ### Debug Information
 
-Enable debug logging to see scoring decisions:
+Raise the log level of the scheduler to see scoring decisions. Set the `-v` flag in the `volcano-scheduler` deployment:
 
 ```yaml
-# Add to scheduler configuration
-arguments:
-  resourceStrategyFitWeight: 10
-  # ... other configuration
-  logLevel: 4  # Enable debug logging
+args:
+  # ... other flags
+  - -v=5  # 4 shows the scores, 5 also shows the plugin configuration
 ```
 
 ## Best Practices
