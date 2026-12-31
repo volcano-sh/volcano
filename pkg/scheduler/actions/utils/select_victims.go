@@ -49,7 +49,7 @@ var buildPlanFn = BuildNominationPlanInDomain
 //
 // After a feasible plan is found, earlier selected bundles are reprieved in reverse
 // selection order when placement stays feasible without them. This covers redundant
-// bundles on the placed node itself, which the off-node pruning below cannot drop.
+// bundles on the placed node itself, which off-node pruning cannot drop.
 // Reprieve is bounded to maxReprieveAttempts extra simulations, never retries the last
 // selected bundle (already proven necessary), and never reprieves a job's SAFE bundle
 // while its WHOLE bundle remains evicted.
@@ -142,8 +142,13 @@ func SelectMinimalVictimsAndPlan(
 				}
 			}
 			groups := append(append([]selectedBundle(nil), selected...), selectedBundle{bundle: bundle, tasks: bundle.Tasks[:hi]})
-			attempt, plan, subJobHyperNodes := reprieveRedundantBundles(ssn, queue, job, jobDomainHyperNode, domainIdle, jobNeed, groups, plan, subJobHyperNodes, reason, enablePredCache)
-			plan, subJobHyperNodes = pruneVictimsOffPlacedNodes(ssn, queue, job, jobDomainHyperNode, attempt, wholeBundleOf, plan, subJobHyperNodes, reason, enablePredCache)
+			// Prune off-node victims first, in one simulation, so the bounded
+			// reprieve attempts below are spent on same-node redundant bundles
+			// instead of bundles pruning would have dropped anyway.
+			attempt := flattenSelectedBundles(groups)
+			attempt, plan, subJobHyperNodes = pruneVictimsOffPlacedNodes(ssn, queue, job, jobDomainHyperNode, attempt, wholeBundleOf, plan, subJobHyperNodes, reason, enablePredCache)
+			groups = filterSelectedBundles(groups, attempt)
+			_, plan, subJobHyperNodes = reprieveRedundantBundles(ssn, queue, job, jobDomainHyperNode, domainIdle, jobNeed, groups, plan, subJobHyperNodes, reason, enablePredCache)
 			if err := stmt.RecoverOperations(plan); err == nil {
 				return subJobHyperNodes, true
 			}
@@ -172,7 +177,7 @@ func pruneVictimsOffPlacedNodes(
 	subJobHyperNodes map[api.SubJobID]string,
 	reason string,
 	enablePredCache bool,
-) (*framework.Statement, map[api.SubJobID]string) {
+) ([]*api.TaskInfo, *framework.Statement, map[api.SubJobID]string) {
 	placed := plan.PlacedNodes()
 	keepWhole := map[*Bundle]bool{}
 	for _, v := range victims {
@@ -196,18 +201,40 @@ func pruneVictimsOffPlacedNodes(
 		}
 	}
 	if len(pruned) == 0 || len(pruned) == len(victims) {
-		return plan, subJobHyperNodes
+		return victims, plan, subJobHyperNodes
 	}
 
 	prunedPlan, prunedHyperNodes, ok := buildPlanFn(ssn, queue, job, jobDomainHyperNode, pruned, reason, enablePredCache)
 	if !ok {
 		klog.V(4).Infof("Job <%s/%s>: dropping %d victims off the placed nodes no longer places the job, keeping %d victims",
 			job.Namespace, job.Name, len(victims)-len(pruned), len(victims))
-		return plan, subJobHyperNodes
+		return victims, plan, subJobHyperNodes
 	}
 	klog.V(4).Infof("Job <%s/%s>: dropped %d victims on nodes the job is not placed on, evicting %d",
 		job.Namespace, job.Name, len(victims)-len(pruned), len(pruned))
-	return prunedPlan, prunedHyperNodes
+	return pruned, prunedPlan, prunedHyperNodes
+}
+
+// filterSelectedBundles keeps only the tasks of each selected bundle that are
+// still in victims, dropping bundles left empty, preserving selection order.
+func filterSelectedBundles(selected []selectedBundle, victims []*api.TaskInfo) []selectedBundle {
+	keep := make(map[api.TaskID]bool, len(victims))
+	for _, v := range victims {
+		keep[v.UID] = true
+	}
+	filtered := make([]selectedBundle, 0, len(selected))
+	for _, group := range selected {
+		tasks := make([]*api.TaskInfo, 0, len(group.tasks))
+		for _, task := range group.tasks {
+			if keep[task.UID] {
+				tasks = append(tasks, task)
+			}
+		}
+		if len(tasks) > 0 {
+			filtered = append(filtered, selectedBundle{bundle: group.bundle, tasks: tasks})
+		}
+	}
+	return filtered
 }
 
 // selectedBundle is a victim bundle (or the selected prefix of the boundary bundle)
@@ -241,6 +268,11 @@ func reprieveRedundantBundles(
 	enablePredCache bool,
 ) ([]*api.TaskInfo, *framework.Statement, map[api.SubJobID]string) {
 	current := append([]selectedBundle(nil), selected...)
+	// Running total of idle plus all currently selected victims, maintained
+	// incrementally so the aggregate pre-check below stays O(bundle) instead
+	// of re-summing every remaining victim for each candidate.
+	total := domainIdle.Clone()
+	total.Add(SumResreq(flattenSelectedBundles(current)))
 	attempts := 0
 	for i := len(current) - 2; i >= 0 && len(current) > 1 && attempts < maxReprieveAttempts; i-- {
 		// Reprieving a job's SAFE bundle while its WHOLE bundle stays evicted could
@@ -251,12 +283,12 @@ func reprieveRedundantBundles(
 		candidate := make([]selectedBundle, 0, len(current)-1)
 		candidate = append(candidate, current[:i]...)
 		candidate = append(candidate, current[i+1:]...)
-		victims := flattenSelectedBundles(candidate)
-		available := domainIdle.Clone()
-		available.Add(SumResreq(victims))
+		available := total.Clone()
+		available.SubWithoutAssert(SumResreq(current[i].tasks))
 		if !jobNeed.LessEqual(available, api.Zero) {
 			continue
 		}
+		victims := flattenSelectedBundles(candidate)
 		attempts++
 		candidatePlan, candidateHyperNodes, ok := buildPlanFn(ssn, queue, job, jobDomainHyperNode, victims, reason, enablePredCache)
 		if !ok {
@@ -264,6 +296,7 @@ func reprieveRedundantBundles(
 		}
 		klog.V(4).Infof("Job <%s/%s>: reprieving redundant victim bundle of job <%s/%s>, evicting %d victims",
 			job.Namespace, job.Name, current[i].bundle.Job.Namespace, current[i].bundle.Job.Name, len(victims))
+		total.SubWithoutAssert(SumResreq(current[i].tasks))
 		current = candidate
 		plan = candidatePlan
 		subJobHyperNodes = candidateHyperNodes
