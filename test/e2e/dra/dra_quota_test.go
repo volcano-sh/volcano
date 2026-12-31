@@ -47,6 +47,16 @@ type draClaimSpec struct {
 	count            int64
 	allocationMode   resourcev1.DeviceAllocationMode
 	capacityRequests map[string]string
+	// When firstAvailable is non-empty, a FirstAvailable request is built and the Exactly fields above are ignored
+	firstAvailable []draSubRequestSpec
+}
+
+// draSubRequestSpec describes one subrequest in a FirstAvailable priority list
+type draSubRequestSpec struct {
+	name             string
+	deviceClass      string
+	count            int64
+	capacityRequests map[string]string
 }
 
 var _ = Describe("DRA Quota E2E Test", Serial, func() {
@@ -254,6 +264,52 @@ var _ = Describe("DRA Quota E2E Test", Serial, func() {
 			v1.ResourceName(testQueueDRADeviceClassCores): resource.MustParse("300"),
 		})
 	})
+
+	It("charges count quota for a FirstAvailable claim with consistent subrequests", func() {
+		queueName := "dra-firstavailable-count"
+		ctx := newDRAQuotaContext(queueName, v1.ResourceList{
+			v1.ResourceName(testQueueDRADeviceClassCount): resource.MustParse("4"),
+		})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		// Both subrequests have identical DeviceClassName and Count, so any candidate consumes
+		// the same quota; expect the base subrequest to be charged exactly once, i.e. 2 devices.
+		job := createDirectClaimDRAJob(ctx, "dra-fa-count-job", queueName, draClaimSpec{
+			firstAvailable: []draSubRequestSpec{
+				{name: "preferred", deviceClass: testDeviceClass, count: 2},
+				{name: "fallback", deviceClass: testDeviceClass, count: 2},
+			},
+		}, 1)
+
+		Expect(e2eutil.WaitJobReady(ctx, job)).NotTo(HaveOccurred())
+		waitQueueAllocatedResources(ctx, queueName, v1.ResourceList{
+			v1.ResourceName(testQueueDRADeviceClassCount): resource.MustParse("2"),
+		})
+	})
+
+	It("charges capacity-dimension quota for a FirstAvailable claim with consistent subrequests", func() {
+		queueName := "dra-firstavailable-capacity"
+		ctx := newDRAQuotaContext(queueName, v1.ResourceList{
+			v1.ResourceName(testQueueDRADeviceClassCount): resource.MustParse("2"),
+			v1.ResourceName(testQueueDRADeviceClassCores): resource.MustParse("400"),
+		})
+		defer e2eutil.CleanupTestContext(ctx)
+
+		// Besides consistent class/count, both subrequests also have identical Capacity dimensions,
+		// so expect the base subrequest to be charged exactly once, i.e. 1 device with cores=300.
+		job := createDirectClaimDRAJob(ctx, "dra-fa-capacity-job", queueName, draClaimSpec{
+			firstAvailable: []draSubRequestSpec{
+				{name: "preferred", deviceClass: testDeviceClass, count: 1, capacityRequests: map[string]string{"cores": "300"}},
+				{name: "fallback", deviceClass: testDeviceClass, count: 1, capacityRequests: map[string]string{"cores": "300"}},
+			},
+		}, 1)
+
+		Expect(e2eutil.WaitJobReady(ctx, job)).NotTo(HaveOccurred())
+		waitQueueAllocatedResources(ctx, queueName, v1.ResourceList{
+			v1.ResourceName(testQueueDRADeviceClassCount): resource.MustParse("1"),
+			v1.ResourceName(testQueueDRADeviceClassCores): resource.MustParse("300"),
+		})
+	})
 })
 
 func newDRAQuotaContext(queueName string, capability v1.ResourceList) *e2eutil.TestContext {
@@ -364,6 +420,26 @@ func buildDeviceClaim(spec draClaimSpec) resourcev1.DeviceClaim {
 }
 
 func buildDeviceRequest(spec draClaimSpec) resourcev1.DeviceRequest {
+	if len(spec.firstAvailable) > 0 {
+		subRequests := make([]resourcev1.DeviceSubRequest, 0, len(spec.firstAvailable))
+		for _, sub := range spec.firstAvailable {
+			subRequest := resourcev1.DeviceSubRequest{
+				Name:            sub.name,
+				DeviceClassName: sub.deviceClass,
+				AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
+				Count:           sub.count,
+			}
+			if capacity := buildCapacityRequirements(sub.capacityRequests); capacity != nil {
+				subRequest.Capacity = capacity
+			}
+			subRequests = append(subRequests, subRequest)
+		}
+		return resourcev1.DeviceRequest{
+			Name:           "dev-req",
+			FirstAvailable: subRequests,
+		}
+	}
+
 	exactly := &resourcev1.ExactDeviceRequest{
 		DeviceClassName: spec.deviceClass,
 		Count:           spec.count,
