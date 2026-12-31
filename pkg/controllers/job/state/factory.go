@@ -17,6 +17,8 @@ limitations under the License.
 package state
 
 import (
+	"time"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -56,6 +58,14 @@ var (
 	KillJob KillActionFn
 	// KillTarget kill the target with given name.
 	KillTarget KillTargetFn
+	// FindEligibleRestart reports the restart action configured for the
+	// job's failed pods that is still eligible to run, mirroring the
+	// request-driven policy resolution. The returned delay honors policies
+	// configured with a timeout.
+	FindEligibleRestart func(job *apis.JobInfo) (action Action, delay time.Duration, found bool)
+	// ScheduleRestart requests the controller to execute a restart decided
+	// at the terminal decision point.
+	ScheduleRestart func(job *apis.JobInfo, action Action, delay time.Duration)
 )
 
 type TargetType string
@@ -85,6 +95,8 @@ type Action struct {
 func (a Action) restart(job *apis.JobInfo) error {
 	update := func(status *vcbatch.JobStatus) bool {
 		status.State.Phase = vcbatch.Restarting
+		// The restart intent, if any, is consumed by its execution.
+		status.PendingRestart = nil
 		if !a.Preempted {
 			status.RetryCount++
 		}
@@ -132,4 +144,41 @@ func NewState(jobInfo *apis.JobInfo) State {
 
 	// It's pending by default.
 	return &pendingState{job: jobInfo}
+}
+
+// IsRestartAction reports whether the action restarts the job or a scope of it.
+func IsRestartAction(action v1alpha1.Action) bool {
+	switch action {
+	case v1alpha1.RestartJobAction, v1alpha1.RestartTaskAction,
+		v1alpha1.RestartPodAction, v1alpha1.RestartPartitionAction:
+		return true
+	}
+	return false
+}
+
+// RestartFromPendingRestart returns the restart action recorded on the job
+// status if the intent belongs to the current job round and has not been
+// executed yet. Executing a restart clears the intent, so a recorded intent
+// with a matching job version is by definition unexecuted, e.g. its request
+// was dropped by a controller restart.
+func RestartFromPendingRestart(jobInfo *apis.JobInfo) (Action, bool) {
+	job := jobInfo.Job
+	if job.Status.PendingRestart == nil {
+		return Action{}, false
+	}
+	pr := job.Status.PendingRestart
+	if pr.JobVersion != job.Status.Version || !IsRestartAction(pr.Action) {
+		return Action{}, false
+	}
+	return Action{
+		Action: pr.Action,
+		Target: Target{
+			TaskName:      pr.Target.TaskName,
+			PodName:       pr.Target.PodName,
+			PodUID:        types.UID(pr.Target.PodUID),
+			PartitionName: pr.Target.PartitionName,
+			Type:          TargetType(pr.Target.Type),
+		},
+		Preempted: pr.Preempted,
+	}, true
 }

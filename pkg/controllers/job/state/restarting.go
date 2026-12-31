@@ -29,6 +29,10 @@ type restartingState struct {
 }
 
 func (ps *restartingState) restartingUpdateStatus(status *vcbatch.JobStatus) bool {
+	// Any restart intent is consumed once the restart it describes is in
+	// progress; normally it is already cleared when the restart executes.
+	status.PendingRestart = nil
+
 	// Get the maximum number of retries.
 	maxRetry := ps.job.Job.Spec.MaxRetry
 

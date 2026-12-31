@@ -643,6 +643,7 @@ func (cc *jobcontroller) syncJob(jobInfo *apis.JobInfo, updateStatus state.Updat
 		ControlledResources: job.Status.ControlledResources,
 		Conditions:          job.Status.Conditions,
 		RetryCount:          job.Status.RetryCount,
+		PendingRestart:      job.Status.PendingRestart,
 	}
 
 	if updateStatus != nil {
