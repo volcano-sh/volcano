@@ -1549,12 +1549,53 @@ func TestEqual(t *testing.T) {
 			},
 			expected: false,
 		},
+		{
+			resource1: &Resource{
+				MilliCPU:        2000,
+				Memory:          2000,
+				ScalarResources: map[v1.ResourceName]float64{},
+			},
+			resource2: &Resource{
+				MilliCPU:        2000,
+				Memory:          2000,
+				ScalarResources: map[v1.ResourceName]float64{"scalar.test/scalar1": 1000},
+			},
+			expected: false,
+		},
 	}
 
 	for _, test := range tests {
 		flag := test.resource1.Equal(test.resource2, Zero)
 		if !equality.Semantic.DeepEqual(test.expected, flag) {
 			t.Errorf("expected: %#v, got: %#v", test.expected, flag)
+		}
+	}
+}
+
+func TestEqualInfinity(t *testing.T) {
+	withGPU := func(gpu float64) *Resource {
+		return &Resource{
+			MilliCPU:        2000,
+			Memory:          2000,
+			ScalarResources: map[v1.ResourceName]float64{"nvidia.com/gpu": gpu},
+		}
+	}
+	noScalar := &Resource{MilliCPU: 2000, Memory: 2000}
+
+	tests := []struct {
+		name     string
+		left     *Resource
+		right    *Resource
+		expected bool
+	}{
+		{name: "same scalars", left: withGPU(1), right: withGPU(1), expected: true},
+		{name: "scalar only on the right", left: noScalar, right: withGPU(0), expected: false},
+		{name: "scalar only on the left", left: withGPU(0), right: noScalar, expected: false},
+	}
+
+	for _, test := range tests {
+		if got := test.left.Equal(test.right, Infinity); got != test.expected {
+			t.Errorf("%s: expected %v, got %v", test.name, test.expected, got)
 		}
 	}
 }

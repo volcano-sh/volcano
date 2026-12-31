@@ -720,8 +720,22 @@ func (r *Resource) Equal(rr *Resource, defaultValue DimensionDefaultValue) bool 
 	}
 
 	for resourceName, leftValue := range r.ScalarResources {
-		rightValue := rr.ScalarResources[resourceName]
+		rightValue, ok := rr.ScalarResources[resourceName]
+		if !ok && defaultValue == Infinity {
+			return false
+		}
 		if !equalFunc(leftValue, rightValue, minResource) {
+			return false
+		}
+	}
+	for resourceName, rightValue := range rr.ScalarResources {
+		if _, ok := r.ScalarResources[resourceName]; ok {
+			continue
+		}
+		if defaultValue == Infinity {
+			return false
+		}
+		if !equalFunc(0, rightValue, minResource) {
 			return false
 		}
 	}
