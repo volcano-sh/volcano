@@ -2448,6 +2448,52 @@ var _ = Describe("GangEvict Minimal Victims E2E Test", func() {
 		Consistently(func() []string { return evictedRoles(ctx, victim, before) }, 20*time.Second, 2*time.Second).
 			Should(Equal([]string{"r1", "r2"}))
 	})
+
+	// MV-6: a redundant SAFE bundle on the placed node itself. Two nodes with
+	// 2 CPU free each: the first holds a 1.5-CPU whole gang plus r1, the safe
+	// half of a small gang whose other half r2 sits on the second node next to
+	// a non-preemptable 1.5-CPU filler. A 1.5-CPU preemptor selects r1 first
+	// (SAFE before WHOLE), then the whole gang, which is sufficient on its
+	// own. Off-node pruning cannot drop r1 because it is on the placed node,
+	// so only bundle reprieve keeps the small gang intact.
+	It("MV-6: gangpreempt reprieves a redundant bundle on the placed node", func() {
+		const queue = "mv6-q"
+		ctx = e2eutil.InitTestContext(e2eutil.Options{
+			Queues:             []string{queue},
+			NodesNumLimit:      2,
+			NodesResourceLimit: v1.ResourceList{"cpu": resource.MustParse("2"), "memory": resource.MustParse("2Gi")},
+			DeservedResource:   map[string]v1.ResourceList{queue: deservedCPU(4)},
+			PriorityClasses:    priorityClasses(5),
+		})
+		w := schedulableWorkers(ctx, 2)
+		halfCPU := v1.ResourceList{"cpu": resource.MustParse("500m"), "memory": resource.MustParse("512Mi")}
+		oneHalfCPU := v1.ResourceList{"cpu": resource.MustParse("1500m"), "memory": resource.MustParse("1536Mi")}
+
+		bigRoles := []roleSpec{
+			{name: "b1", replicas: 1, minAvailable: 1, priorityClass: "mv-p3", node: w[0]},
+			{name: "b2", replicas: 1, minAvailable: 1, priorityClass: "mv-p4", node: w[0]},
+			{name: "b3", replicas: 1, minAvailable: 1, priorityClass: "mv-p5", node: w[0]},
+		}
+		big := createMultiRoleGangJob(ctx, "victim-big-mv6", queue, mvLowPri, halfCPU, bigRoles, 3, true)
+		Expect(e2eutil.WaitTasksReady(ctx, big, 3)).To(Succeed())
+		bigBefore := snapshot(big, bigRoles)
+
+		smallRoles := victimRoles([]string{w[0], w[1]})
+		small := createMultiRoleGangJob(ctx, "victim-small-mv6", queue, mvLowPri, halfCPU, smallRoles, 1, true)
+		Expect(e2eutil.WaitTasksReady(ctx, small, 2)).To(Succeed())
+		smallBefore := snapshot(small, smallRoles)
+
+		filler := createGangJob(ctx, "filler-mv6", queue, mvHighPri, oneHalfCPU, 1, 1, false)
+		Expect(e2eutil.WaitTasksReady(ctx, filler, 1)).To(Succeed())
+
+		preemptor := createGangJob(ctx, "preemptor-mv6", queue, mvHighPri, oneHalfCPU, 1, 1, false)
+		Expect(e2eutil.WaitTasksReady(ctx, preemptor, 1)).To(Succeed())
+
+		Consistently(func() []string { return evictedRoles(ctx, big, bigBefore) }, 20*time.Second, 2*time.Second).
+			Should(Equal([]string{"b1", "b2", "b3"}))
+		Consistently(func() []string { return evictedRoles(ctx, small, smallBefore) }, 20*time.Second, 2*time.Second).
+			Should(BeEmpty(), "redundant same-node bundle must be reprieved")
+	})
 })
 
 var _ = Describe("Scheduler preemption retry budget E2E Test", func() {
