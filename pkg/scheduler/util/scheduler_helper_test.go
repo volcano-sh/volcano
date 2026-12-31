@@ -21,6 +21,8 @@ limitations under the License.
 package util
 
 import (
+	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -702,9 +704,87 @@ func TestSelectBestHyperNodeAndScore(t *testing.T) {
 					tc.name, tc.expectedNodes, result)
 			}
 			if score != tc.expectedScore {
-				t.Errorf("Test case '%s' failed. Expected score: %#v, but got: %#v",
+				t.Errorf("Test case '%s' failed. Expected node: %#v, but got: %#v",
 					tc.name, tc.expectedScore, score)
 			}
 		})
 	}
+}
+
+func TestFilterNodesByVictimResources(t *testing.T) {
+	makeNode := func(name string, idleCPU float64, tasks ...*api.TaskInfo) *api.NodeInfo {
+		n := &api.NodeInfo{
+			Name:      name,
+			Idle:      api.NewResource(api.BuildResourceList(fmt.Sprintf("%v", idleCPU), "0")),
+			Releasing: api.EmptyResource(),
+			Pipelined: api.EmptyResource(),
+			Tasks:     map[api.TaskID]*api.TaskInfo{},
+		}
+		for _, task := range tasks {
+			n.Tasks[task.UID] = task
+		}
+		return n
+	}
+	makeTask := func(uid string, cpu float64, preemptable bool) *api.TaskInfo {
+		ti := &api.TaskInfo{
+			UID:         api.TaskID(uid),
+			Name:        uid,
+			Resreq:      api.NewResource(api.BuildResourceList(fmt.Sprintf("%v", cpu), "0")),
+			Preemptable: preemptable,
+		}
+		ti.Status = api.Running
+		return ti
+	}
+
+	preemptor := &api.TaskInfo{
+		UID:        "preemptor",
+		Name:       "preemptor",
+		InitResreq: api.NewResource(api.BuildResourceList("4", "0")),
+	}
+	filter := func(task *api.TaskInfo) bool { return task.Preemptable }
+
+	nodeIdleFit := makeNode("idle-fit", 4)
+	nodeFullNoVictim := makeNode("full-no-victim", 0, makeTask("t1", 4, false))
+	nodeSmallVictim := makeNode("small-victim", 1, makeTask("t2", 2, true))
+	nodeVictimFit := makeNode("victim-fit", 1, makeTask("t3", 3, true))
+	nodeMultiVictimFit := makeNode("multi-victim-fit", 0, makeTask("t4", 2, true), makeTask("t5", 2, true))
+
+	all := []*api.NodeInfo{nodeIdleFit, nodeFullNoVictim, nodeSmallVictim, nodeVictimFit, nodeMultiVictimFit}
+
+	t.Run("filter keeps only nodes with enough idle or victim resources", func(t *testing.T) {
+		got := FilterNodesByVictimResources(preemptor, all, filter)
+		var names []string
+		for _, n := range got {
+			names = append(names, n.Name)
+		}
+		want := []string{"idle-fit", "victim-fit", "multi-victim-fit"}
+		if !reflect.DeepEqual(names, want) {
+			t.Fatalf("got %v, want %v", names, want)
+		}
+	})
+
+	t.Run("nil filter treats all tasks as eligible", func(t *testing.T) {
+		got := FilterNodesByVictimResources(preemptor, []*api.NodeInfo{nodeFullNoVictim}, nil)
+		if len(got) != 1 || got[0].Name != "full-no-victim" {
+			t.Fatalf("expected full-no-victim to be kept with nil filter, got %v", got)
+		}
+	})
+
+	t.Run("nil guards", func(t *testing.T) {
+		if got := FilterNodesByVictimResources(nil, all, filter); len(got) != 0 {
+			t.Fatalf("expected nil/empty for nil preemptor, got %v", got)
+		}
+		if got := FilterNodesByVictimResources(&api.TaskInfo{}, all, filter); len(got) != 0 {
+			t.Fatalf("expected nil/empty for nil InitResreq, got %v", got)
+		}
+		if got := FilterNodesByVictimResources(preemptor, nil, filter); len(got) != 0 {
+			t.Fatalf("expected nil/empty for empty nodes, got %v", got)
+		}
+		nodeWithNilTask := makeNode("nil-task", 1, makeTask("t6", 3, true))
+		nodeWithNilTask.Tasks["nil"] = nil
+		got := FilterNodesByVictimResources(preemptor, []*api.NodeInfo{nil, nodeWithNilTask}, filter)
+		if len(got) != 1 || got[0].Name != "nil-task" {
+			t.Fatalf("expected nil-task to be kept safely, got %v", got)
+		}
+	})
 }

@@ -179,35 +179,42 @@ func (ra *Action) Execute(ssn *framework.Session) {
 
 func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Statement, task *api.TaskInfo, job *api.JobInfo) {
 	totalNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(task)
+	// The reclaimer queue is the same for every node, so cache the result per victim queue.
+	reclaimableQueues := map[api.QueueID]bool{}
+	canReclaim := func(t *api.TaskInfo) bool {
+		if t.Status != api.Running || !t.Preemptable {
+			return false
+		}
+		j, found := ssn.Jobs[t.Job]
+		if !found || j.Queue == job.Queue {
+			return false
+		}
+		reclaimable, cached := reclaimableQueues[j.Queue]
+		if !cached {
+			reclaimable = ssn.QueueReclaimableBy(j.Queue, job.Queue)
+			reclaimableQueues[j.Queue] = reclaimable
+		}
+		return reclaimable
+	}
+	candidateNodes := util.FilterNodesByVictimResources(task, totalNodes, canReclaim)
+	if len(candidateNodes) == 0 {
+		klog.V(4).Infof("Reclaim: no node has sufficient idle or reclaimable resources for task <%s/%s> (checked=%d)",
+			task.Namespace, task.Name, len(totalNodes))
+		return
+	}
 	predicateHelper := util.NewPredicateHelper()
-	predicateNodes, _ := predicateHelper.PredicateNodes(task, totalNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
+	predicateNodes, _ := predicateHelper.PredicateNodes(task, candidateNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
 	predicateNodesByShard := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
 	var predicateNodesByShardFlattened []*api.NodeInfo
 	for _, nodes := range predicateNodesByShard {
 		predicateNodesByShardFlattened = append(predicateNodesByShardFlattened, nodes...)
 	}
-	// The reclaimer queue is the same for every node, so cache the result per victim queue.
-	reclaimableQueues := map[api.QueueID]bool{}
 	for _, n := range predicateNodesByShardFlattened {
 		klog.V(3).Infof("Considering Task <%s/%s> on Node <%s>.", task.Namespace, task.Name, n.Name)
 
 		var reclaimees []*api.TaskInfo
 		for _, taskOnNode := range n.Tasks {
-			if taskOnNode.Status != api.Running || !taskOnNode.Preemptable {
-				continue
-			}
-
-			if j, found := ssn.Jobs[taskOnNode.Job]; !found {
-				continue
-			} else if j.Queue != job.Queue {
-				reclaimable, cached := reclaimableQueues[j.Queue]
-				if !cached {
-					reclaimable = ssn.QueueReclaimableBy(j.Queue, job.Queue)
-					reclaimableQueues[j.Queue] = reclaimable
-				}
-				if !reclaimable {
-					continue
-				}
+			if canReclaim(taskOnNode) {
 				reclaimees = append(reclaimees, taskOnNode.Clone())
 			}
 		}

@@ -393,3 +393,38 @@ func FindJobTaskNumOfHyperNode(hyperNodeName string, tasks api.TasksMap, hyperNo
 	}
 	return taskCount
 }
+
+// FilterNodesByVictimResources pre-filters candidate nodes for preempt/reclaim
+// before running expensive predicates. A node is kept if its FutureIdle already
+// satisfies preemptor.InitResreq, or if FutureIdle plus all tasks matching
+// filter can satisfy it.
+func FilterNodesByVictimResources(preemptor *api.TaskInfo, nodes []*api.NodeInfo, filter func(*api.TaskInfo) bool) []*api.NodeInfo {
+	if preemptor == nil || preemptor.InitResreq == nil || len(nodes) == 0 {
+		return nil
+	}
+	candidates := make([]*api.NodeInfo, 0, len(nodes))
+	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		potential := node.FutureIdle()
+		if preemptor.InitResreq.LessEqual(potential, api.Zero) {
+			candidates = append(candidates, node)
+			continue
+		}
+		matched := false
+		for _, task := range node.Tasks {
+			if task == nil {
+				continue
+			}
+			if filter == nil || filter(task) {
+				potential.Add(task.Resreq)
+				matched = true
+			}
+		}
+		if matched && preemptor.InitResreq.LessEqual(potential, api.Zero) {
+			candidates = append(candidates, node)
+		}
+	}
+	return candidates
+}

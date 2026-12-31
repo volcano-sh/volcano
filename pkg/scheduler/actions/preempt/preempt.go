@@ -193,7 +193,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 				preemptor := preemptorTasks[preemptorJob.UID].Pop().(*api.TaskInfo)
 
-				_, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
+				assigned, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
 					// Ignore non running task.
 					if !api.PreemptableStatus(task.Status) {
 						return false
@@ -217,6 +217,19 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 				if err != nil {
 					klog.V(3).Infof("Preemptor <%s/%s> failed to preempt Task , err: %s", preemptor.Namespace, preemptor.Name, err)
 				}
+
+				// Stop early if JobPipelined is not yet satisfied and even succeeding
+				// on all remaining tasks cannot reach MinAvailable: continuing is
+				// guaranteed to end in stmt.Discard().
+				if !assigned && !ssn.JobPipelined(preemptorJob) {
+					remaining := preemptorTasks[preemptorJob.UID].Len()
+					maxPossible := preemptorJob.WaitingTaskNum() + preemptorJob.ReadyTaskNum() + preemptorJob.PendingBestEffortTaskNum() + int32(remaining)
+					if remaining > 0 && maxPossible < preemptorJob.MinAvailable {
+						klog.V(4).Infof("Preempt: stop remaining %d tasks for job <%s/%s>, maxPossible=%d < minAvailable=%d",
+							remaining, preemptorJob.Namespace, preemptorJob.Name, maxPossible, preemptorJob.MinAvailable)
+						break
+					}
+				}
 			}
 
 			// Commit changes only if job is pipelined, otherwise try next job.
@@ -234,6 +247,11 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 		// Preemption between Task within Job.
 		for _, job := range underRequestByQueue[queue.UID] {
+			if !hasIntraJobVictim(job) {
+				klog.V(5).Infof("Preempt: skip intra-job preemption for job <%s/%s>, no eligible preemptable victim",
+					job.Namespace, job.Name)
+				continue
+			}
 			// Here we need to use a scoped intraJob priority queue instead of overwriting preemptorTasks[job.UID].
 			// The original preemptorTasks map is populated during job discovery (lines above)
 			// and consumed by the "Preemption between Jobs within Queue" loop.
@@ -296,6 +314,20 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 func (pmpt *Action) UnInitialize() {}
 
+// hasIntraJobVictim returns true if the job has at least one task in a
+// preemptable status that can be evicted within the same job.
+func hasIntraJobVictim(job *api.JobInfo) bool {
+	if job == nil {
+		return false
+	}
+	for _, task := range job.Tasks {
+		if api.PreemptableStatus(task.Status) && task.Preemptable {
+			return true
+		}
+	}
+	return false
+}
+
 func (pmpt *Action) preempt(
 	ssn *framework.Session,
 	stmt *framework.Statement,
@@ -319,7 +351,13 @@ func (pmpt *Action) preempt(
 
 	// we should filter out those nodes that are UnschedulableAndUnresolvable status got in allocate action
 	allNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(preemptor)
-	predicateNodes, _ := predicateHelper.PredicateNodes(preemptor, allNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache, ssn.NodesInShard)
+	prefilteredNodes := util.FilterNodesByVictimResources(preemptor, allNodes, filter)
+	if len(prefilteredNodes) == 0 {
+		klog.V(4).Infof("Preempt: no node has sufficient idle or preemptable resources for task <%s/%s> (checked=%d)",
+			preemptor.Namespace, preemptor.Name, len(allNodes))
+		return false, nil
+	}
+	predicateNodes, _ := predicateHelper.PredicateNodes(preemptor, prefilteredNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache, ssn.NodesInShard)
 
 	candidateNodes := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
 	var preemptSuccess bool
