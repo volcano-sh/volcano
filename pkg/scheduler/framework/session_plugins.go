@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -1312,12 +1313,56 @@ func rebuildGradientsByTier(hyperNodeByName map[string]*api.HyperNodeInfo, eligi
 	return result
 }
 
+// jobRunningStartTime returns the earliest non-zero Pod.Status.StartTime across
+// all tasks in the job, or the zero Time if no task has started running yet.
+func jobRunningStartTime(job *api.JobInfo) time.Time {
+	var earliest time.Time
+	for _, task := range job.Tasks {
+		if task.Pod == nil || task.Pod.Status.StartTime == nil {
+			continue
+		}
+		startTime := task.Pod.Status.StartTime.Time
+		if startTime.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || startTime.Before(earliest) {
+			earliest = startTime
+		}
+	}
+	return earliest
+}
+
+// compareJobRunningStartTime compares two jobs for victim eviction ordering.
+// It returns a positive value if l has been running for a shorter time than r
+// (including when l has not started yet while r is already running), a negative
+// value if r has been running for a shorter time than l, and 0 if they tie.
+func compareJobRunningStartTime(l, r *api.JobInfo) int {
+	lStart := jobRunningStartTime(l)
+	rStart := jobRunningStartTime(r)
+	switch {
+	case lStart.IsZero() && rStart.IsZero():
+		return 0
+	case lStart.IsZero():
+		return 1
+	case rStart.IsZero():
+		return -1
+	case lStart.After(rStart):
+		return 1
+	case rStart.After(lStart):
+		return -1
+	default:
+		return 0
+	}
+}
+
 // BuildVictimsPriorityQueue returns a priority queue with victims sorted by:
 //  1. If victims belong to the same job, use !ssn.TaskOrderFn.
 //  2. If either victim's job is missing, evict orphaned tasks first; if both
 //     are orphaned, use !ssn.TaskOrderFn.
 //  3. If the preemptor job is missing or victims are in the same queue, compare
-//     jobs with JobOrderCompareFn and use !ssn.TaskOrderFn as a tie-break.
+//     jobs with JobOrderCompareFn, then plugin TaskCompareFns, then job running
+//     duration (evicting shorter-running jobs first), and finally
+//     !helpers.CompareTask as a tie-break.
 //  4. If victims are in different queues and preemptor job exists, use
 //     ssn.VictimQueueOrderFn.
 func (ssn *Session) BuildVictimsPriorityQueue(victims []*api.TaskInfo, preemptor *api.TaskInfo) *util.PriorityQueue {
@@ -1325,7 +1370,13 @@ func (ssn *Session) BuildVictimsPriorityQueue(victims []*api.TaskInfo, preemptor
 		if cmp := ssn.JobOrderCompareFn(lvJob, rvJob); cmp != 0 {
 			return cmp > 0
 		}
-		return !ssn.TaskOrderFn(l, r)
+		if tcmp := ssn.TaskCompareFns(l, r); tcmp != 0 {
+			return tcmp > 0
+		}
+		if scmp := compareJobRunningStartTime(lvJob, rvJob); scmp != 0 {
+			return scmp > 0
+		}
+		return !helpers.CompareTask(l.(*api.TaskInfo), r.(*api.TaskInfo))
 	}
 
 	victimsQueue := util.NewPriorityQueue(func(l, r interface{}) bool {
