@@ -338,3 +338,59 @@ For **chip virtualization (non-full card usage)**, the value of `vnpu-dvpp` must
 Any other values will cause the task to fail to be dispatched.
 
 For detailed information, please consult the official [Ascend MindCluster documentation.](https://www.hiascend.com/document/detail/zh/mindcluster/72rc1/clustersched/dlug/cpaug_0020.html)
+
+#### Select devices by UUID
+
+In HAMi mode, set `hami.io/use-<CommonWord>-uuid` on the Pod or its workload's
+Pod template to allow a comma-separated list of devices. Use
+`hami.io/no-use-<CommonWord>-uuid` to exclude devices. Replace the UUID
+placeholders below with `id` values from the node's
+`hami.io/node-register-Ascend910B4` annotation.
+
+##### Request two specific whole cards
+
+List the UUIDs of two cards on the same node and request two devices without a
+device-memory limit.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ascend-two-cards
+  annotations:
+    hami.io/use-Ascend910B4-uuid: "<uuid-a>,<uuid-b>"
+spec:
+  schedulerName: volcano
+  containers:
+    - name: workload
+      image: ubuntu:22.04
+      command: ["sleep", "86400"]
+      resources:
+        limits:
+          huawei.com/Ascend910B4: "2"
+```
+
+##### Request a vNPU slice from a specific card
+
+Use the physical card's UUID and request one device with a device-memory limit.
+This example requests an 8192 MB template-based slice.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ascend-slice
+  annotations:
+    hami.io/use-Ascend910B4-uuid: "<parent-card-uuid>"
+spec:
+  schedulerName: volcano
+  containers:
+    - name: workload
+      image: ubuntu:22.04
+      command: ["sleep", "86400"]
+      resources:
+        limits:
+          huawei.com/Ascend910B4: "1"
+          huawei.com/Ascend910B4-memory: "8192"
+```
+
