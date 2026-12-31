@@ -240,22 +240,7 @@ func (a *exclusiveGPUDevices) untrackPod(pod *v1.Pod) {
 			if !ok || dev == nil {
 				continue
 			}
-			podUID := string(pod.UID)
-			stillUsed := false
-			for uid := range dev.PodMap {
-				if uid != podUID {
-					for otherKey := range a.podRules {
-						if a.podUIDs[otherKey] == uid {
-							stillUsed = true
-							break
-						}
-					}
-					if stillUsed {
-						break
-					}
-				}
-			}
-			if !stillUsed {
+			if !a.ruleStillUsesGPU(ruleIdx, dev) {
 				delete(gpuSet, gpuIdx)
 			}
 		}
@@ -263,6 +248,25 @@ func (a *exclusiveGPUDevices) untrackPod(pod *v1.Pod) {
 			delete(a.ruleGPUs, ruleIdx)
 		}
 	}
+}
+
+// ruleStillUsesGPU reports whether another pod matching ruleIdx is still
+// charged for the device. Pods of other rules do not hold this rule's
+// reservation: only same-rule exclusivity is enforced.
+func (a *exclusiveGPUDevices) ruleStillUsesGPU(ruleIdx int, dev *vgpu.GPUDevice) bool {
+	for otherKey, otherRules := range a.podRules {
+		if _, matches := otherRules[ruleIdx]; !matches {
+			continue
+		}
+		otherUID, known := a.podUIDs[otherKey]
+		if !known {
+			continue
+		}
+		if _, onGPU := dev.PodMap[otherUID]; onGPU {
+			return true
+		}
+	}
+	return false
 }
 
 // --- api.Devices interface ---
