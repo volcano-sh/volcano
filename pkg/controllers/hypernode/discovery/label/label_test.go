@@ -19,6 +19,7 @@ package label
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,6 +232,150 @@ func TestBuildHyperNodeNameReturnsLiveLookupError(t *testing.T) {
 	_, err = resolver.buildHyperNodeName(
 		"topology-a", "volcano.sh/rack", "rack-a", 1, map[string]HyperNodeInfo{})
 	assert.ErrorContains(t, err, "failed to confirm existing HyperNodes from API")
+}
+
+// newSyncedLabelDiscoverer returns a label discoverer whose Node and HyperNode
+// informer caches are already synced. Tests can then inject API failures that
+// only affect the calls made by discovery itself.
+func newSyncedLabelDiscoverer(t *testing.T, nodes map[string]*corev1.Node, vcClient *vcclientset.Clientset) *labelDiscoverer {
+	t.Helper()
+	kubeClient := fake.NewSimpleClientset()
+	createNode(kubeClient, nodes)
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+	vcInformerFactory := vcinformer.NewSharedInformerFactory(vcClient, 0)
+	nodeInformer := informerFactory.Core().V1().Nodes()
+	hyperNodeInformer := vcInformerFactory.Topology().V1alpha1().HyperNodes()
+	nodeInformer.Informer()
+	hyperNodeInformer.Informer()
+	d, err := NewLabelDiscovererWithOptions(getCfg(), api.DiscovererOptions{
+		KubeClient: kubeClient, VolcanoClient: vcClient,
+		NodeInformer: nodeInformer, HyperNodeInformer: hyperNodeInformer,
+	})
+	if err != nil {
+		t.Fatalf("failed to create label discoverer: %v", err)
+	}
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactory.Start(stopCh)
+	vcInformerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+	vcInformerFactory.WaitForCacheSync(stopCh)
+	return d.(*labelDiscoverer)
+}
+
+func TestLabelDiscovererDiscoveryReportsWhetherResultWasSent(t *testing.T) {
+	tests := []struct {
+		name string
+		// listErr is returned by the live HyperNode List made during discovery.
+		listErr error
+		// stopped closes stopCh before discovery runs.
+		stopped bool
+		// consumeOutput starts a receiver on outputCh, standing in for the manager.
+		consumeOutput bool
+		wantSent      bool
+		wantErr       string
+	}{
+		{
+			name:          "result delivered",
+			consumeOutput: true,
+			wantSent:      true,
+		},
+		{
+			name:    "discovery fails before sending",
+			listErr: errors.New("transient API error"),
+			wantErr: "transient API error",
+		},
+		{
+			name:    "stopped before delivery",
+			stopped: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeVcClient := vcclientset.NewSimpleClientset()
+			d := newSyncedLabelDiscoverer(t, expectedNodeForTest1(), fakeVcClient)
+			if tc.listErr != nil {
+				fakeVcClient.PrependReactor("list", "hypernodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.listErr
+				})
+			}
+			if tc.stopped {
+				close(d.stopCh)
+			}
+
+			received := make(chan []*topologyv1alpha1.HyperNode, 1)
+			if tc.consumeOutput {
+				go func() { received <- <-d.outputCh }()
+			}
+
+			sent, err := d.discovery()
+			assert.Equal(t, tc.wantSent, sent)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			if tc.wantSent {
+				select {
+				case hyperNodes := <-received:
+					assert.NotEmpty(t, hyperNodes)
+				case <-time.After(time.Second):
+					t.Fatal("Timeout waiting for output")
+				}
+			}
+		})
+	}
+}
+
+// A failed discovery sends nothing on outputCh, so nobody calls ResultSynced.
+// work() must not wait for that acknowledgement, otherwise the rate-limited
+// retry never runs.
+func TestLabelDiscovererWorkRetriesAfterDiscoveryError(t *testing.T) {
+	tests := []struct {
+		name string
+		// failures is the number of leading HyperNode List calls that fail.
+		failures int32
+	}{
+		{
+			name:     "single transient error",
+			failures: 1,
+		},
+		{
+			name:     "consecutive transient errors",
+			failures: 3,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeVcClient := vcclientset.NewSimpleClientset()
+			d := newSyncedLabelDiscoverer(t, expectedNodeForTest1(), fakeVcClient)
+
+			// With the informer caches already synced, the only List calls come
+			// from the live HyperNode lookup inside discovery.
+			var listCalls atomic.Int32
+			fakeVcClient.PrependReactor("list", "hypernodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+				if listCalls.Add(1) <= tc.failures {
+					return true, nil, errors.New("transient API error")
+				}
+				return false, nil, nil
+			})
+
+			outputCh, err := d.Start()
+			if err != nil {
+				t.Fatalf("failed to start label discoverer: %v", err)
+			}
+			t.Cleanup(func() { d.Stop() })
+
+			select {
+			case hyperNodes := <-outputCh:
+				assert.NotEmpty(t, hyperNodes)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("Timeout waiting for output after %d failed discovery rounds", tc.failures)
+			}
+			d.ResultSynced()
+			assert.GreaterOrEqual(t, listCalls.Load(), tc.failures+1)
+		})
+	}
 }
 
 func getCfg() api.DiscoveryConfig {
