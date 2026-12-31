@@ -104,6 +104,10 @@ func (jf *jobflowcontroller) Initialize(opt *framework.ControllerOption) error {
 	jf.jobTemplateInformer = factory.Flow().V1alpha1().JobTemplates()
 	jf.jobTemplateSynced = jf.jobTemplateInformer.Informer().HasSynced
 	jf.jobTemplateLister = jf.jobTemplateInformer.Lister()
+	jf.jobTemplateInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    jf.addJobTemplate,
+		UpdateFunc: jf.updateJobTemplate,
+	})
 
 	jf.jobInformer = factory.Batch().V1alpha1().Jobs()
 	jf.jobSynced = jf.jobInformer.Informer().HasSynced
