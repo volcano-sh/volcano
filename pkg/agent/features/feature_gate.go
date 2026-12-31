@@ -79,7 +79,7 @@ func (f *featureGate) Enabled(key Feature, c *api.ColocationConfig) (bool, error
 
 	case NetworkQoSFeature:
 		if c.NetworkQosConfig == nil || c.NetworkQosConfig.Enable == nil {
-			return false, fmt.Errorf("nil memory qos config")
+			return false, fmt.Errorf("nil network qos config")
 		}
 		return (nodeColocationEnabled || nodeOverSubscriptionEnabled) && *c.NetworkQosConfig.Enable, nil
 

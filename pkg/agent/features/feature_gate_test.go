@@ -382,3 +382,89 @@ func TestCheckNodeSupportNetworkQoS(t *testing.T) {
 		assert.Equal(t, tc.expectedError, actualErr != nil, tc.name)
 	}
 }
+
+func TestFeatureEnableNilConfig(t *testing.T) {
+	nodeLabels := &api.NodeLabelConfig{
+		NodeColocationEnable:       utilpointer.Bool(true),
+		NodeOverSubscriptionEnable: utilpointer.Bool(true),
+	}
+
+	tests := []struct {
+		name    string
+		feature Feature
+		cfg     *api.ColocationConfig
+		wantErr string
+	}{
+		{
+			name:    "nil node label config",
+			feature: CPUQoSFeature,
+			cfg:     &api.ColocationConfig{},
+			wantErr: "nil node label config",
+		},
+		{
+			name:    "cpu qos",
+			feature: CPUQoSFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil cpu qos config",
+		},
+		{
+			name:    "cpu burst",
+			feature: CPUBurstFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil cpu burst config",
+		},
+		{
+			name:    "memory qos",
+			feature: MemoryQoSFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil memory qos config",
+		},
+		{
+			name:    "memory qos v2",
+			feature: MemoryQoSV2Feature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil memory qos v2 config",
+		},
+		{
+			name:    "network qos",
+			feature: NetworkQoSFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil network qos config",
+		},
+		{
+			name:    "network qos with nil enable",
+			feature: NetworkQoSFeature,
+			cfg: &api.ColocationConfig{
+				NodeLabelConfig:  nodeLabels,
+				NetworkQosConfig: &api.NetworkQos{},
+			},
+			wantErr: "nil network qos config",
+		},
+		{
+			name:    "oversubscription",
+			feature: OverSubscriptionFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil overSubscription config",
+		},
+		{
+			name:    "cpu throttle",
+			feature: CPUThrottleFeature,
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "nil cpuThrottling config",
+		},
+		{
+			name:    "unsupported feature",
+			feature: Feature("Unknown"),
+			cfg:     &api.ColocationConfig{NodeLabelConfig: nodeLabels},
+			wantErr: "unsupported feature Unknown",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enabled, err := DefaultFeatureGate.Enabled(tt.feature, tt.cfg)
+			assert.False(t, enabled)
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
