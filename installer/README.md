@@ -94,6 +94,7 @@ The following are the list configurable parameters of Volcano Chart and their de
 |`basic.scheduler_app_name`|Scheduler App Name|`volcano-scheduler`|
 |`basic.healthz_port`| Pod Health port | `11251` |
 |`custom.metrics_enable`|Whether to Enable Metrics|`false`|
+|`custom.alertmanager_targets`|List of Alertmanager targets for Prometheus notifications. Leave empty to disable notification forwarding. Set to `["alertmanager.monitoring.svc:9093"]` to restore the previous behavior.|`[]`|
 |`custom.admission_enable`|Whether to Enable Admission|`true`|
 |`custom.admission_replicas`|The number of Admission pods to run|`1`|
 |`custom.admission_root_queue_protection_enable`|Whether to prevent modifying root queue resource attributes (`capability`, `deserved`, `guarantee`)|`true`|

@@ -30,6 +30,9 @@ basic:
 custom:
   go_memlimit_enable: false
   metrics_enable: false
+  # Optional Alertmanager targets for Prometheus notifications.
+  # Example: ["alertmanager.monitoring.svc:9093"]
+  alertmanager_targets: []
   admission_enable: true
   admission_replicas: 1
   admission_init_ttl: 3600
