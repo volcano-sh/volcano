@@ -278,6 +278,15 @@ func TestParseDeviceConfig(t *testing.T) {
 	}
 }
 
+func TestGetDefaultDevicesConfig(t *testing.T) {
+	cfg := GetDefaultDevicesConfig()
+	assert.NotNil(t, cfg)
+	assert.Equal(t, VolcanoVGPUNumber, cfg.NvidiaConfig.ResourceCountName)
+	assert.Equal(t, VolcanoVGPUCores, cfg.NvidiaConfig.ResourceCoreName)
+	assert.Equal(t, VolcanoVGPUMemory, cfg.NvidiaConfig.ResourceMemoryName)
+	assert.Equal(t, VolcanoVGPUMemoryPercentage, cfg.NvidiaConfig.ResourceMemoryPercentageName)
+}
+
 func TestParseVNPUsNewWrapperFormat(t *testing.T) {
 	yamlStr := `
 vnpus:

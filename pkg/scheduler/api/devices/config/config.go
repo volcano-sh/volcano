@@ -97,16 +97,17 @@ func loadConfigFromCM(kubeClient kubernetes.Interface, cmName, cmNamespace strin
 func GetDefaultDevicesConfig() *Config {
 	return &Config{
 		NvidiaConfig: NvidiaConfig{
-			ResourceCountName:   VolcanoVGPUNumber,
-			ResourceCoreName:    VolcanoVGPUCores,
-			ResourceMemoryName:  VolcanoVGPUMemory,
-			DefaultMemory:       0,
-			DefaultCores:        0,
-			DefaultGPUNum:       1,
-			DeviceSplitCount:    10,
-			DeviceMemoryScaling: 1,
-			DeviceCoreScaling:   1,
-			DisableCoreLimit:    false,
+			ResourceCountName:            VolcanoVGPUNumber,
+			ResourceCoreName:             VolcanoVGPUCores,
+			ResourceMemoryName:           VolcanoVGPUMemory,
+			ResourceMemoryPercentageName: VolcanoVGPUMemoryPercentage,
+			DefaultMemory:                0,
+			DefaultCores:                 0,
+			DefaultGPUNum:                1,
+			DeviceSplitCount:             10,
+			DeviceMemoryScaling:          1,
+			DeviceCoreScaling:            1,
+			DisableCoreLimit:             false,
 		},
 		VNPUs: VNPUsConfig{
 			Configs: []VNPUConfig{
@@ -157,4 +158,10 @@ func InitDevicesConfig(cmName, cmNamespace string) {
 		}
 		klog.V(3).InfoS("Initializing volcano device config", "device-configs", configs)
 	})
+}
+
+// ResetDevicesConfigForTest resets the singleton device config for testing purposes only.
+func ResetDevicesConfigForTest() {
+	configs = nil
+	once = sync.Once{}
 }
