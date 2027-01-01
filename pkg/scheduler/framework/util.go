@@ -17,6 +17,9 @@ limitations under the License.
 package framework
 
 import (
+	"sync"
+	"sync/atomic"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -219,12 +222,43 @@ func (pal *PodAffinityLister) FilteredList(podFilter PodFilter, selector labels.
 
 // GenerateNodeMapAndSlice returns the nodeMap and nodeSlice generated from ssn
 func GenerateNodeMapAndSlice(nodes map[string]*api.NodeInfo) map[string]fwk.NodeInfo {
-	nodeMap := make(map[string]fwk.NodeInfo)
-	for _, node := range nodes {
-		nodeInfo := k8sframework.NewNodeInfo(node.Pods()...)
-		nodeInfo.SetNode(node.Node)
-		nodeInfo.ImageStates = node.CloneImageSummary()
-		nodeMap[node.Name] = nodeInfo
+	names := make([]string, 0, len(nodes))
+	for name := range nodes {
+		names = append(names, name)
+	}
+
+	// Building a kube-scheduler NodeInfo is independent per node, so spread the
+	// work over a bounded number of workers. The result is assembled after all
+	// workers finish, which keeps the returned map free of concurrent writes.
+	infos := make([]fwk.NodeInfo, len(names))
+	workers := 16
+	if len(names) < workers {
+		workers = len(names)
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				index := int(next.Add(1)) - 1
+				if index >= len(names) {
+					return
+				}
+				node := nodes[names[index]]
+				nodeInfo := k8sframework.NewNodeInfo(node.Pods()...)
+				nodeInfo.SetNode(node.Node)
+				nodeInfo.ImageStates = node.CloneImageSummary()
+				infos[index] = nodeInfo
+			}
+		}()
+	}
+	wg.Wait()
+
+	nodeMap := make(map[string]fwk.NodeInfo, len(names))
+	for index, name := range names {
+		nodeMap[name] = infos[index]
 	}
 	return nodeMap
 }

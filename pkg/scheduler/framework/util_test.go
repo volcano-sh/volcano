@@ -17,8 +17,10 @@ limitations under the License.
 package framework
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -81,5 +83,46 @@ func TestGenerateNodeMapAndSlice_ImageStates(t *testing.T) {
 	}
 	if redisState.NumNodes != 5 {
 		t.Errorf("expected redis NumNodes 5, got %d", redisState.NumNodes)
+	}
+}
+
+func TestGenerateNodeMapAndSlice_AllNodes(t *testing.T) {
+	nodes := make(map[string]*api.NodeInfo, 100)
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("node-%d", i)
+		nodeInfo := api.NewNodeInfo(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		nodes[name] = nodeInfo
+	}
+
+	nodeMap := GenerateNodeMapAndSlice(nodes)
+
+	require.Len(t, nodeMap, len(nodes))
+	for name := range nodes {
+		_, ok := nodeMap[name]
+		require.True(t, ok, "missing node %q", name)
+	}
+}
+
+func BenchmarkGenerateNodeMapAndSlice(b *testing.B) {
+	nodes := make(map[string]*api.NodeInfo, 1000)
+	for i := 0; i < 1000; i++ {
+		name := fmt.Sprintf("node-%d", i)
+		nodeInfo := api.NewNodeInfo(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		for j := 0; j < 10; j++ {
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      fmt.Sprintf("pod-%d-%d", i, j),
+				},
+				Spec: v1.PodSpec{NodeName: name},
+			}
+			require.NoError(b, nodeInfo.AddTask(api.NewTaskInfo(pod)))
+		}
+		nodes[name] = nodeInfo
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		GenerateNodeMapAndSlice(nodes)
 	}
 }
