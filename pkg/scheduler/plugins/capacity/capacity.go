@@ -1237,14 +1237,11 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 			continue
 		}
 		if len(attr.children) > 0 {
-			if !utilfeature.DefaultFeatureGate.Enabled(features.NamespaceQueue) ||
-				!hasNamespaceQueueChild(attr, ssn) {
-				klog.Errorf("The Queue <%s> of Job <%s/%s> is not leaf queue", attr.name, job.Namespace, job.Name)
-				return false
-			}
-			// A child can appear after this Job was admitted. Retain its existing
-			// allocation in the parent hierarchy; enqueue/allocate reject non-leaves.
-			klog.Warningf("Accounting for Job <%s/%s> on Queue <%s> after a NamespaceQueue child was added", job.Namespace, job.Name, attr.name)
+			// The Job can be in a non-leaf Queue: a PodGroup can name one directly,
+			// or a child Queue can be added after the Job was admitted. Retain its
+			// existing allocation in the parent hierarchy instead of failing the
+			// session for every Queue; enqueue/allocate reject non-leaves.
+			klog.Warningf("Job <%s/%s> is in non-leaf Queue <%s>, it will not be scheduled", job.Namespace, job.Name, attr.name)
 		}
 
 		oldAllocated := attr.allocated.Clone()
@@ -1421,15 +1418,6 @@ func (cp *capacityPlugin) buildHierarchicalQueueAttrs(ssn *framework.Session) bo
 	})
 
 	return true
-}
-
-func hasNamespaceQueueChild(attr *queueAttr, ssn *framework.Session) bool {
-	for childID := range attr.children {
-		if child := ssn.Queues[childID]; child != nil && child.Scope == api.NamespaceQueueScope {
-			return true
-		}
-	}
-	return false
 }
 
 func (cp *capacityPlugin) newQueueAttr(queue *api.QueueInfo) *queueAttr {

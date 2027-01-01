@@ -1401,6 +1401,47 @@ func TestNamespaceQueueChildDoesNotBlockOtherSchedulingAfterParentOccupied(t *te
 	}
 }
 
+func TestNonLeafQueueJobDoesNotBlockOtherQueues(t *testing.T) {
+	enabled := true
+	test := uthelper.TestCommonStruct{
+		Name: "PodGroup in a non-leaf Queue does not block scheduling of leaf Queues",
+		Plugins: map[string]framework.PluginBuilder{
+			PluginName: New, predicates.PluginName: predicates.New, gang.PluginName: gang.New,
+		},
+		Nodes: []*corev1.Node{util.BuildNode("n1", api.BuildResourceList("4", "4Gi", api.ScalarResource{Name: "pods", Value: "10"}), nil)},
+		Pods: []*corev1.Pod{
+			util.BuildPod("ns1", "parent-work", "", corev1.PodPending, api.BuildResourceList("1", "1Gi"), "pg-parent", nil, nil),
+			util.BuildPod("ns1", "child-work", "", corev1.PodPending, api.BuildResourceList("1", "1Gi"), "pg-child", nil, nil),
+			util.BuildPod("ns1", "other-work", "", corev1.PodPending, api.BuildResourceList("1", "1Gi"), "pg-other", nil, nil),
+		},
+		PodGroups: []*schedulingv1beta1.PodGroup{
+			util.BuildPodGroup("pg-parent", "ns1", "parent", 1, nil, schedulingv1beta1.PodGroupInqueue),
+			util.BuildPodGroup("pg-child", "ns1", "child", 1, nil, schedulingv1beta1.PodGroupInqueue),
+			util.BuildPodGroup("pg-other", "ns1", "other", 1, nil, schedulingv1beta1.PodGroupInqueue),
+		},
+		Queues: []*schedulingv1beta1.Queue{
+			buildQueueWithParents("root", "", nil, nil),
+			buildQueueWithParents("parent", "root", nil, nil),
+			buildQueueWithParents("child", "parent", nil, nil),
+			buildQueueWithParents("other", "root", nil, nil),
+		},
+		// The Job in the non-leaf Queue stays pending; Jobs in leaf Queues are scheduled.
+		ExpectBindMap:  map[string]string{"ns1/child-work": "n1", "ns1/other-work": "n1"},
+		ExpectBindsNum: 2,
+	}
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{
+		{Name: predicates.PluginName, EnabledPredicate: &enabled},
+		{Name: gang.PluginName, EnabledJobStarving: &enabled},
+		{Name: PluginName, EnabledAllocatable: &enabled, EnabledHierarchy: &enabled},
+	}}}
+	test.RegisterSession(tiers, nil)
+	defer test.Close()
+	test.Run([]framework.Action{allocate.New()})
+	if err := test.CheckAll(0); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func Test_updateQueueAttrShare(t *testing.T) {
 	tests := []struct {
 		name      string
