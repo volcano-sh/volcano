@@ -244,7 +244,7 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 				reclaimee.Namespace, reclaimee.Name, task.Namespace, task.Name)
 			nodeStmt.Evict(reclaimee, "reclaim")
 			reclaimed.Add(reclaimee.Resreq)
-			availableResources.Add(reclaimee.Resreq)
+			availableResources = n.FutureIdle()
 			evictionOccurred = true
 			reclaimerFits = reclaimerFitsOnNode(ssn, task, n, resreq, availableResources)
 		}

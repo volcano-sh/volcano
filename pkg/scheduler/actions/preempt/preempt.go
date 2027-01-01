@@ -811,6 +811,11 @@ func SelectVictimsOnNode(
 		return nil, api.AsStatus(fmt.Errorf("no preemption victims found for incoming pod"))
 	}
 
+	// A failed device does not become idle when its pod is removed.
+	if !preemptor.InitResreq.LessEqual(nodeInfo.FutureIdle(), api.Zero) {
+		return nil, api.AsStatus(fmt.Errorf("not enough resources on node %s after removing all victims", nodeInfo.Name))
+	}
+
 	// If the new pod does not fit after removing all potential victim pods,
 	// we are almost done and this node is not suitable for preemption. The only
 	// condition that we could check is if the "pod" is failing to schedule due to

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -307,6 +308,72 @@ func TestNodeInfo_SetNode(t *testing.T) {
 			t.Errorf("recovered %d: \n expected\t%v, \n got\t\t%v \n",
 				i, test.expected2, ni)
 		}
+	}
+}
+
+func TestNodeInfo_FailedDevices(t *testing.T) {
+	const gpu = v1.ResourceName("nvidia.com/gpu")
+	gpus := func(n string) v1.ResourceList {
+		return BuildResourceList("8", "8G", ScalarResource{Name: string(gpu), Value: n})
+	}
+
+	tests := []struct {
+		name            string
+		nodeAllocatable string
+		failedInPod     bool
+		terminating     bool
+		allocatable     string
+		idle            float64
+		futureIdle      float64
+	}{
+		{name: "free GPU failed", nodeAllocatable: "7", allocatable: "7", idle: 3000, futureIdle: 3000},
+		{name: "allocated GPU failed", nodeAllocatable: "7", failedInPod: true, allocatable: "8", idle: 4000, futureIdle: 4000},
+		{name: "allocated and free GPU failed", nodeAllocatable: "6", failedInPod: true, allocatable: "7", idle: 3000, futureIdle: 3000},
+		{name: "node status not updated yet", nodeAllocatable: "8", failedInPod: true, allocatable: "8", idle: 4000, futureIdle: 4000},
+		{name: "terminating pod with failed GPU", nodeAllocatable: "7", failedInPod: true, terminating: true, allocatable: "7", idle: 3000, futureIdle: 7000},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			node := buildNode("n1", nil, gpus("8"))
+			node.Status.Allocatable = gpus(test.nodeAllocatable)
+
+			pod := buildPod("c1", "p1", "n1", v1.PodRunning, gpus("4"), nil, nil)
+			if test.failedInPod {
+				failed := []v1.ResourceHealth{{ResourceID: "0", Health: v1.ResourceHealthStatusUnhealthy}}
+				pod.Status.ContainerStatuses = []v1.ContainerStatus{{AllocatedResourcesStatus: []v1.ResourceStatus{
+					{Name: gpu, Resources: append(failed, v1.ResourceHealth{ResourceID: "1", Health: v1.ResourceHealthStatusHealthy})},
+					{Name: "claim:c1/gpu", Resources: failed}, // DRA claim, not in node capacity
+				}}}
+			}
+			if test.terminating {
+				pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			}
+
+			check := func(step string, ni *NodeInfo) {
+				t.Helper()
+				if expected := NewResource(gpus(test.allocatable)); !ni.Allocatable.Equal(expected, Zero) {
+					t.Errorf("%s: expected allocatable %v, got %v", step, expected, ni.Allocatable)
+				}
+				if idle, futureIdle := ni.Idle.Get(gpu), ni.FutureIdle().Get(gpu); idle != test.idle || futureIdle != test.futureIdle {
+					t.Errorf("%s: expected idle %v and future idle %v, got %v and %v", step, test.idle, test.futureIdle, idle, futureIdle)
+				}
+			}
+
+			ni, task := NewNodeInfo(node), NewTaskInfo(pod)
+			if err := ni.AddTask(task); err != nil {
+				t.Fatal(err)
+			}
+			check("add task", ni)
+			check("clone", ni.Clone())
+			ni.SetNode(node)
+			check("set node", ni)
+
+			ni.RemoveTask(task)
+			if expected := NewNodeAllocatable(node); !ni.Allocatable.Equal(expected, Zero) || !ni.Idle.Equal(expected, Zero) {
+				t.Errorf("remove task: expected allocatable and idle %v, got %v and %v", expected, ni.Allocatable, ni.Idle)
+			}
+		})
 	}
 }
 
