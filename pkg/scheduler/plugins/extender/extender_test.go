@@ -26,7 +26,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/conf"
+	"volcano.sh/volcano/pkg/scheduler/framework"
+	"volcano.sh/volcano/pkg/scheduler/uthelper"
+	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
 func TestMaxBodySizeLimit2(t *testing.T) {
@@ -418,6 +423,69 @@ func TestHasResourcesInList(t *testing.T) {
 			result := plugin.hasResourcesInList(tt.resources)
 			if result != tt.expected {
 				t.Errorf("hasResourcesInList() = %v, expected %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestJobReady(t *testing.T) {
+	respond := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			w.Write([]byte(body))
+		}
+	}
+
+	tests := []struct {
+		name string
+		// handler is nil when the extender is unreachable.
+		handler   http.HandlerFunc
+		ignorable bool
+		expected  bool
+	}{
+		{name: "ready, ignorable", handler: respond(http.StatusOK, `{"status":true}`), ignorable: true, expected: true},
+		{name: "ready, not ignorable", handler: respond(http.StatusOK, `{"status":true}`), ignorable: false, expected: true},
+		{name: "not ready, ignorable", handler: respond(http.StatusOK, `{"status":false}`), ignorable: true, expected: false},
+		{name: "not ready, not ignorable", handler: respond(http.StatusOK, `{"status":false}`), ignorable: false, expected: false},
+		{name: "server error, ignorable", handler: respond(http.StatusInternalServerError, ""), ignorable: true, expected: true},
+		{name: "server error, not ignorable", handler: respond(http.StatusInternalServerError, ""), ignorable: false, expected: false},
+		{name: "unreachable, ignorable", ignorable: true, expected: true},
+		{name: "unreachable, not ignorable", ignorable: false, expected: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(tt.handler)
+			defer server.Close()
+			if tt.handler == nil {
+				server.Close()
+			}
+
+			enabled := true
+			test := uthelper.TestCommonStruct{
+				Plugins:   map[string]framework.PluginBuilder{PluginName: New},
+				PodGroups: []*schedulingv1beta1.PodGroup{util.BuildPodGroup("pg1", "ns1", "q1", 1, nil, schedulingv1beta1.PodGroupInqueue)},
+				Pods:      []*corev1.Pod{util.BuildPod("ns1", "p1", "", corev1.PodPending, api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)},
+				Queues:    []*schedulingv1beta1.Queue{util.BuildQueue("q1", 1, nil)},
+			}
+			ssn := test.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{{
+				Name:            PluginName,
+				EnabledJobReady: &enabled,
+				Arguments: framework.Arguments{
+					ExtenderURLPrefix:    server.URL,
+					ExtenderJobReadyVerb: "jobReady",
+					ExtenderIgnorable:    tt.ignorable,
+				},
+			}}}}, nil)
+			defer test.Close()
+
+			if len(ssn.Jobs) != 1 {
+				t.Fatalf("Expected 1 job in the session, got %d", len(ssn.Jobs))
+			}
+			for _, job := range ssn.Jobs {
+				if got := ssn.JobReady(job); got != tt.expected {
+					t.Errorf("Expected JobReady to be %v, got %v", tt.expected, got)
+				}
 			}
 		})
 	}
