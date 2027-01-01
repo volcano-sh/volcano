@@ -414,3 +414,42 @@ func TestConcurrentWorkerEndSchedulingCycleUpdateTriggering(t *testing.T) {
 		})
 	}
 }
+
+func TestPerformUpdateConcurrentWithRefresh(t *testing.T) {
+	mockCache := NewDefaultMockSchedulerCache("test-scheduler")
+	coordinator := NewShardCoordinator(mockCache, 1, "test-scheduler", util.HardShardingMode)
+
+	const updates = 20
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Writer goroutine simulates NodeShard informer updates.
+	go func() {
+		defer wg.Done()
+		for i := range updates {
+			nodeShards := map[string]*api.NodeShardInfo{
+				"test-scheduler": {
+					NodeDesired: sets.New("node-1", "node-2", string(rune('a'+i))),
+				},
+			}
+			coordinator.RefreshNodeShards(nodeShards)
+		}
+	}()
+
+	// Reader goroutine simulates processUpdates calling performUpdate concurrently.
+	go func() {
+		defer wg.Done()
+		for range updates {
+			coordinator.performUpdate()
+		}
+	}()
+
+	wg.Wait()
+	coordinator.performUpdate()
+
+	latest := atomic.LoadInt64(&coordinator.latestRevision)
+	lastSynced := atomic.LoadInt64(&coordinator.lastSyncedRevision)
+	if lastSynced != latest {
+		t.Errorf("Expected lastSyncedRevision (%d) to match latestRevision (%d)", lastSynced, latest)
+	}
+}
