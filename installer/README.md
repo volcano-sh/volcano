@@ -104,7 +104,7 @@ The following are the list configurable parameters of Volcano Chart and their de
 |`custom.hypernode_controller_metrics_enable`|Whether to enable metrics for the standalone HyperNode Controller|`true`|
 |`custom.scheduler_enable`|Whether to Enable Scheduler|`true`|
 |`custom.scheduler_replicas`|The number of Scheduler pods to run|`1`|
-|`custom.leader_elect_enable`|Whether to Enable leader elect|`false`|
+|`custom.leader_elect_enable`|Whether to Enable leader elect. Always enabled for the Scheduler and the Controller when they have more than one replica|`false`|
 |`custom.admission_config_override`|Override admission configmap|`~`|
 |`custom.scheduler_config_override`|Override scheduler configmap|`~`|
 | `custom.controller_config_override`| Override controller configmap|`~`|

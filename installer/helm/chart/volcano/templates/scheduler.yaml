@@ -246,8 +246,8 @@ spec:
             {{- if .Values.custom.scheduler_pprof_enable }}
             - --enable-pprof=true
             {{- end }}
-            - --leader-elect={{ .Values.custom.leader_elect_enable }}
-            {{- if .Values.custom.leader_elect_enable }}
+            - --leader-elect={{ include "volcano.leaderElect" (dict "enabled" .Values.custom.leader_elect_enable "replicas" .Values.custom.scheduler_replicas) }}
+            {{- if eq (include "volcano.leaderElect" (dict "enabled" .Values.custom.leader_elect_enable "replicas" .Values.custom.scheduler_replicas)) "true" }}
             - --leader-elect-resource-namespace={{ .Release.Namespace }}
             {{- end }}
             {{- if .Values.custom.scheduler_kube_api_qps }}

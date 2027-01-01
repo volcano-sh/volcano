@@ -55,6 +55,17 @@ NamespaceQueue value while preserving all unrelated gates.
 {{- end -}}
 
 {{/*
+Return "true" when a component must run with leader election, otherwise "false".
+More than one replica always needs it: without a leader every replica is active.
+Context MUST be a dict with:
+  "enabled"  - custom.leader_elect_enable
+  "replicas" - the replica count of the component
+*/}}
+{{- define "volcano.leaderElect" -}}
+{{- or (eq (toString .enabled) "true") (gt (int .replicas) 1) -}}
+{{- end -}}
+
+{{/*
 A reusable template to generate a Kubernetes liveness or readiness probe configuration.
 Defaults are defined in values.yaml under custom.*_liveness_probe and
 custom.*_readiness_probe. The given fields are rendered verbatim, so explicit
