@@ -191,9 +191,25 @@ func (cc *jobcontroller) addPod(obj interface{}) {
 		return
 	}
 
+	if err := cc.cache.AddPod(pod); err != nil {
+		klog.Errorf("Failed to add Pod <%s/%s>: %v to cache",
+			pod.Namespace, pod.Name, err)
+	}
+
+	// A Pod can already be finished when it is first seen, for example after a
+	// controller restart. Report its phase so its lifecycle policies still run.
 	event := bus.PodPendingEvent
-	if jobhelpers.IsOutOfSyncPod(pod) {
+	var exitCode int32
+	switch {
+	case jobhelpers.IsOutOfSyncPod(pod):
 		event = bus.OutOfSyncEvent
+	case pod.Status.Phase == v1.PodFailed:
+		event = bus.PodFailedEvent
+		if len(pod.Status.ContainerStatuses) > 0 && pod.Status.ContainerStatuses[0].State.Terminated != nil {
+			exitCode = pod.Status.ContainerStatuses[0].State.Terminated.ExitCode
+		}
+	case pod.Status.Phase == v1.PodSucceeded && cc.cache.TaskCompleted(jobUid, taskName):
+		event = bus.TaskCompletedEvent
 	}
 
 	req := apis.Request{
@@ -205,13 +221,10 @@ func (cc *jobcontroller) addPod(obj interface{}) {
 		TaskName:    taskName,
 		PartitionID: apis.GetPartitionID(pod),
 		Event:       event,
+		ExitCode:    exitCode,
 		JobVersion:  int32(dVersion),
 	}
 
-	if err := cc.cache.AddPod(pod); err != nil {
-		klog.Errorf("Failed to add Pod <%s/%s>: %v to cache",
-			pod.Namespace, pod.Name, err)
-	}
 	cc.enqueueJobRequest(req)
 }
 
