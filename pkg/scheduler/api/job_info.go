@@ -151,9 +151,10 @@ type TaskInfo struct {
 	// LastTransaction holds the context of last scheduling transaction
 	LastTransaction *TransactionContext
 
-	Priority    int32
-	VolumeReady bool
-	Preemptable bool
+	Priority         int32
+	VolumeReady      bool
+	PendingPVCResync bool
+	Preemptable      bool
 	// BestEffort is true when the task has no ordinary resource requests or DRA claims.
 	// DRA-only Pods may have Kubernetes BestEffort QoS, but this field is false
 	// because they still need device allocation and gang checks.
@@ -332,6 +333,7 @@ func (ti *TaskInfo) Clone() *TaskInfo {
 		Resreq:                      ti.Resreq.Clone(),
 		InitResreq:                  ti.InitResreq.Clone(),
 		VolumeReady:                 ti.VolumeReady,
+		PendingPVCResync:            ti.PendingPVCResync,
 		Preemptable:                 ti.Preemptable,
 		BestEffort:                  ti.BestEffort,
 		HasRestartableInitContainer: ti.HasRestartableInitContainer,
