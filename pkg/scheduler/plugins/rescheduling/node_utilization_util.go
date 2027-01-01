@@ -168,7 +168,7 @@ func evict(pods []*v1.Pod, utilization *NodeUtilization, totalAllocatableResourc
 			return victims
 		}
 		for _, task := range tasks {
-			if task.Pod.Name == pod.Name {
+			if task.Pod.UID == pod.UID {
 				usedCPU := *resource.NewMilliQuantity(int64(task.Resreq.MilliCPU), resource.DecimalSI)
 				usedMem := *resource.NewQuantity(int64(task.Resreq.Memory), resource.BinarySI)
 				totalAllocatableResource[v1.ResourceCPU].Sub(usedCPU)
