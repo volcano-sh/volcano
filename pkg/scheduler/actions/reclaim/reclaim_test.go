@@ -83,7 +83,39 @@ func (p *deviceFitAfterReclaimPlugin) OnSessionOpen(ssn *framework.Session) {
 func (p *deviceFitAfterReclaimPlugin) OnSessionClose(ssn *framework.Session) {}
 
 func TestReclaim(t *testing.T) {
+	gpus := func(n string, others ...api.ScalarResource) v1.ResourceList {
+		return api.BuildResourceList("1", "1G", append(others, api.ScalarResource{Name: "nvidia.com/gpu", Value: n})...)
+	}
+	failedGPUNode := util.BuildNode("n1", gpus("8", api.ScalarResource{Name: "pods", Value: "10"}), nil)
+	failedGPUNode.Status.Allocatable = gpus("7", api.ScalarResource{Name: "pods", Value: "10"})
+	failedGPUPod := util.BuildPod("c1", "preemptee", "n1", v1.PodRunning, gpus("4"), "pg1", nil, nil)
+	failedGPUPod.Status.ContainerStatuses = []v1.ContainerStatus{{AllocatedResourcesStatus: []v1.ResourceStatus{
+		{Name: "nvidia.com/gpu", Resources: []v1.ResourceHealth{{Health: v1.ResourceHealthStatusUnhealthy}}},
+	}}}
+
 	tests := []uthelper.TestCommonStruct{
+		{
+			Name: "do not reclaim if a failed device keeps the node too small",
+			Plugins: map[string]framework.PluginBuilder{
+				conformance.PluginName: conformance.New,
+				gang.PluginName:        gang.New,
+				capacity.PluginName:    capacity.New,
+			},
+			PodGroups: []*schedulingv1beta1.PodGroup{
+				util.BuildPodGroupWithPrio("pg1", "c1", "q1", 0, nil, schedulingv1beta1.PodGroupRunning, "low-priority"),
+				util.BuildPodGroupWithPrio("pg2", "c1", "q2", 1, nil, schedulingv1beta1.PodGroupInqueue, "high-priority"),
+			},
+			Pods: []*v1.Pod{
+				failedGPUPod,
+				util.BuildPod("c1", "preemptor", "", v1.PodPending, gpus("8"), "pg2", nil, nil),
+			},
+			Nodes: []*v1.Node{failedGPUNode},
+			Queues: []*schedulingv1beta1.Queue{
+				util.BuildQueueWithResourcesQuantity("q1", gpus("1"), nil),
+				util.BuildQueueWithResourcesQuantity("q2", gpus("8"), nil),
+			},
+			ExpectEvictNum: 0,
+		},
 		{
 			Name: "Two Queue with one Queue overusing resource, should reclaim",
 			Plugins: map[string]framework.PluginBuilder{

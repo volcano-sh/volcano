@@ -436,9 +436,30 @@ func (ni *NodeInfo) setNode(node *v1.Node) {
 		case Pipelined:
 			ni.Pipelined.Add(ti.Resreq)
 		default:
+			ni.addFailedDevices(ti.Pod, 1000)
 			ni.allocateIdleResource(ti)
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
+		}
+	}
+}
+
+// addFailedDevices adds unhealthy devices held by a running pod back to Allocatable and Idle
+// so they are not subtracted twice after kubelet lowers node allocatable.
+func (ni *NodeInfo) addFailedDevices(pod *v1.Pod, quantity float64) {
+	for _, container := range pod.Status.ContainerStatuses {
+		for _, resource := range container.AllocatedResourcesStatus {
+			for _, device := range resource.Resources {
+				if device.Health != v1.ResourceHealthStatusUnhealthy {
+					continue
+				}
+				// Pod status updates before Node status, so keep Allocatable between node allocatable and capacity.
+				allocatable := ni.Allocatable.Get(resource.Name) + quantity
+				if allocatable >= ni.GetNodeAllocatable().Get(resource.Name) && allocatable <= ni.Capacity.Get(resource.Name) {
+					ni.Allocatable.AddScalar(resource.Name, quantity)
+					ni.Idle.AddScalar(resource.Name, quantity)
+				}
+			}
 		}
 	}
 }
@@ -491,6 +512,7 @@ func (ni *NodeInfo) AddTask(task *TaskInfo) error {
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
 		default:
+			ni.addFailedDevices(ti.Pod, 1000)
 			ni.allocateIdleResource(ti)
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
@@ -525,6 +547,7 @@ func (ni *NodeInfo) RemoveTask(ti *TaskInfo) {
 		case Pipelined:
 			ni.Pipelined.Sub(task.Resreq)
 		default:
+			ni.addFailedDevices(task.Pod, -1000)
 			ni.Idle.Add(task.Resreq)
 			ni.Used.Sub(task.Resreq)
 			ni.subResource(ti.Pod)
