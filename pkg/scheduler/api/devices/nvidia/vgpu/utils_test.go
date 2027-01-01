@@ -539,3 +539,57 @@ func TestDecodeContainerDevicesRejectsInvalidUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeNodeDevices_Validation(t *testing.T) {
+	tests := []struct {
+		name     string
+		str      string
+		wantNil  bool
+		wantMode string
+	}{
+		{
+			name:     "valid hamicore device",
+			str:      "GPU-0,10,8192,NVIDIA-A100,true,hami-core:",
+			wantNil:  false,
+			wantMode: vGPUControllerHAMICore,
+		},
+		{
+			name:    "negative count rejected",
+			str:     "GPU-0,-1,8192,NVIDIA-A100,true,hami-core:",
+			wantNil: true,
+		},
+		{
+			name:    "negative memory rejected",
+			str:     "GPU-0,10,-8192,NVIDIA-A100,true,hami-core:",
+			wantNil: true,
+		},
+		{
+			name:    "non-numeric count rejected",
+			str:     "GPU-0,abc,8192,NVIDIA-A100,true,hami-core:",
+			wantNil: true,
+		},
+		{
+			name:    "invalid health boolean rejected",
+			str:     "GPU-0,10,8192,NVIDIA-A100,notabool,hami-core:",
+			wantNil: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, mode := decodeNodeDevices("node-1", tt.str)
+			if tt.wantNil {
+				if got != nil || mode != "" {
+					t.Fatalf("decodeNodeDevices(%q) = (%+v, %q), want (nil, \"\")", tt.str, got, mode)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("decodeNodeDevices(%q) = nil, want non-nil", tt.str)
+			}
+			if mode != tt.wantMode {
+				t.Errorf("mode = %q, want %q", mode, tt.wantMode)
+			}
+		})
+	}
+}
