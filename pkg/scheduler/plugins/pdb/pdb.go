@@ -89,6 +89,7 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 
+			var matchedPDBs []int
 			for i, pdb := range pdbs {
 				if pdb.Namespace != pod.Namespace {
 					continue
@@ -107,16 +108,17 @@ func (pp *pdbPlugin) OnSessionOpen(ssn *framework.Session) {
 				if _, exist := pdb.Status.DisruptedPods[pod.Name]; exist {
 					continue
 				}
-				// Only decrement the matched pdb when it's not in its <DisruptedPods>;
-				// otherwise we may over-decrement the budget number.
-				pdbsAllowed[i]--
-
-				if pdbsAllowed[i] < 0 {
+				if pdbsAllowed[i] <= 0 {
 					pdbForPodIsViolated = true
+					break
 				}
+				matchedPDBs = append(matchedPDBs, i)
 			}
 
 			if !pdbForPodIsViolated {
+				for _, i := range matchedPDBs {
+					pdbsAllowed[i]--
+				}
 				victims = append(victims, task)
 			} else {
 				klog.V(4).Infof("The pod <%s> of task <%s> violates the pdb constraint, so filter it from the victim list", task.Name, task.Pod.Name)

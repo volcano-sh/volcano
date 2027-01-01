@@ -34,9 +34,10 @@ import (
 const LabelName = "volcano.sh/job-name"
 
 func TestPreemptableAndReclaimableFn(t *testing.T) {
-	// 1. init task1 and task2
+	// 1. init task1, task2 and taskAB
 	task1 := api.NewTaskInfo(makePod("test-pod1", map[string]string{LabelName: "job-1"}))
 	task2 := api.NewTaskInfo(makePod("test-pod2", map[string]string{LabelName: "job-1"}))
+	taskAB := api.NewTaskInfo(makePod("test-pod-ab", map[string]string{LabelName: "job-1", "pdb-b": "true"}))
 	// 2. init tests
 	// (a. test without pdb
 	// (b. test with pdb, but no tasks can be evicted
@@ -81,6 +82,29 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 			},
 		},
 		preemptees:       []*api.TaskInfo{task1, task2},
+		expectVictims:    []*api.TaskInfo{task1},
+		expectVictimsMap: map[*api.TaskInfo]bool{task1: true},
+	}, {
+		name: "test with overlapping pdbs(rejected pod does not leak earlier pdb budget)",
+		pdbs: []*pdbPolicy.PodDisruptionBudget{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pdb-a",
+					Namespace: "default",
+				},
+				Spec:   pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelName: "job-1"}}},
+				Status: pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pdb-b",
+					Namespace: "default",
+				},
+				Spec:   pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"pdb-b": "true"}}},
+				Status: pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+			},
+		},
+		preemptees:       []*api.TaskInfo{taskAB, task1},
 		expectVictims:    []*api.TaskInfo{task1},
 		expectVictimsMap: map[*api.TaskInfo]bool{task1: true},
 	},
