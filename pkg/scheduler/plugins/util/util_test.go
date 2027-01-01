@@ -118,6 +118,40 @@ func TestGetInqueueResource(t *testing.T) {
 				ScalarResources: map[v1.ResourceName]float64{v1.ResourcePods: 6},
 			},
 		},
+		{
+			// ephemeral-storage is kept in ScalarResources in milli-units by NewResource,
+			// so it must be reserved like the other scalars.
+			name: "nothing allocated yet: ephemeral-storage reserved",
+			minRes: v1.ResourceList{
+				v1.ResourceCPU:              resource.MustParse("1"),
+				v1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+				gpuResource:                 resource.MustParse("1"),
+			},
+			allocated: api.EmptyResource(),
+			expected: &api.Resource{
+				MilliCPU: 1000,
+				ScalarResources: map[v1.ResourceName]float64{
+					v1.ResourceEphemeralStorage: 10 * 1024 * 1024 * 1024 * 1000,
+					gpuResource:                 1000,
+				},
+			},
+		},
+		{
+			name: "partial ephemeral-storage allocation: remainder reserved",
+			minRes: v1.ResourceList{
+				v1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+			},
+			allocated: &api.Resource{
+				ScalarResources: map[v1.ResourceName]float64{
+					v1.ResourceEphemeralStorage: 4 * 1024 * 1024 * 1024 * 1000,
+				},
+			},
+			expected: &api.Resource{
+				ScalarResources: map[v1.ResourceName]float64{
+					v1.ResourceEphemeralStorage: 6 * 1024 * 1024 * 1024 * 1000,
+				},
+			},
+		},
 	}
 
 	for _, test := range tests {
