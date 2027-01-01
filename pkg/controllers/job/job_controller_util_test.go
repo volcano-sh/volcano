@@ -25,11 +25,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	busv1alpha1 "volcano.sh/apis/pkg/apis/bus/v1alpha1"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	"volcano.sh/volcano/pkg/controllers/apis"
+	"volcano.sh/volcano/pkg/features"
 )
 
 func TestMakePodName(t *testing.T) {
@@ -1466,4 +1469,35 @@ func TestCalcPGMinResources(t *testing.T) {
 		}
 
 	}
+
+	t.Run("PriorityClass feature gate disabled with task priorityClassName", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PriorityClass, false)
+		jcNoPC := newFakeController()
+		if jcNoPC.pcLister != nil {
+			t.Fatalf("expected pcLister to be nil when PriorityClass feature gate is disabled")
+		}
+
+		masterWithPC := *master.DeepCopy()
+		masterWithPC.Template.Spec.PriorityClassName = "high-priority"
+		masterWithPC.MinAvailable = &oneMinAvailable
+		workerWithPC := *worker.DeepCopy()
+		workerWithPC.Template.Spec.PriorityClassName = "low-priority"
+		workerWithPC.MinAvailable = &oneMinAvailable
+
+		jobWithPC := &v1alpha1.Job{
+			Spec: v1alpha1.JobSpec{
+				MinAvailable: 2,
+				Tasks:        []v1alpha1.TaskSpec{masterWithPC, workerWithPC},
+			},
+		}
+
+		expect := v1.ResourceList{
+			v1.ResourceCPU: *resource.NewMilliQuantity(150, resource.DecimalSI), "requests.cpu": *resource.NewMilliQuantity(150, resource.DecimalSI),
+			"pods": *resource.NewQuantity(2, resource.DecimalSI), "count/pods": *resource.NewQuantity(2, resource.DecimalSI),
+		}
+		gotMin := jcNoPC.calcPGMinResources(jobWithPC)
+		if !reflect.DeepEqual(gotMin, &expect) {
+			t.Fatalf("expected %v got %v", expect, gotMin)
+		}
+	})
 }
