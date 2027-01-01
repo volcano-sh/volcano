@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	vcfake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
 )
 
 // TestPodEventsTriggerNodeMetricsUpdate tests that pod events trigger node metrics update
@@ -205,4 +206,55 @@ func TestNodeAdditionAndDeletion(t *testing.T) {
 	VerifyAssignment(t, controller, "agent-scheduler", []string{})
 	VerifyAssignmentUpdate(t, controller, "agent-scheduler", []string{}, []string{"initial-node"})
 	VerifyAssignment(t, controller, "volcano-scheduler", []string{"new-node"})
+}
+
+func hasNodeShardStatusUpdateAction(fakeClient *vcfake.Clientset) bool {
+	for _, action := range fakeClient.Actions() {
+		if action.GetVerb() == "update" &&
+			action.GetResource().Resource == "nodeshards" &&
+			action.GetSubresource() == "status" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestNodeShardStatusSubresourceUpdates verifies that createShard and applyAssignment
+// persist NodeShard status changes via the /status subresource.
+func TestNodeShardStatusSubresourceUpdates(t *testing.T) {
+	opt := &TestControllerOption{
+		InitialObjects: []runtime.Object{
+			CreateTestNode("status-node-1", "8", false, nil),
+		},
+		SchedulerConfigs: getDefaultTestSchedulerConfigs(),
+		ShardSyncPeriod:  2 * time.Second,
+	}
+
+	testCtrl := newTestShardingController(t, opt)
+	defer closeTestShardingController(testCtrl)
+
+	controller := testCtrl.Controller
+	fakeVCClient := controller.vcClient.(*vcfake.Clientset)
+
+	// Initial sync creates shards and must call UpdateStatus.
+	assert.True(t, hasNodeShardStatusUpdateAction(fakeVCClient),
+		"createShard should update NodeShard via the status subresource")
+
+	createdShard, err := controller.vcClient.ShardV1alpha1().NodeShards().Get(context.TODO(), "volcano-scheduler", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.False(t, createdShard.Status.LastUpdateTime.IsZero(), "LastUpdateTime should be set on create")
+
+	// Clear recorded actions and trigger an assignment update.
+	fakeVCClient.ClearActions()
+
+	newNode := CreateTestNode("status-node-2", "8", false, nil)
+	_, err = controller.kubeClient.CoreV1().Nodes().Create(context.TODO(), newNode, metav1.CreateOptions{})
+	assert.NoError(t, err)
+	time.Sleep(300 * time.Millisecond)
+
+	controller.addNodeEvent(newNode)
+	ForceSyncShards(t, controller, 2*time.Second)
+
+	assert.True(t, hasNodeShardStatusUpdateAction(fakeVCClient),
+		"applyAssignment should update NodeShard via the status subresource")
 }
