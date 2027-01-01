@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -418,4 +419,119 @@ type fakeQueue struct {
 func (f *fakeQueue) AddAfter(key string, delay time.Duration) {
 	f.delay = delay
 	f.key = key
+}
+
+func TestProcessFinishedJobs(t *testing.T) {
+	tests := []struct {
+		name                    string
+		failedJobsHistoryLimit  *int32
+		jobs                    []jobSpec
+		expectUpdateStatus      bool
+		expectInActiveNum       int
+		expectDeleteJobNum      int
+		expectLastSuccessTimeIs bool
+	}{
+		{
+			name:                   "aborted job in active is removed",
+			failedJobsHistoryLimit: ptr.To[int32](1),
+			jobs: []jobSpec{
+				{
+					status:      batchv1.Aborted,
+					time:        fiveMinutesAfterTen(),
+					active:      true,
+					processTime: time.Minute,
+				},
+			},
+			expectUpdateStatus:      true,
+			expectInActiveNum:       0,
+			expectDeleteJobNum:      0,
+			expectLastSuccessTimeIs: false,
+		},
+		{
+			name:                   "aborted job, failedJobsHistoryLimit is 0",
+			failedJobsHistoryLimit: ptr.To[int32](0),
+			jobs: []jobSpec{
+				{
+					status:      batchv1.Aborted,
+					time:        fiveMinutesAfterTen(),
+					active:      false,
+					processTime: time.Minute,
+				},
+			},
+			expectUpdateStatus:      true,
+			expectInActiveNum:       0,
+			expectDeleteJobNum:      1,
+			expectLastSuccessTimeIs: false,
+		},
+		{
+			name:                   "aborted and failed jobs share failedJobsHistoryLimit",
+			failedJobsHistoryLimit: ptr.To[int32](1),
+			jobs: []jobSpec{
+				{
+					status:      batchv1.Aborted,
+					time:        fiveMinutesAfterTen(),
+					active:      false,
+					processTime: time.Minute,
+				},
+				{
+					status:      batchv1.Failed,
+					time:        fiveMinutesAfterTen().Add(time.Minute),
+					active:      false,
+					processTime: time.Minute,
+				},
+			},
+			expectUpdateStatus:      true,
+			expectInActiveNum:       0,
+			expectDeleteJobNum:      1,
+			expectLastSuccessTimeIs: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _ := setupTestController()
+			jobClient := controller.jobClient.(*fakeJobClient)
+			cronJob := &batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-cronjob",
+					Namespace: "default",
+					UID:       types.UID("test-cronjob-uid"),
+				},
+				Spec: batchv1.CronJobSpec{
+					FailedJobsHistoryLimit: tt.failedJobsHistoryLimit,
+					JobTemplate: batchv1.JobTemplateSpec{
+						Spec: batchv1.JobSpec{},
+					},
+				},
+			}
+
+			jobsByCronJob := make([]*batchv1.Job, 0, len(tt.jobs))
+			for _, js := range tt.jobs {
+				job := createTestJob(cronJob, js)
+				jobsByCronJob = append(jobsByCronJob, job)
+				if js.active {
+					cronJob.Status.Active = append(cronJob.Status.Active, corev1.ObjectReference{
+						Kind:      "Job",
+						Namespace: job.Namespace,
+						Name:      job.Name,
+						UID:       job.UID,
+					})
+				}
+			}
+
+			updateStatus := controller.processFinishedJobs(cronJob, jobsByCronJob)
+			if updateStatus != tt.expectUpdateStatus {
+				t.Errorf("expected updateStatus=%v, got %v", tt.expectUpdateStatus, updateStatus)
+			}
+			if len(cronJob.Status.Active) != tt.expectInActiveNum {
+				t.Errorf("expected %d active jobs, got %d", tt.expectInActiveNum, len(cronJob.Status.Active))
+			}
+			if len(jobClient.DeleteJobName) != tt.expectDeleteJobNum {
+				t.Errorf("expected %d deleted jobs, got %d", tt.expectDeleteJobNum, len(jobClient.DeleteJobName))
+			}
+			if (cronJob.Status.LastSuccessfulTime != nil) != tt.expectLastSuccessTimeIs {
+				t.Errorf("expected LastSuccessfulTime!=nil to be %v, got %v", tt.expectLastSuccessTimeIs, cronJob.Status.LastSuccessfulTime)
+			}
+		})
+	}
 }

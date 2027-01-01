@@ -207,8 +207,8 @@ func (cc *cronjobcontroller) processFinishedJobs(cronJob *batchv1.CronJob, jobsB
 					updateStatus = true
 				}
 				successfulJobs = append(successfulJobs, job)
-			case batchv1.Failed, batchv1.Terminated:
-				// A terminated job did not succeed, so it is pruned with the failed ones
+			case batchv1.Failed, batchv1.Terminated, batchv1.Aborted:
+				// Terminated and aborted jobs did not succeed, so they are pruned with the failed ones
 				failedJobs = append(failedJobs, job)
 			}
 		}
@@ -293,7 +293,7 @@ func (cc *cronjobcontroller) processCtlJobAndActiveJob(cronJob *batchv1.CronJob,
 	return updateStatus, nil
 }
 func isJobFinished(job *batchv1.Job) (bool, batchv1.JobPhase) {
-	if job.Status.State.Phase == batchv1.Completed || job.Status.State.Phase == batchv1.Failed || job.Status.State.Phase == batchv1.Terminated {
+	if job.Status.State.Phase == batchv1.Completed || job.Status.State.Phase == batchv1.Failed || job.Status.State.Phase == batchv1.Terminated || job.Status.State.Phase == batchv1.Aborted {
 		return true, job.Status.State.Phase
 	}
 	return false, ""
