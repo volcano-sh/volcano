@@ -21,6 +21,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/kubernetes/pkg/apis/scheduling"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/conf"
@@ -41,6 +42,12 @@ func TestConformancePlugin(t *testing.T) {
 				"test-node", v1.PodRunning, api.BuildResourceList("1", "1Gi"), "pg1", make(map[string]string), make(map[string]string)),
 		)
 	)
+	criticalTask := func(name, priorityClass string) *api.TaskInfo {
+		pod := util.BuildPod("test-namespace", name, "test-node", v1.PodRunning,
+			api.BuildResourceList("1", "1Gi"), "pg1", nil, nil)
+		pod.Spec.PriorityClassName = priorityClass
+		return api.NewTaskInfo(pod)
+	}
 	tests := []struct {
 		uthelper.TestCommonStruct
 		preemptees    []*api.TaskInfo
@@ -48,10 +55,22 @@ func TestConformancePlugin(t *testing.T) {
 	}{
 		{
 			TestCommonStruct: uthelper.TestCommonStruct{
-				Name:    "conformance plugin",
+				Name:    "protect kube-system pods",
 				Plugins: map[string]framework.PluginBuilder{PluginName: New},
 			},
 			preemptees:    []*api.TaskInfo{task1, task2},
+			expectVictims: []*api.TaskInfo{task2},
+		},
+		{
+			TestCommonStruct: uthelper.TestCommonStruct{
+				Name:    "protect critical priority classes outside kube-system",
+				Plugins: map[string]framework.PluginBuilder{PluginName: New},
+			},
+			preemptees: []*api.TaskInfo{
+				criticalTask("cluster-critical", scheduling.SystemClusterCritical),
+				task2,
+				criticalTask("node-critical", scheduling.SystemNodeCritical),
+			},
 			expectVictims: []*api.TaskInfo{task2},
 		},
 	}
@@ -64,6 +83,7 @@ func TestConformancePlugin(t *testing.T) {
 					{
 						Name:               PluginName,
 						EnabledPreemptable: &trueValue,
+						EnabledReclaimable: &trueValue,
 					},
 				},
 			},
@@ -71,11 +91,16 @@ func TestConformancePlugin(t *testing.T) {
 		t.Run(test.Name, func(t *testing.T) {
 			ssn := test.RegisterSession(tiers, nil)
 			defer test.Close()
-			victims := ssn.Preemptable(&api.TaskInfo{}, test.preemptees)
-			if !equality.Semantic.DeepEqual(victims, test.expectVictims) {
-				t.Errorf("case: %s error,  expect %v, but get %v", test.Name, test.expectVictims, victims)
+			checkVictims := func(action string, victims []*api.TaskInfo) {
+				t.Helper()
+				if !equality.Semantic.DeepEqual(victims, test.expectVictims) {
+					t.Errorf("%s: expected victims %v, got %v", action, test.expectVictims, victims)
+				}
 			}
+			checkVictims("preempt", ssn.Preemptable(&api.TaskInfo{}, test.preemptees))
+			checkVictims("reclaim", ssn.Reclaimable(&api.TaskInfo{}, test.preemptees))
+			checkVictims("gangpreempt", ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangPreempt}, test.preemptees))
+			checkVictims("gangreclaim", ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangReclaim}, test.preemptees))
 		})
-
 	}
 }
