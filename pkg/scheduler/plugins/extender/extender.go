@@ -333,7 +333,7 @@ func (ep *extenderPlugin) OnSessionOpen(ssn *framework.Session) {
 			if err != nil {
 				klog.Warningf("JobReady failed with error %v", err)
 
-				return !ep.config.ignorable
+				return ep.config.ignorable
 			}
 
 			return resp.Status
