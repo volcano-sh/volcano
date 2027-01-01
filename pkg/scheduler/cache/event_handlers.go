@@ -291,6 +291,14 @@ func (sc *SchedulerCache) addPod(pod *v1.Pod) error {
 		// fall through to the drop path below.
 		if isPendingPVCError(err) {
 			klog.V(4).Infof("PVC for pod <%s/%s> not yet in informer cache, add task and retry: %v", pod.Namespace, pod.Name, err)
+			// Gate only unscheduled tasks out of Snapshot until syncTask
+			// rebuilds a complete TaskInfo with CSI attach limits and DRA info.
+			// Already-bound pods are added to sc.Nodes in addTask, so omitting
+			// them from snapshot.Jobs would create a split-brain view between
+			// snapshot.Nodes and snapshot.Jobs.
+			if len(pi.NodeName) == 0 {
+				pi.PendingPVCResync = true
+			}
 			if addErr := sc.addTask(pi); addErr != nil {
 				return addErr
 			}

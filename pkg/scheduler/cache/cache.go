@@ -1534,6 +1534,27 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 
 	cloneJob := func(value *schedulingapi.JobInfo) {
 		defer wg.Done()
+
+		var hasPendingPVCResync, hasBoundTask bool
+		for _, task := range value.Tasks {
+			if task.PendingPVCResync {
+				hasPendingPVCResync = true
+			}
+			if len(task.NodeName) != 0 && !isTerminated(task.Status) {
+				hasBoundTask = true
+			}
+		}
+		// Defer exposing a Pending job to enqueue while any of its tasks is
+		// awaiting PVC resync, so enqueue does not evaluate quota/DRA checks
+		// against an incomplete task set. Keep jobs with bound tasks or
+		// already Inqueue/Running jobs in snapshot.Jobs so node accounting
+		// stays consistent and ready sibling pods can still schedule.
+		if hasPendingPVCResync && value.IsPending() && !hasBoundTask {
+			klog.V(4).Infof("Skip pending job <%s/%s> in snapshot while awaiting PVC resync",
+				value.Namespace, value.Name)
+			return
+		}
+
 		if value.PodGroup != nil {
 			value.Priority = sc.defaultPriority
 
@@ -1547,6 +1568,13 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 		}
 
 		clonedJob := value.Clone()
+		if hasPendingPVCResync {
+			for _, task := range value.Tasks {
+				if task.PendingPVCResync {
+					clonedJob.DeleteTaskInfo(task)
+				}
+			}
+		}
 
 		cloneJobLock.Lock()
 		snapshot.Jobs[value.UID] = clonedJob

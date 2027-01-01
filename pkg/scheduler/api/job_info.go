@@ -160,6 +160,11 @@ type TaskInfo struct {
 	BestEffort                  bool
 	HasRestartableInitContainer bool
 	SchGated                    bool
+	// PendingPVCResync indicates that the unscheduled task was cached before its
+	// referenced PVC arrived in the PVC informer, so CSI attach-limit counts and
+	// subsequent DRA resource info have not been populated yet. Snapshot omits
+	// such tasks until syncTask rebuilds a complete TaskInfo.
+	PendingPVCResync bool
 
 	// RevocableZone supports setting volcano.sh/revocable-zone annotation or label for pod/podgroup
 	// we only support empty value or * value for this version and we will support specify revocable zone name for future releases
@@ -338,6 +343,7 @@ func (ti *TaskInfo) Clone() *TaskInfo {
 		RevocableZone:               ti.RevocableZone,
 		NumaInfo:                    ti.NumaInfo.Clone(),
 		SchGated:                    ti.SchGated,
+		PendingPVCResync:            ti.PendingPVCResync,
 		TransactionContext: TransactionContext{
 			NodeName:           ti.NodeName,
 			Status:             ti.Status,
