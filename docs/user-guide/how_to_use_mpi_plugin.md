@@ -17,6 +17,7 @@ The MPI plugin will do three things:
 ### Key Points
 
 * If `master` or `worker` is configured, please ensure that the tasks corresponding to their values exist, and the roles of these tasks correspond to the meaning of the parameters
+* If both `worker` and `workers` are configured, `workers` takes precedence. `workers` accepts a comma separated list of task names
 * If `port` is configured, make the port value of `sshd` the same as the value of the parameter.
 * If the `gang` plugin is enabled, then make sure that the value of `minAvailable` is **equal** to the number of `replicas of the worker`.
 
@@ -26,7 +27,8 @@ The MPI plugin will do three things:
 | ---- | ------ | ------ | ------------- | -------- | ---------------------------------- | ------------------ |
 | 1    | master | string | master        | No       | Name of MPI master                 | --master=mpimaster |
 | 2    | worker | string | worker        | No       | Name of MPI worker                 | --worker=mpiworker |
-| 3    | port   | string | 22            | No       | The port to open for the container | --port=5000        |
+| 3    | workers | string |              | No       | Comma separated list of MPI worker task names; takes precedence over worker when set | --workers=mpiworker1,mpiworker2 |
+| 4    | port   | int    | 22            | No       | The port to open for the container | --port=5000        |
 
 ## Examples
 
