@@ -322,7 +322,7 @@ func (sc *ShardingController) refreshNodeMetrics() {
 			newMetrics, err := sc.calculateNodeUtilization(node.Name)
 			if err != nil {
 				klog.Warningf("Failed to refresh metrics for node %s: %v", node.Name, err)
-				return
+				continue
 			}
 			sc.updateNodeUtilization(node.Name, newMetrics)
 		}
