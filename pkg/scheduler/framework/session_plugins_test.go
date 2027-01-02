@@ -769,3 +769,82 @@ func TestQueueNodeFilterEnablement(t *testing.T) {
 		})
 	}
 }
+
+func TestVictimFilterEmptyIntersectionBlocksTier(t *testing.T) {
+	const permit = 1 // non-abstain, same value as plugins/util.Permit
+
+	// protectedByFirst is excluded by the second plugin, protectedBySecond is
+	// excluded by the first, so after both have run no candidate is evictable.
+	protectedByFirst := &api.TaskInfo{UID: "protected-by-first"}
+	protectedBySecond := &api.TaskInfo{UID: "protected-by-second"}
+	candidates := []*api.TaskInfo{protectedByFirst, protectedBySecond}
+	enabled := true
+
+	tiers := []conf.Tier{
+		{
+			Plugins: []conf.PluginOption{
+				{Name: "first", EnabledPreemptable: &enabled, EnabledReclaimable: &enabled},
+				{Name: "second", EnabledPreemptable: &enabled, EnabledReclaimable: &enabled},
+				{Name: "last", EnabledPreemptable: &enabled, EnabledReclaimable: &enabled},
+			},
+		},
+	}
+
+	// first and second permit disjoint sets; last would permit everything.
+	first := func(_ *api.TaskInfo, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		return []*api.TaskInfo{protectedBySecond}, permit
+	}
+	second := func(_ *api.TaskInfo, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		return []*api.TaskInfo{protectedByFirst}, permit
+	}
+	last := func(_ *api.TaskInfo, _ []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		return candidates, permit
+	}
+
+	tests := []struct {
+		name string
+		run  func() []*api.TaskInfo
+	}{
+		{
+			name: "Preemptable",
+			run: func() []*api.TaskInfo {
+				ssn := &Session{Tiers: tiers, preemptableFns: map[string]api.EvictableFn{}}
+				ssn.AddPreemptableFn("first", first)
+				ssn.AddPreemptableFn("second", second)
+				ssn.AddPreemptableFn("last", last)
+				return ssn.Preemptable(&api.TaskInfo{UID: "preemptor"}, candidates)
+			},
+		},
+		{
+			name: "Reclaimable",
+			run: func() []*api.TaskInfo {
+				ssn := &Session{Tiers: tiers, reclaimableFns: map[string]api.EvictableFn{}}
+				ssn.AddReclaimableFn("first", first)
+				ssn.AddReclaimableFn("second", second)
+				ssn.AddReclaimableFn("last", last)
+				return ssn.Reclaimable(&api.TaskInfo{UID: "reclaimer"}, candidates)
+			},
+		},
+		{
+			name: "UnifiedEvictable",
+			run: func() []*api.TaskInfo {
+				ssn := &Session{Tiers: tiers, unifiedEvictableFns: map[string]api.UnifiedEvictableFn{}}
+				wrap := func(fn func(*api.TaskInfo, []*api.TaskInfo) ([]*api.TaskInfo, int)) api.UnifiedEvictableFn {
+					return func(_ *api.EvictionContext, c []*api.TaskInfo) ([]*api.TaskInfo, int) {
+						return fn(nil, c)
+					}
+				}
+				ssn.AddUnifiedEvictableFn("first", wrap(first))
+				ssn.AddUnifiedEvictableFn("second", wrap(second))
+				ssn.AddUnifiedEvictableFn("last", wrap(last))
+				return ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangPreempt}, candidates)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, tt.run())
+		})
+	}
+}
