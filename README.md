@@ -231,7 +231,7 @@ We hold community meetings for different timezones. See [Volcano Community Meeti
 
 Resources:
 - [Meeting notes, agenda, and the meeting link](https://docs.google.com/document/d/1YLbF8zjZBiR9PbXQPB22iuc_L0Oui5A1lddVfRnZrqs/edit)
-- [Meeting Calendar](https://calendar.google.com/calendar/b/1/embed?src=volcano.sh.bot@gmail.com) | [Subscribe](https://calendar.google.com/calendar/b/1?cid=dm9sY2Fuby5zaC5ib3RAZ21haWwuY29t)
+- [Meeting Calendar](https://zoom-lfx.platform.linuxfoundation.org/meetings/volcano) | [Subscribe (iCal)](https://webcal.prod.itx.linuxfoundation.org/lfx/a092M00001IkOXpQAN)
 
 ## Contact
 
