@@ -25,6 +25,7 @@ package framework
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"k8s.io/klog/v2"
 
@@ -164,6 +165,24 @@ func (s *Statement) unevict(reclaimee *api.TaskInfo, previous ...api.TaskStatus)
 	}
 
 	return nil
+}
+
+// UnEvict reverts an eviction that this statement recorded for the task and
+// restores the task in the session. It returns an error if the statement has
+// no eviction for the task.
+func (s *Statement) UnEvict(reclaimee *api.TaskInfo) error {
+	for i := len(s.operations) - 1; i >= 0; i-- {
+		op := s.operations[i]
+		if op.name != Evict || op.task.UID != reclaimee.UID {
+			continue
+		}
+		if err := s.unevict(op.task, op.previousStatus); err != nil {
+			return err
+		}
+		s.operations = slices.Delete(s.operations, i, i+1)
+		return nil
+	}
+	return fmt.Errorf("no eviction of task <%s/%s> in statement", reclaimee.Namespace, reclaimee.Name)
 }
 
 // Pipeline the task for the node
