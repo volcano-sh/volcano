@@ -1049,7 +1049,10 @@ func (cc *jobcontroller) initJobStatus(job *batch.Job) (*batch.Job, error) {
 		return nil, err
 	}
 
-	return newJob, nil
+	// Keep the cached object isolated from plugin mutations. If a plugin fails
+	// after creating some resources, its ControlledResources entries must not
+	// leak into the cached Job and suppress a retry of those resources.
+	return newJob.DeepCopy(), nil
 }
 
 func (cc *jobcontroller) recordPodGroupEvent(job *batch.Job, podGroup *scheduling.PodGroup) {
