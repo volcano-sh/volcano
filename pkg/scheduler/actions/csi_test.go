@@ -29,10 +29,12 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/actions/gangpreempt"
 	"volcano.sh/volcano/pkg/scheduler/actions/gangreclaim"
 	"volcano.sh/volcano/pkg/scheduler/actions/preempt"
+	"volcano.sh/volcano/pkg/scheduler/actions/reclaim"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
+	policyutil "volcano.sh/volcano/pkg/scheduler/plugins/util"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -123,6 +125,83 @@ func TestCSIPVCOnlyVictimNomination(t *testing.T) {
 	require.True(t, target.EvictionOccurred)
 	_, _, nomination := f.ssn.Jobs[target.Job].TaskSchedulingReason(target.UID)
 	require.Equal(t, "n1", nomination)
+}
+
+func TestCSIVictimPolicy(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: reclaim.New().Name(), pods: []*v1.Pod{
+		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, "1"),
+	}})
+	f.run(reclaim.New())
+	require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must still participate in victim eligibility")
+	victims := 0
+	for _, name := range []string{"low-1", "low-2"} {
+		if f.task(name).Status == api.Releasing {
+			victims++
+		}
+	}
+	require.Equal(t, 1, victims)
+	for _, job := range f.ssn.Jobs {
+		for _, task := range job.Tasks {
+			require.NotContains(t, task.Resreq.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver), "policy accounting must not reintroduce per-pod placement scalars")
+		}
+	}
+	require.NotContains(t, f.ssn.Nodes["n1"].Allocatable.ScalarResources, v1.ResourceName("attachable-volumes-csi-"+csiTestDriver))
+}
+
+func TestCSIDRFVictimPolicy(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: "preempt", useDRF: true, pods: []*v1.Pod{
+		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"), csiPod("high", "c", false, "3"),
+	}})
+	f.run(preempt.New())
+	require.Equal(t, api.Pipelined, f.task("high").Status, "CSI usage must participate in DRF victim eligibility")
+	victims := 0
+	for _, name := range []string{"low-1", "low-2"} {
+		if f.task(name).Status == api.Releasing {
+			victims++
+		}
+	}
+	require.Equal(t, 1, victims)
+}
+
+func TestCSISharedVolumeIsNotQueueOveruse(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), action: "reclaim", pods: []*v1.Pod{
+		csiPod("low-1", "a", true, "1"), csiPod("low-2", "a", true, "1"), csiPod("high", "b", false, "1"),
+	}})
+	victims := f.ssn.Reclaimable(f.task("high"), []*api.TaskInfo{f.task("low-1"), f.task("low-2")})
+	require.Empty(t, victims, "two holders of one volume must not make the queue exceed its one-slot share")
+	f.run(allocate.New())
+	require.Equal(t, api.Binding, f.task("high").Status)
+	require.Equal(t, api.Running, f.task("low-1").Status)
+	require.Equal(t, api.Running, f.task("low-2").Status)
+}
+
+func TestCSIPolicySnapshotDeduplicatesPodVolumes(t *testing.T) {
+	pod := csiPod("low", "a", true, "1")
+	duplicate := pod.Spec.Volumes[0].DeepCopy()
+	duplicate.Name = "second-mount"
+	pod.Spec.Volumes = append(pod.Spec.Volumes, *duplicate)
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), pods: []*v1.Pod{pod}})
+	p := policyutil.NewCSIPolicy(f.ssn)
+	rn := v1.ResourceName("attachable-volumes-csi-" + csiTestDriver)
+	require.Equal(t, float64(2), p.Total.Get(rn))
+	require.Equal(t, float64(1), p.Demand(f.task("low")).Get(rn))
+	require.Equal(t, float64(1), p.Add(f.task("low"), "q", "n1").Get(rn))
+}
+
+func TestCSIPolicyUsesVolumeHandles(t *testing.T) {
+	f := newCSIFixture(t, csiSetup{count: ptr.To(int32(2)), pods: []*v1.Pod{
+		csiPod("low-1", "a", true, "1"), csiPod("low-2", "b", true, "1"),
+	}, configure: func(t *testing.T, sc *cache.SchedulerCache) {
+		pv, err := sc.Client().CoreV1().PersistentVolumes().Get(t.Context(), "pv-b", metav1.GetOptions{})
+		require.NoError(t, err)
+		pv.Spec.CSI.VolumeHandle = "a"
+		_, err = sc.Client().CoreV1().PersistentVolumes().Update(t.Context(), pv, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}})
+	p := policyutil.NewCSIPolicy(f.ssn)
+	rn := v1.ResourceName("attachable-volumes-csi-" + csiTestDriver)
+	require.Equal(t, float64(1), p.Add(f.task("low-1"), "q", "n1").Get(rn))
+	require.Zero(t, p.Add(f.task("low-2"), "q", "n1").Get(rn), "PVC names must not double-charge the same driver and handle")
 }
 
 func TestCSIGangPlacementAcrossNodes(t *testing.T) {
