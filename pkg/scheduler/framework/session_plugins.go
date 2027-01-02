@@ -271,9 +271,10 @@ func (ssn *Session) Reclaimable(reclaimer *api.TaskInfo, reclaimees []*api.TaskI
 				victims = intersection
 			}
 			// No candidate is evictable by every plugin that has run in this
-			// tier, so the tier permits nothing. Stop here, like the empty
+			// tier, so this tier permits nothing. Stop here, like the empty
 			// candidates case above, otherwise the next plugin in the tier
 			// re-initializes victims and re-permits what was already excluded.
+			// victims is left nil, so the next tier still decides.
 			if len(victims) == 0 {
 				victims = nil
 				break
@@ -329,9 +330,10 @@ func (ssn *Session) Preemptable(preemptor *api.TaskInfo, preemptees []*api.TaskI
 				victims = intersection
 			}
 			// No candidate is evictable by every plugin that has run in this
-			// tier, so the tier permits nothing. Stop here, like the empty
+			// tier, so this tier permits nothing. Stop here, like the empty
 			// candidates case above, otherwise the next plugin in the tier
 			// re-initializes victims and re-permits what was already excluded.
+			// victims is left nil, so the next tier still decides.
 			if len(victims) == 0 {
 				victims = nil
 				break
@@ -379,9 +381,10 @@ func (ssn *Session) UnifiedEvictable(ctx *api.EvictionContext, candidates []*api
 				victims = intersection
 			}
 			// No candidate is evictable by every plugin that has run in this
-			// tier, so the tier permits nothing. Stop here, like the empty
+			// tier, so this tier permits nothing. Stop here, like the empty
 			// result case above, otherwise the next plugin in the tier
 			// re-initializes victims and re-permits what was already excluded.
+			// victims is left nil, so the next tier still decides.
 			if len(victims) == 0 {
 				victims = nil
 				break
