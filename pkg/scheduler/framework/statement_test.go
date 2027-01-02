@@ -600,3 +600,45 @@ func TestEvictionDiscardRestoresOriginalStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestStatementUnEvict(t *testing.T) {
+	ssn, job, task, node := newTestSession(t)
+	if err := NewStatement(ssn).Allocate(task, node); err != nil {
+		t.Fatal(err)
+	}
+	job.UpdateTaskStatus(task, api.Running)
+	idle := node.FutureIdle().Clone()
+
+	var restored int
+	ssn.AddEventHandler(&EventHandler{
+		AllocateFunc: func(event *Event) {
+			if event.Restore && event.Task.UID == task.UID {
+				restored++
+			}
+		},
+	})
+
+	stmt := NewStatement(ssn)
+	stmt.Evict(task, "preempt")
+	if err := stmt.UnEvict(task); err != nil {
+		t.Fatalf("UnEvict() error = %v", err)
+	}
+	if task.Status != api.Running {
+		t.Fatalf("status = %v, want %v", task.Status, api.Running)
+	}
+	if job.Tasks[task.UID].Status != api.Running {
+		t.Fatal("UnEvict did not restore the live job index")
+	}
+	if !reflect.DeepEqual(idle, node.FutureIdle()) {
+		t.Fatal("UnEvict did not restore node resources")
+	}
+	if restored != 1 {
+		t.Fatalf("AllocateFunc with Restore called %d times, want 1", restored)
+	}
+	if stmt.HasEvictions() {
+		t.Fatal("UnEvict left the eviction in the statement")
+	}
+	if err := stmt.UnEvict(task); err == nil {
+		t.Fatal("UnEvict() should fail when the statement has no eviction for the task")
+	}
+}
