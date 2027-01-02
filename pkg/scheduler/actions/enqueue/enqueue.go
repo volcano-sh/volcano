@@ -85,6 +85,8 @@ func (enqueue *Action) Execute(ssn *framework.Session) {
 
 	klog.V(3).Infof("Try to enqueue PodGroup to %d Queues", len(jobsMap))
 
+	var enqueuedJobs []*api.JobInfo
+
 	for {
 		if queues.Empty() {
 			break
@@ -103,11 +105,14 @@ func (enqueue *Action) Execute(ssn *framework.Session) {
 			ssn.JobEnqueued(job)
 			job.PodGroup.Status.Phase = scheduling.PodGroupInqueue
 			ssn.Jobs[job.UID] = job
+			enqueuedJobs = append(enqueuedJobs, job)
 		}
 
 		// Added Queue back until no job in Queue.
 		queues.Push(queue)
 	}
+
+	ssn.FlushInqueuePodGroupsAsync(enqueuedJobs)
 }
 
 func (enqueue *Action) UnInitialize() {}

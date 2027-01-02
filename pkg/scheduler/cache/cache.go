@@ -1937,6 +1937,18 @@ func (sc *SchedulerCache) UpdateJobStatus(job *schedulingapi.JobInfo, updatePGSt
 	return job, nil
 }
 
+// UpdatePodGroupStatus updates only the PodGroup object in the apiserver without
+// mutating cache job state or recording scheduling status events.
+func (sc *SchedulerCache) UpdatePodGroupStatus(pg *schedulingapi.PodGroup) (*schedulingapi.PodGroup, error) {
+	if pg == nil {
+		return nil, fmt.Errorf("podgroup is nil")
+	}
+	if sc.StatusUpdater == nil {
+		return nil, fmt.Errorf("status updater is nil")
+	}
+	return sc.StatusUpdater.UpdatePodGroup(pg)
+}
+
 func (sc *SchedulerCache) updateJobAnnotations(job *schedulingapi.JobInfo) {
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
