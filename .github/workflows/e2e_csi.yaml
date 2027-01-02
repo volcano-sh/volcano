@@ -52,7 +52,7 @@ jobs:
       - name: Run E2E Tests
         run: |
           export ARTIFACTS_PATH=${{ github.workspace }}/e2e-csi-logs
-          make e2e-test-csi FORCE_REBUILD=false
+          FEATURE_GATES=UnschedulableJobCache=true make e2e-test-csi FORCE_REBUILD=false
 
       - name: Upload e2e csi logs
         if: '!success()'

@@ -17,16 +17,23 @@ limitations under the License.
 package drf
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	"volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/scheduler/actions/allocate"
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/proportion"
@@ -211,5 +218,132 @@ func TestHDRF(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHDRFCSISharedVolumePhysicalAccounting(t *testing.T) {
+	const (
+		ns     = "default"
+		driver = "test.csi.example.com"
+		csiRN  = v1.ResourceName("attachable-volumes-csi-" + driver)
+	)
+
+	sc := cache.NewCustomMockSchedulerCache("volcano", util.NewFakeBinder(8), util.NewFakeEvictor(8), &util.FakeStatusUpdater{}, nil, nil)
+	ctx := context.Background()
+	kc := sc.Client()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, err := kc.StorageV1().StorageClasses().Create(ctx, util.BuildStorageClass("csi-sc", driver, storagev1.VolumeBindingImmediate), metav1.CreateOptions{})
+	must(err)
+	node := util.BuildNode("n1", api.BuildResourceList("10", "10Gi", api.ScalarResource{Name: "pods", Value: "100"}), nil)
+	_, err = kc.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
+	must(err)
+	_, err = kc.StorageV1().CSINodes().Create(ctx, &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{
+			Name:        driver,
+			NodeID:      "n1",
+			Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(2))},
+		}}},
+	}, metav1.CreateOptions{})
+	must(err)
+
+	volCap := v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")}
+	for _, claim := range []string{"shared-a", "distinct-b"} {
+		pv := util.BuildPV("pv-"+claim, "csi-sc", volCap)
+		pv.Spec.CSI = &v1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: claim}
+		pv.Spec.ClaimRef = &v1.ObjectReference{Namespace: ns, Name: claim, UID: types.UID(claim)}
+		pv.Status.Phase = v1.VolumeBound
+		pvc := util.BuildPVC(ns, claim, volCap, "csi-sc")
+		pvc.UID = types.UID(claim)
+		pvc.Spec.VolumeName = pv.Name
+		pvc.Status.Phase = v1.ClaimBound
+		_, err = kc.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{})
+		must(err)
+		_, err = kc.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
+		must(err)
+	}
+
+	stop := make(chan struct{})
+	sc.Run(stop)
+	sc.WaitForCacheSync(stop)
+	defer func() {
+		close(stop)
+		cache.ShutdownMockSchedulerCache(sc)
+	}()
+	must(sc.SyncNode("n1"))
+
+	newCSIPod := func(name, pg, claim, nodeName string, phase v1.PodPhase) *v1.Pod {
+		p := util.BuildPod(ns, name, nodeName, phase, api.BuildResourceList("1", "1Gi"), pg, nil, nil)
+		p.Spec.Volumes = []v1.Volume{{
+			Name: "data",
+			VolumeSource: v1.VolumeSource{
+				PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+			},
+		}}
+		return p
+	}
+
+	sc.AddQueueV1beta1(util.BuildQueueWithAnnos("q1", 1, nil, map[string]string{
+		schedulingv1.KubeHierarchyAnnotationKey:       "root/q1",
+		schedulingv1.KubeHierarchyWeightAnnotationKey: "100/50",
+	}))
+	sc.AddQueueV1beta1(util.BuildQueueWithAnnos("q2", 1, nil, map[string]string{
+		schedulingv1.KubeHierarchyAnnotationKey:       "root/q2",
+		schedulingv1.KubeHierarchyWeightAnnotationKey: "100/50",
+	}))
+	sc.AddPodGroupV1beta1(util.BuildPodGroup("pg1", ns, "q1", 1, nil, schedulingv1.PodGroupRunning))
+	sc.AddPodGroupV1beta1(util.BuildPodGroup("pg2", ns, "q2", 1, nil, schedulingv1.PodGroupRunning))
+
+	// pg1 has 2 running pods sharing shared-a; pg2 has 1 running pod also sharing shared-a
+	// plus 1 pending pod requesting distinct-b. Only 1 of 2 physical CSI slots is occupied.
+	sc.AddPod(newCSIPod("pg1-a", "pg1", "shared-a", "n1", v1.PodRunning))
+	sc.AddPod(newCSIPod("pg1-b", "pg1", "shared-a", "n1", v1.PodRunning))
+	sc.AddPod(newCSIPod("pg2-a", "pg2", "shared-a", "n1", v1.PodRunning))
+	sc.AddPod(newCSIPod("pg2-b", "pg2", "distinct-b", "", v1.PodPending))
+
+	enabled := true
+	tiers := []conf.Tier{{Plugins: []conf.PluginOption{{
+		Name:              PluginName,
+		EnabledHierarchy:  &enabled,
+		EnabledQueueOrder: &enabled,
+		EnabledJobOrder:   &enabled,
+	}}}}
+	ssn := framework.OpenSession(sc, tiers, nil)
+	defer framework.CloseSession(ssn)
+
+	plugin := New(nil).(*drfPlugin)
+	plugin.OnSessionOpen(ssn)
+	defer plugin.OnSessionClose(ssn)
+
+	if got := plugin.totalAllocated.Get(csiRN); got != 1 {
+		t.Fatalf("expected physical totalAllocated CSI=1 across cross-job shared PVC, got %v", got)
+	}
+
+	pg1Node := plugin.hierarchicalRoot.children["q1"].children[ns+"/pg1"]
+	if pg1Node == nil {
+		t.Fatal("missing pg1 hierarchy node")
+	}
+	if got := pg1Node.request.Get(csiRN); got != 1 {
+		t.Fatalf("expected deduplicated pg1 request CSI=1, got %v", got)
+	}
+	if !pg1Node.saturated {
+		t.Fatal("expected pg1 (all tasks running) to be saturated")
+	}
+
+	pg2Node := plugin.hierarchicalRoot.children["q2"].children[ns+"/pg2"]
+	if pg2Node == nil {
+		t.Fatal("missing pg2 hierarchy node")
+	}
+	if got := pg2Node.request.Get(csiRN); got != 2 {
+		t.Fatalf("expected pg2 request CSI=2 (1 allocated + 1 pending), got %v", got)
+	}
+	if pg2Node.saturated {
+		t.Fatal("expected pg2 to stay unsaturated while 1 physical CSI slot is still free")
 	}
 }
