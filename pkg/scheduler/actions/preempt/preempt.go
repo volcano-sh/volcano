@@ -385,8 +385,8 @@ func (pmpt *Action) normalPreempt(
 
 		victimsQueue := ssn.BuildVictimsPriorityQueue(victims, preemptor)
 		// Preempt victims for tasks, pick lowest priority task first.
-		preempted := api.EmptyResource()
 		preemptorFits := preemptorFitsOnNode(ssn, currentQueue, preemptor, node)
+		var evicted []*api.TaskInfo
 
 		for !victimsQueue.Empty() {
 			if preemptorFits {
@@ -396,8 +396,16 @@ func (pmpt *Action) normalPreempt(
 			klog.V(3).Infof("Try to preempt Task <%s/%s> for Task <%s/%s>",
 				preemptee.Namespace, preemptee.Name, preemptor.Namespace, preemptor.Name)
 			nodeStmt.Evict(preemptee, "preempt")
-			preempted.Add(preemptee.Resreq)
+			evicted = append(evicted, preemptee)
 			preemptorFits = preemptorFitsOnNode(ssn, currentQueue, preemptor, node)
+		}
+
+		if preemptorFits {
+			evicted = reprieveVictims(ssn, nodeStmt, currentQueue, preemptor, node, evicted)
+		}
+		preempted := api.EmptyResource()
+		for _, victim := range evicted {
+			preempted.Add(victim.Resreq)
 		}
 
 		// A PVC-only victim can release an attach slot without releasing any
@@ -431,6 +439,43 @@ func (pmpt *Action) normalPreempt(
 	return assigned, nil
 }
 
+// reprieveVictims gives back the victims that the preemptor does not need and
+// returns the victims that stay evicted. Victims are evicted in priority order
+// until the preemptor fits, so an earlier victim may free resources that do not
+// help, for example vGPU memory on a different GPU than the one the preemptor
+// gets. Higher priority victims are tried first, as in SelectVictimsOnNode.
+func reprieveVictims(
+	ssn *framework.Session,
+	stmt *framework.Statement,
+	queue *api.QueueInfo,
+	preemptor *api.TaskInfo,
+	node *api.NodeInfo,
+	evicted []*api.TaskInfo,
+) []*api.TaskInfo {
+	if len(evicted) < 2 {
+		return evicted
+	}
+
+	// The last victim is needed: the preemptor did not fit before it was evicted.
+	kept := []*api.TaskInfo{evicted[len(evicted)-1]}
+	for i := len(evicted) - 2; i >= 0; i-- {
+		victim := evicted[i]
+		if err := stmt.UnEvict(victim); err != nil {
+			klog.Errorf("Failed to reprieve Task <%s/%s>: %v", victim.Namespace, victim.Name, err)
+			kept = append(kept, victim)
+			continue
+		}
+		if preemptorFitsOnNode(ssn, queue, preemptor, node) {
+			klog.V(3).Infof("Reprieve Task <%s/%s>, Task <%s/%s> fits without evicting it",
+				victim.Namespace, victim.Name, preemptor.Namespace, preemptor.Name)
+			continue
+		}
+		stmt.Evict(victim, "preempt")
+		kept = append(kept, victim)
+	}
+	return kept
+}
+
 // preemptorFitsOnNode checks whether the preemptor fits the node after tentative evictions.
 // A job may not be allocatable because:
 // 1. The cluster has free resources, but the queue is not allocatable.
@@ -438,7 +483,7 @@ func (pmpt *Action) normalPreempt(
 // 3. The cluster has no free resources, but the queue is allocatable.
 // 4. The node has sufficient aggregate resources, but PredicateFn fails because vNPU or vGPU resources are fragmented.
 // Same-queue preemption handles cases 1 and 2. Reclaim handles case 3. For case 4, normal preemption continues until
-// the predicate passes after enough victims are evicted.
+// the predicate passes after enough victims are evicted, and then reprieves the victims that are not needed.
 func preemptorFitsOnNode(ssn *framework.Session, queue *api.QueueInfo, preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 	return ssn.Allocatable(queue, preemptor) &&
 		preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) &&
