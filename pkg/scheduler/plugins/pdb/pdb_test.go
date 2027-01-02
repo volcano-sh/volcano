@@ -159,6 +159,158 @@ func TestPreemptableAndReclaimableFn(t *testing.T) {
 	}
 }
 
+func TestPodsWithoutLabelsAndSelectorSemantics(t *testing.T) {
+	unlabeledNil := api.NewTaskInfo(makePod("unlabeled-nil", nil))
+	unlabeledEmpty := api.NewTaskInfo(makePod("unlabeled-empty", map[string]string{}))
+	protected := api.NewTaskInfo(makePod("protected-pod", map[string]string{LabelName: "job-1"}))
+
+	tests := []struct {
+		name          string
+		pdbs          []*pdbPolicy.PodDisruptionBudget
+		preemptees    []*api.TaskInfo
+		expectVictims []*api.TaskInfo
+	}{
+		{
+			name:          "no PDBs keeps unlabeled pods evictable",
+			pdbs:          nil,
+			preemptees:    []*api.TaskInfo{unlabeledNil, unlabeledEmpty},
+			expectVictims: []*api.TaskInfo{unlabeledNil, unlabeledEmpty},
+		},
+		{
+			name: "matchLabels PDB keeps unlabeled pods evictable and protects matching pods",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "label-pdb", Namespace: "default"},
+					Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelName: "job-1"}}},
+					Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, unlabeledEmpty, protected},
+			expectVictims: []*api.TaskInfo{unlabeledNil, unlabeledEmpty},
+		},
+		{
+			name: "nil selector PDB matches nothing",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "nil-selector-pdb", Namespace: "default"},
+					Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: nil},
+					Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, protected},
+			expectVictims: []*api.TaskInfo{unlabeledNil, protected},
+		},
+		{
+			name: "empty selector ({}) PDB protects all pods in namespace including unlabeled",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "empty-selector-pdb", Namespace: "default"},
+					Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{}},
+					Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, unlabeledEmpty, protected},
+			expectVictims: nil,
+		},
+		{
+			name: "empty selector ({}) PDB in another namespace does not block eviction",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-ns-pdb", Namespace: "other"},
+					Spec:       pdbPolicy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{}},
+					Status:     pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, protected},
+			expectVictims: []*api.TaskInfo{unlabeledNil, protected},
+		},
+		{
+			name: "DoesNotExist matchExpression protects unlabeled pods",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "does-not-exist-pdb", Namespace: "default"},
+					Spec: pdbPolicy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{
+								{Key: LabelName, Operator: metav1.LabelSelectorOpDoesNotExist},
+							},
+						},
+					},
+					Status: pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, unlabeledEmpty, protected},
+			expectVictims: []*api.TaskInfo{protected},
+		},
+		{
+			name: "NotIn matchExpression protects unlabeled pods",
+			pdbs: []*pdbPolicy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "not-in-pdb", Namespace: "default"},
+					Spec: pdbPolicy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{
+								{Key: LabelName, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"job-1"}},
+							},
+						},
+					},
+					Status: pdbPolicy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+			},
+			preemptees:    []*api.TaskInfo{unlabeledNil, unlabeledEmpty, protected},
+			expectVictims: []*api.TaskInfo{protected},
+		},
+	}
+
+	enabled := true
+	pluginOption := conf.PluginOption{
+		Name:               PluginName,
+		EnabledPreemptable: &enabled,
+		EnabledReclaimable: &enabled,
+		EnabledVictim:      &enabled,
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			store := informerFactory.Policy().V1().PodDisruptionBudgets().Informer().GetStore()
+			for _, pdb := range tt.pdbs {
+				if err := store.Add(pdb); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			schedulerCache := cache.NewDefaultMockSchedulerCache("volcano")
+			schedulerCache.SetSharedInformerFactory(informerFactory)
+
+			ssn := framework.OpenSession(schedulerCache, []conf.Tier{
+				{Plugins: []conf.PluginOption{pluginOption}},
+			}, nil)
+			defer framework.CloseSession(ssn)
+			(&pdbPlugin{}).OnSessionOpen(ssn)
+
+			expectMap := make(map[*api.TaskInfo]bool, len(tt.expectVictims))
+			for _, v := range tt.expectVictims {
+				expectMap[v] = true
+			}
+
+			if victims := ssn.Preemptable(&api.TaskInfo{}, tt.preemptees); !equality.Semantic.DeepEqual(tt.expectVictims, victims) {
+				t.Errorf("preemptable: expected %v, got %v", tt.expectVictims, victims)
+			}
+			if victims := ssn.Reclaimable(&api.TaskInfo{}, tt.preemptees); !equality.Semantic.DeepEqual(tt.expectVictims, victims) {
+				t.Errorf("reclaimable: expected %v, got %v", tt.expectVictims, victims)
+			}
+			if victims := ssn.VictimTasks(tt.preemptees); !equality.Semantic.DeepEqual(expectMap, victims) {
+				t.Errorf("victimTasks: expected %v, got %v", expectMap, victims)
+			}
+			if victims := ssn.UnifiedEvictable(&api.EvictionContext{Kind: api.EvictionKindGangPreempt}, tt.preemptees); !equality.Semantic.DeepEqual(tt.expectVictims, victims) {
+				t.Errorf("unifiedEvictable: expected %v, got %v", tt.expectVictims, victims)
+			}
+		})
+	}
+}
+
 func makePod(name string, labels map[string]string) *v1.Pod {
 	return &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
