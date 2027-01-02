@@ -186,6 +186,10 @@ type Session struct {
 	unschedulableJobCacheEnabled bool
 
 	NodesInShard sets.Set[string]
+
+	inqueueFlushWg      sync.WaitGroup
+	inqueueFlushMu      sync.Mutex
+	inqueueFlushResults []inqueueFlushResult
 }
 
 func openSession(schedulerCache cache.Cache, unschedulableJobCache unschedulableJobCache) *Session {
@@ -546,6 +550,8 @@ func updateQueueStatus(ssn *Session) {
 }
 
 func closeSession(ssn *Session) {
+	ssn.waitForInqueueFlush()
+
 	ju := NewJobUpdater(ssn)
 	ju.UpdateAll()
 

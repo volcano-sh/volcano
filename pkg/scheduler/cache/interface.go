@@ -65,6 +65,10 @@ type Cache interface {
 	// UpdateJobStatus puts job in backlog for a while.
 	UpdateJobStatus(job *api.JobInfo, updatePGStatus, updatePGAnnotations, updateJobInfo bool) (*api.JobInfo, error)
 
+	// UpdatePodGroupStatus updates only the PodGroup object in the apiserver without
+	// mutating cache job state or recording scheduling status events.
+	UpdatePodGroupStatus(pg *api.PodGroup) (*api.PodGroup, error)
+
 	// UpdateQueueStatus update queue status.
 	UpdateQueueStatus(queue *api.QueueInfo) error
 

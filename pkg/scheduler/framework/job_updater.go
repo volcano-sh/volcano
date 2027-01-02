@@ -148,3 +148,103 @@ func (ju *JobUpdater) updateJob(index int) {
 			job.Namespace, job.Name, err)
 	}
 }
+
+type inqueueFlushItem struct {
+	jobUID api.JobID
+	pg     *api.PodGroup
+	status scheduling.PodGroupStatus
+}
+
+type inqueueFlushResult struct {
+	jobUID        api.JobID
+	updatedPG     *api.PodGroup
+	flushedStatus scheduling.PodGroupStatus
+	succeeded     bool
+}
+
+// FlushInqueuePodGroupsAsync asynchronously flushes the Inqueue status of newly
+// enqueued PodGroups to the apiserver without blocking the scheduling session.
+// Each PodGroup is cloned synchronously before spawning background workers so
+// subsequent actions in the session can safely mutate job.PodGroup without races.
+// CloseSession waits for completion and reconciles ResourceVersion and
+// PodGroupOldState before running JobUpdater.UpdateAll.
+func (ssn *Session) FlushInqueuePodGroupsAsync(jobs []*api.JobInfo) {
+	if ssn == nil || ssn.cache == nil || len(jobs) == 0 {
+		return
+	}
+
+	items := make([]inqueueFlushItem, 0, len(jobs))
+	for _, job := range jobs {
+		if job == nil || job.PodGroup == nil {
+			continue
+		}
+		pgClone := job.PodGroup.Clone()
+		items = append(items, inqueueFlushItem{
+			jobUID: job.UID,
+			pg:     pgClone,
+			status: *pgClone.Status.DeepCopy(),
+		})
+	}
+	if len(items) == 0 {
+		return
+	}
+
+	workers := options.GetJobUpdaterWorkerNum()
+	if workers <= 0 {
+		workers = 1
+	}
+
+	ssn.inqueueFlushWg.Add(1)
+	go func() {
+		defer ssn.inqueueFlushWg.Done()
+
+		results := make([]inqueueFlushResult, len(items))
+		workqueue.ParallelizeUntil(context.TODO(), workers, len(items), func(index int) {
+			item := items[index]
+			updatedPG, err := ssn.cache.UpdatePodGroupStatus(item.pg)
+			if err != nil {
+				klog.Errorf("Failed to asynchronously flush PodGroup <%s/%s> status to Inqueue: %v",
+					item.pg.Namespace, item.pg.Name, err)
+				return
+			}
+			results[index] = inqueueFlushResult{
+				jobUID:        item.jobUID,
+				updatedPG:     updatedPG,
+				flushedStatus: item.status,
+				succeeded:     true,
+			}
+		})
+
+		ssn.inqueueFlushMu.Lock()
+		ssn.inqueueFlushResults = append(ssn.inqueueFlushResults, results...)
+		ssn.inqueueFlushMu.Unlock()
+	}()
+}
+
+// waitForInqueueFlush waits for any in-flight async Inqueue PodGroup flushes
+// from this session to complete, then updates PodGroupOldState and
+// ResourceVersion so JobUpdater avoids redundant updates and 409 conflicts.
+func (ssn *Session) waitForInqueueFlush() {
+	if ssn == nil {
+		return
+	}
+	ssn.inqueueFlushWg.Wait()
+
+	ssn.inqueueFlushMu.Lock()
+	results := ssn.inqueueFlushResults
+	ssn.inqueueFlushResults = nil
+	ssn.inqueueFlushMu.Unlock()
+
+	for _, res := range results {
+		if !res.succeeded {
+			continue
+		}
+		if ssn.PodGroupOldState != nil && ssn.PodGroupOldState.Status != nil {
+			ssn.PodGroupOldState.Status[res.jobUID] = res.flushedStatus
+		}
+		if job, ok := ssn.Jobs[res.jobUID]; ok && job != nil && job.PodGroup != nil &&
+			res.updatedPG != nil && res.updatedPG.ResourceVersion != "" {
+			job.PodGroup.ResourceVersion = res.updatedPG.ResourceVersion
+		}
+	}
+}
